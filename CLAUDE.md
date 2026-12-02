@@ -1,0 +1,41 @@
+# Socratic Hint-Ladder & Active Recall Tutor
+
+Local Flask app that coaches school students with hints and active recall and never gives direct homework answers.
+
+## Files
+- `app.py`: Flask routes, server-side session store, deterministic stage progression, PIN reveal
+- `tutor_ai.py`: env config, `call_model()`, stage prompts, `leaks_answer()`, `check_answer()`, `ask_tutor()`, `memorize_coach()`
+- `templates/index.html`: single-page frontend
+- `tests.py`: unittest suite
+- `requirements.txt`: flask, requests (the only allowed third-party deps; everything else is stdlib)
+
+## Run / test
+- Install: `pip install -r requirements.txt`
+- Run: `ollama serve` and `ollama pull llama3.2`, then `python app.py` → http://127.0.0.1:5000
+- Offline: `MOCK_MODE=1 python app.py`
+- Test: `python -m unittest -v tests`
+- Env: `OLLAMA_URL` (default http://localhost:11434/api/chat), `OLLAMA_MODEL` (llama3.2), `MOCK_MODE`, `TUTOR_PIN`
+
+## API contract (JSON; errors are `{"error": str}`)
+- `GET /api/health` → `{ok: true, mock_mode: bool, model: str, ollama: "up"|"down"|"skipped"}`
+- `POST /api/session {mode: "socratic"|"memorize", problem, secret_answer?, material}`
+  → `{session_id, mode, stage: 1, max_stage: 4|3, stage_name, guard_active}`
+- `POST /api/chat {session_id, message}` → `{reply, stage, stage_name, max_stage, blocked, solved}`
+  - `stage` = the stage this reply was written for; afterwards stage = min(stage + 1, max_stage)
+  - Socratic: if `check_answer()` is True at any stage, reply as stage 4 and set solved=true
+- `POST /api/reveal {session_id, pin}` → 200 `{secret_answer}`; wrong PIN 403; 5 failures → 429 (even for the right PIN); `TUTOR_PIN` unset → 403 "Tutor PIN not configured"
+- 400 bad input (unknown mode, missing problem/material, empty message, message > 2000 chars); 404 unknown session; 503 "Start Ollama with: ollama serve" on `TutorUnavailable` (stage does NOT advance)
+
+## Stages
+- Socratic 1-4: Concept Check, Guided Question, Twin Example, Final Verification
+- Memorize 1-3: Plain-Language Breakdown, Chunking + Memory Hook, Active Recall
+
+## Rules
+- NEVER put `secret_answer` or `TUTOR_PIN` into a model prompt, logs, Flask's cookie session, or any API response (except `/api/reveal` after a valid PIN).
+- Every Socratic reply MUST pass `leaks_answer()` before it is returned.
+- Stage/step changes happen ONLY in `app.py`, deterministically. The model NEVER decides the stage.
+- ONLY `call_model()` makes network calls (sole exception: `ollama_status()` for `/api/health`). `MOCK_MODE=1` means zero network access.
+- MUST read `MOCK_MODE` and `TUTOR_PIN` at call time, NEVER at import time.
+- The frontend MUST render model text with `textContent` only (NEVER `innerHTML`) and NEVER load anything from external URLs.
+- Done = `python -m unittest -v tests` ends in OK with Ollama stopped.
+- NEVER weaken the guard or a test to get a pass.

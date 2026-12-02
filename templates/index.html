@@ -1,0 +1,609 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Socratic Tutor</title>
+<style>
+  :root {
+    --bg: #f5f7fb;
+    --panel: #ffffff;
+    --text: #1b2333;
+    --muted: #556079;
+    --border: #d6dce8;
+    --accent: #3b5bdb;
+    --accent-text: #ffffff;
+    --accent-soft: #e7ecfd;
+    --student: #3b5bdb;
+    --student-text: #ffffff;
+    --tutor: #eef1f7;
+    --tutor-text: #1b2333;
+    --ok: #1f7a3a;
+    --ok-bg: #e3f6e8;
+    --warn: #8a5a00;
+    --warn-bg: #fff3d6;
+    --bad: #b3261e;
+    --bad-bg: #fde7e5;
+    --focus: #f59f00;
+    --radius: 14px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #11151d;
+      --panel: #1a202b;
+      --text: #e8ecf4;
+      --muted: #a6b0c4;
+      --border: #333c4d;
+      --accent: #8ca6ff;
+      --accent-text: #0e1320;
+      --accent-soft: #24304d;
+      --student: #4c6ef5;
+      --student-text: #ffffff;
+      --tutor: #252d3b;
+      --tutor-text: #e8ecf4;
+      --ok: #7ee2a0;
+      --ok-bg: #173323;
+      --warn: #ffd27a;
+      --warn-bg: #3a2e12;
+      --bad: #ff9c94;
+      --bad-bg: #3d1c1a;
+      --focus: #ffc94d;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-size: 16px;
+    line-height: 1.5;
+  }
+  .wrap { max-width: 820px; margin: 0 auto; padding: 12px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+    padding: 8px 0 14px;
+  }
+  header h1 { font-size: 1.3rem; margin: 0; flex: 1 1 auto; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 10px; border-radius: 999px; font-size: .85rem; font-weight: 600;
+    border: 1px solid transparent; white-space: nowrap;
+  }
+  .chip::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .chip.ok { color: var(--ok); background: var(--ok-bg); }
+  .chip.warn { color: var(--warn); background: var(--warn-bg); }
+  .chip.bad { color: var(--bad); background: var(--bad-bg); }
+  .chip.neutral { color: var(--muted); background: var(--tutor); }
+  .chip.guard { color: var(--ok); background: var(--ok-bg); }
+  .chip.guard::before, .chip.plain::before { display: none; }
+
+  button, textarea, input { font: inherit; color: inherit; }
+  button {
+    cursor: pointer; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--panel); padding: 8px 14px; font-weight: 600;
+  }
+  button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  textarea, input[type=password] {
+    width: 100%; padding: 10px 12px; border-radius: 10px;
+    border: 1px solid var(--border); background: var(--bg);
+  }
+  textarea { resize: vertical; }
+  label { display: block; font-weight: 600; margin: 10px 0 4px; }
+  .hint { color: var(--muted); font-size: .88rem; margin: 4px 0 0; }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 14px; margin-bottom: 12px;
+  }
+  .segmented {
+    display: flex; gap: 4px; padding: 4px; border-radius: 12px;
+    background: var(--tutor); border: 1px solid var(--border); margin-bottom: 12px;
+  }
+  .segmented button {
+    flex: 1 1 0; border: 0; background: transparent; padding: 10px 8px; color: var(--muted);
+  }
+  .segmented button[aria-pressed="true"] {
+    background: var(--panel); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.15);
+  }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .row.end { justify-content: flex-end; margin-top: 12px; }
+
+  .banner {
+    border-radius: 10px; padding: 10px 14px; margin-bottom: 12px; font-weight: 600;
+    background: var(--bad-bg); color: var(--bad); border: 1px solid currentColor;
+  }
+  .summary-line { color: var(--muted); font-size: .9rem; margin: 0; overflow-wrap: anywhere; }
+
+  #stage-badge { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  #stage-text { font-weight: 700; }
+  .stepper { display: flex; gap: 6px; align-items: center; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--accent); background: transparent; }
+  .dot.done { background: var(--accent); }
+  .dot.current { background: var(--accent-soft); box-shadow: 0 0 0 3px var(--accent-soft); width: 14px; height: 14px; }
+  .solved { color: var(--ok); }
+
+  #chat-window {
+    height: 52vh; min-height: 260px; overflow-y: auto; padding: 12px;
+    display: flex; flex-direction: column; gap: 10px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  }
+  .empty { color: var(--muted); text-align: center; margin: auto; padding: 0 12px; }
+  .msg { max-width: 85%; display: flex; flex-direction: column; gap: 4px; }
+  .msg.student { align-self: flex-end; align-items: flex-end; }
+  .msg.tutor { align-self: flex-start; }
+  .bubble {
+    padding: 10px 14px; border-radius: 16px; white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .student .bubble { background: var(--student); color: var(--student-text); border-bottom-right-radius: 4px; }
+  .tutor .bubble { background: var(--tutor); color: var(--tutor-text); border-bottom-left-radius: 4px; }
+  .meta { font-size: .78rem; color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; }
+  .tag { font-size: .75rem; font-weight: 700; padding: 1px 8px; border-radius: 999px; color: var(--ok); background: var(--ok-bg); }
+  .thinking .bubble { color: var(--muted); font-style: italic; }
+
+  .composer { display: flex; gap: 8px; margin-top: 10px; align-items: flex-end; }
+  .composer textarea { flex: 1 1 auto; min-height: 48px; max-height: 160px; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+  details#tutor-reveal { margin-top: 12px; }
+  details#tutor-reveal summary { cursor: pointer; font-weight: 700; }
+  .reveal-answer {
+    margin-top: 10px; padding: 10px 14px; border-radius: 10px; font-weight: 700; font-size: 1.1rem;
+    background: var(--warn-bg); color: var(--warn);
+  }
+  .status-msg { margin: 8px 0 0; font-weight: 600; }
+  .status-msg.bad { color: var(--bad); }
+  [hidden] { display: none !important; }
+
+  @media (max-width: 480px) {
+    .wrap { padding: 8px; }
+    header h1 { font-size: 1.1rem; flex-basis: 100%; }
+    .msg { max-width: 92%; }
+    #chat-window { height: 48vh; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>🦉 Socratic Tutor</h1>
+    <span id="status-chip" class="chip neutral" role="status">Checking…</span>
+    <button id="new-session" type="button">New session</button>
+  </header>
+
+  <div id="mode-select" class="segmented" role="group" aria-label="Tutor mode">
+    <button type="button" data-mode="socratic" aria-pressed="true">Socratic Hints</button>
+    <button type="button" data-mode="memorize" aria-pressed="false">Understand &amp; Memorize</button>
+  </div>
+
+  <div id="banner" class="banner" role="alert" hidden></div>
+
+  <section id="setup-panel" class="card" aria-labelledby="setup-title">
+    <h2 id="setup-title" style="margin:0;font-size:1.05rem">Set up your session</h2>
+    <form id="setup-form" novalidate>
+      <div id="socratic-fields">
+        <label for="problem">Problem</label>
+        <textarea id="problem" rows="3" maxlength="10000" placeholder="e.g. Solve 4x + 1 = 30"></textarea>
+        <label for="secret-answer">Tutor: secret answer (optional)</label>
+        <input id="secret-answer" type="password" autocomplete="off" maxlength="200">
+        <p class="hint">If a tutor or parent enters the answer here, the app makes sure the AI never says it.</p>
+      </div>
+      <div id="memorize-fields" hidden>
+        <label for="material">Study material</label>
+        <textarea id="material" rows="6" maxlength="10000" placeholder="Paste the paragraph or notes you want to understand and remember."></textarea>
+      </div>
+      <p id="setup-error" class="status-msg bad" role="alert" hidden></p>
+      <div class="row end">
+        <button id="start-btn" class="primary" type="submit">Start</button>
+      </div>
+    </form>
+  </section>
+
+  <section id="session-summary" class="card" hidden>
+    <div id="stage-badge">
+      <span id="stage-text">Not started</span>
+      <span id="stepper" class="stepper" aria-hidden="true"></span>
+      <span id="guard-chip" class="chip guard" hidden>🔒 Answer guard on</span>
+    </div>
+    <p id="summary-line" class="summary-line"></p>
+  </section>
+
+  <div id="chat-window" aria-live="polite" aria-label="Conversation" role="log">
+    <p class="empty" id="empty-state">Choose a mode, fill in the setup and press Start to begin.</p>
+  </div>
+
+  <form id="composer" class="composer">
+    <label for="message" class="sr-only">Your message</label>
+    <textarea id="message" rows="2" maxlength="2000" placeholder="Type your answer or question… (Enter to send, Shift+Enter for a new line)" disabled></textarea>
+    <button id="send-btn" class="primary" type="submit" disabled>Send</button>
+  </form>
+
+  <details id="tutor-reveal" class="card">
+    <summary>Tutor only</summary>
+    <label for="pin">Tutor PIN</label>
+    <input id="pin" type="password" autocomplete="off" inputmode="numeric">
+    <div class="row end">
+      <button id="reveal-btn" type="button">Reveal answer</button>
+    </div>
+    <p id="reveal-msg" class="status-msg bad" role="alert" hidden></p>
+    <div id="reveal-answer" class="reveal-answer" hidden></div>
+  </details>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var $ = function (id) { return document.getElementById(id); };
+  var MSG_503 = "Ollama isn't running — start it with: ollama serve";
+  var MSG_NET = "Can't reach the tutor server. Is the app still running?";
+
+  var state = {
+    mode: "socratic",
+    sessionId: null,
+    stage: 1,
+    maxStage: 4,
+    stageName: "",
+    solved: false,
+    busy: false
+  };
+  var revealTimer = null;
+
+  // ---------- helpers
+  function api(method, path, body) {
+    var opts = { method: method, headers: {} };
+    if (body !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    return fetch(path, opts).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        return { ok: res.ok, status: res.status, data: data || {} };
+      });
+    });
+  }
+
+  function showBanner(text) {
+    var b = $("banner");
+    b.textContent = text;
+    b.hidden = false;
+  }
+  function hideBanner() { $("banner").hidden = true; }
+
+  function errorText(res, fallback) {
+    if (res.status === 503) return MSG_503;
+    return (res.data && typeof res.data.error === "string" && res.data.error) || fallback;
+  }
+
+  function clearChildren(el) {
+    while (el.firstChild) el.removeChild(el.firstChild);
+  }
+
+  // ---------- health
+  function setStatus(kind, text) {
+    var chip = $("status-chip");
+    chip.className = "chip " + kind;
+    chip.textContent = text;
+  }
+  function checkHealth() {
+    api("GET", "/api/health").then(function (res) {
+      var d = res.data;
+      if (!res.ok) { setStatus("bad", "Ollama offline"); return; }
+      if (d.ollama === "up") setStatus("ok", (d.model || "Model") + " ready");
+      else if (d.ollama === "skipped") setStatus("warn", "Mock mode");
+      else setStatus("bad", "Ollama offline");
+    }).catch(function () { setStatus("bad", "Ollama offline"); });
+  }
+
+  // ---------- chat rendering
+  function chatWindow() { return $("chat-window"); }
+
+  function scrollToBottom() {
+    var w = chatWindow();
+    w.scrollTop = w.scrollHeight;
+  }
+
+  function addMessage(role, text, opts) {
+    opts = opts || {};
+    var empty = $("empty-state");
+    if (empty) empty.remove();
+
+    var wrap = document.createElement("div");
+    wrap.className = "msg " + role + (opts.thinking ? " thinking" : "");
+
+    var bubble = document.createElement("div");
+    bubble.className = "bubble";
+    bubble.textContent = text;
+
+    var meta = document.createElement("div");
+    meta.className = "meta";
+    var who = document.createElement("span");
+    who.textContent = role === "student" ? "You" : "Tutor";
+    meta.appendChild(who);
+    if (opts.stageLabel) {
+      var st = document.createElement("span");
+      st.textContent = "· " + opts.stageLabel;
+      meta.appendChild(st);
+    }
+    if (opts.blocked) {
+      var tag = document.createElement("span");
+      tag.className = "tag";
+      tag.textContent = "🛡 Answer guard";
+      tag.title = "The tutor's first reply gave away too much, so a safe hint was shown instead.";
+      meta.appendChild(tag);
+    }
+
+    wrap.appendChild(meta);
+    wrap.appendChild(bubble);
+    chatWindow().appendChild(wrap);
+    scrollToBottom();
+    return wrap;
+  }
+
+  function resetChat() {
+    var w = chatWindow();
+    clearChildren(w);
+    var p = document.createElement("p");
+    p.className = "empty";
+    p.id = "empty-state";
+    p.textContent = "Choose a mode, fill in the setup and press Start to begin.";
+    w.appendChild(p);
+  }
+
+  // ---------- stage badge
+  function unitWord() { return state.mode === "memorize" ? "Step" : "Stage"; }
+
+  function renderBadge() {
+    var text = $("stage-text");
+    var stepper = $("stepper");
+    clearChildren(stepper);
+    text.className = "";
+    if (state.solved) {
+      text.textContent = "✓ Solved";
+      text.className = "solved";
+    } else {
+      text.textContent = unitWord() + " " + state.stage + " of " + state.maxStage + " · " + state.stageName;
+    }
+    for (var i = 1; i <= state.maxStage; i++) {
+      var dot = document.createElement("span");
+      var status = state.solved || i < state.stage ? "done" : (i === state.stage ? "current" : "upcoming");
+      dot.className = "dot " + status;
+      stepper.appendChild(dot);
+    }
+    stepper.setAttribute("aria-label", state.solved ? "All stages done"
+      : unitWord() + " " + state.stage + " of " + state.maxStage);
+  }
+
+  // ---------- mode / session lifecycle
+  function setComposerEnabled(on) {
+    $("message").disabled = !on;
+    $("send-btn").disabled = !on;
+  }
+
+  function hideReveal() {
+    if (revealTimer) { clearTimeout(revealTimer); revealTimer = null; }
+    $("reveal-answer").textContent = "";
+    $("reveal-answer").hidden = true;
+    $("reveal-msg").hidden = true;
+    $("pin").value = "";
+  }
+
+  function resetSession(clearInputs) {
+    state.sessionId = null;
+    state.solved = false;
+    state.stage = 1;
+    state.busy = false;
+    resetChat();
+    hideBanner();
+    hideReveal();
+    $("tutor-reveal").open = false;
+    $("session-summary").hidden = true;
+    $("setup-panel").hidden = false;
+    $("setup-error").hidden = true;
+    $("start-btn").disabled = false;
+    $("secret-answer").value = "";
+    if (clearInputs) {
+      $("problem").value = "";
+      $("material").value = "";
+    }
+    $("message").value = "";
+    setComposerEnabled(false);
+  }
+
+  function setMode(mode) {
+    state.mode = mode;
+    var buttons = $("mode-select").querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].setAttribute("aria-pressed", buttons[i].getAttribute("data-mode") === mode ? "true" : "false");
+    }
+    $("socratic-fields").hidden = mode !== "socratic";
+    $("memorize-fields").hidden = mode !== "memorize";
+    $("tutor-reveal").hidden = mode !== "socratic";
+    resetSession(false);
+  }
+
+  function startSession(evt) {
+    evt.preventDefault();
+    var errEl = $("setup-error");
+    errEl.hidden = true;
+    var body = { mode: state.mode };
+    if (state.mode === "socratic") {
+      body.problem = $("problem").value.trim();
+      body.secret_answer = $("secret-answer").value.trim();
+      if (!body.problem) { errEl.textContent = "Please type the problem first."; errEl.hidden = false; $("problem").focus(); return; }
+    } else {
+      body.material = $("material").value.trim();
+      if (!body.material) { errEl.textContent = "Please paste some study material first."; errEl.hidden = false; $("material").focus(); return; }
+    }
+
+    $("start-btn").disabled = true;
+    api("POST", "/api/session", body).then(function (res) {
+      if (!res.ok) {
+        errEl.textContent = errorText(res, "Could not start the session.");
+        errEl.hidden = false;
+        return;
+      }
+      var d = res.data;
+      $("secret-answer").value = "";
+      hideBanner();
+      state.sessionId = d.session_id;
+      state.stage = d.stage;
+      state.maxStage = d.max_stage;
+      state.stageName = d.stage_name;
+      state.solved = false;
+
+      $("guard-chip").hidden = !d.guard_active;
+      var source = state.mode === "socratic" ? body.problem : body.material;
+      $("summary-line").textContent = (state.mode === "socratic" ? "Problem: " : "Material: ")
+        + (source.length > 160 ? source.slice(0, 160) + "…" : source);
+      renderBadge();
+      $("setup-panel").hidden = true;
+      $("session-summary").hidden = false;
+
+      resetChat();
+      var empty = $("empty-state");
+      empty.textContent = state.mode === "socratic"
+        ? "Tell the tutor what you've tried so far, or say where you're stuck."
+        : "Say hi or ask a question to get your first explanation.";
+      setComposerEnabled(true);
+      $("message").focus();
+    }).catch(function () {
+      errEl.textContent = MSG_NET;
+      errEl.hidden = false;
+    }).then(function () {
+      $("start-btn").disabled = false;
+    });
+  }
+
+  // ---------- sending
+  function sendMessage(evt) {
+    if (evt) evt.preventDefault();
+    var input = $("message");
+    var text = input.value.trim();
+    if (!text || state.busy || !state.sessionId) return;
+
+    state.busy = true;
+    setComposerEnabled(false);
+    addMessage("student", text);
+    input.value = "";
+    var thinking = addMessage("tutor", "Thinking…", { thinking: true });
+    var sid = state.sessionId;
+
+    api("POST", "/api/chat", { session_id: sid, message: text }).then(function (res) {
+      thinking.remove();
+      if (sid !== state.sessionId) return;
+      if (!res.ok) {
+        if (res.status === 503) {
+          showBanner(MSG_503);
+        } else if (res.status === 404) {
+          showBanner("This session has expired. Press \"New session\" to start again.");
+        } else {
+          showBanner(errorText(res, "Something went wrong. Please try again."));
+        }
+        input.value = text;
+        return;
+      }
+      hideBanner();
+      var d = res.data;
+      state.stage = d.stage;
+      state.maxStage = d.max_stage;
+      state.stageName = d.stage_name;
+      state.solved = !!d.solved;
+      addMessage("tutor", d.reply, {
+        blocked: !!d.blocked,
+        stageLabel: d.stage_name
+      });
+      renderBadge();
+    }).catch(function () {
+      thinking.remove();
+      if (sid !== state.sessionId) return;
+      showBanner(MSG_NET);
+      input.value = text;
+    }).then(function () {
+      if (sid !== state.sessionId) return;
+      state.busy = false;
+      setComposerEnabled(true);
+      input.focus();
+      scrollToBottom();
+    });
+  }
+
+  function onKeyDown(evt) {
+    if (evt.key === "Enter" && !evt.shiftKey && !evt.isComposing) {
+      evt.preventDefault();
+      sendMessage();
+    }
+  }
+
+  // ---------- reveal
+  function reveal() {
+    var msg = $("reveal-msg");
+    var out = $("reveal-answer");
+    msg.hidden = true;
+    if (!state.sessionId) {
+      msg.textContent = "Start a session first.";
+      msg.hidden = false;
+      return;
+    }
+    var pin = $("pin").value;
+    $("reveal-btn").disabled = true;
+    api("POST", "/api/reveal", { session_id: state.sessionId, pin: pin }).then(function (res) {
+      if (res.ok) {
+        out.textContent = "Answer: " + res.data.secret_answer;
+        out.hidden = false;
+        if (revealTimer) clearTimeout(revealTimer);
+        revealTimer = setTimeout(hideReveal, 10000);
+        return;
+      }
+      $("pin").value = "";
+      var text;
+      if (res.status === 429) {
+        text = "Locked: too many wrong PIN attempts for this session. Start a new session to try again.";
+      } else if (res.status === 403) {
+        text = res.data.error === "Tutor PIN not configured"
+          ? "No tutor PIN is configured. Set TUTOR_PIN before starting the app."
+          : "Wrong PIN. Please try again.";
+      } else if (res.status === 404) {
+        text = errorText(res, "No answer is available for this session.");
+      } else {
+        text = errorText(res, "Could not reveal the answer.");
+      }
+      msg.textContent = text;
+      msg.hidden = false;
+    }).catch(function () {
+      msg.textContent = MSG_NET;
+      msg.hidden = false;
+    }).then(function () {
+      $("reveal-btn").disabled = false;
+    });
+  }
+
+  // ---------- wiring
+  var modeButtons = $("mode-select").querySelectorAll("button");
+  for (var i = 0; i < modeButtons.length; i++) {
+    modeButtons[i].addEventListener("click", function () {
+      var mode = this.getAttribute("data-mode");
+      if (mode !== state.mode || state.sessionId) setMode(mode);
+    });
+  }
+  $("setup-form").addEventListener("submit", startSession);
+  $("composer").addEventListener("submit", sendMessage);
+  $("message").addEventListener("keydown", onKeyDown);
+  $("reveal-btn").addEventListener("click", reveal);
+  $("pin").addEventListener("keydown", function (evt) {
+    if (evt.key === "Enter") { evt.preventDefault(); reveal(); }
+  });
+  $("new-session").addEventListener("click", function () {
+    resetSession(true);
+    checkHealth();
+    ($("problem").offsetParent ? $("problem") : $("material")).focus();
+  });
+
+  setMode("socratic");
+  checkHealth();
+})();
+</script>
+</body>
+</html>

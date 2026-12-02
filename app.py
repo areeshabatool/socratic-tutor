@@ -1,0 +1,205 @@
+"""Flask server for the Socratic Hint-Ladder & Active Recall Tutor.
+
+Stage/step progression lives here and is fully deterministic; the model never decides it.
+Sessions are kept server-side only (never in Flask's cookie session).
+"""
+import hmac
+import os
+import secrets
+import threading
+from collections import OrderedDict
+
+from flask import Flask, jsonify, render_template, request
+from werkzeug.exceptions import HTTPException
+
+import tutor_ai
+
+MAX_SESSIONS = 200
+MAX_MESSAGE_CHARS = 2000
+MAX_TEXT_CHARS = 10000
+MAX_HISTORY = 50
+MAX_PIN_FAILURES = 5
+MODES = {"socratic": tutor_ai.SOCRATIC_STAGES, "memorize": tutor_ai.MEMORIZE_STEPS}
+UNAVAILABLE_MSG = "The tutor model is not reachable. Start Ollama with: ollama serve"
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
+
+_sessions = OrderedDict()
+_lock = threading.Lock()
+
+
+def _error(message, status):
+    return jsonify({"error": message}), status
+
+
+@app.errorhandler(HTTPException)
+def _http_error(exc):
+    return _error(exc.description or exc.name, exc.code)
+
+
+def _body():
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+def _text(data, key):
+    value = data.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _get_session(sid):
+    """Caller must hold _lock."""
+    return _sessions.get(sid) if isinstance(sid, str) else None
+
+
+@app.get("/")
+def index():
+    return render_template("index.html")
+
+
+@app.get("/api/health")
+def health():
+    return jsonify({
+        "ok": True,
+        "mock_mode": tutor_ai.mock_mode(),
+        "model": tutor_ai.model_name(),
+        "ollama": tutor_ai.ollama_status(),
+    })
+
+
+@app.post("/api/session")
+def create_session():
+    data = _body()
+    mode = data.get("mode")
+    if mode not in MODES:
+        return _error("mode must be 'socratic' or 'memorize'", 400)
+
+    if mode == "socratic":
+        problem = _text(data, "problem")
+        if not problem:
+            return _error("problem is required", 400)
+        if len(problem) > MAX_TEXT_CHARS:
+            return _error("problem is too long", 400)
+        secret = data.get("secret_answer")
+        if secret is not None and not isinstance(secret, (str, int, float)):
+            return _error("secret_answer must be text or a number", 400)
+        secret = str(secret).strip() if secret is not None else ""
+        if len(secret) > 200:
+            return _error("secret_answer is too long", 400)
+        material = ""
+    else:
+        material = _text(data, "material")
+        if not material:
+            return _error("material is required", 400)
+        if len(material) > MAX_TEXT_CHARS:
+            return _error("material is too long", 400)
+        problem, secret = "", ""
+
+    sid = secrets.token_urlsafe(16)
+    session = {
+        "mode": mode,
+        "problem": problem,
+        "material": material,
+        "secret_answer": secret or None,
+        "stage": 1,
+        "solved": False,
+        "history": [],
+        "failed_pin_attempts": 0,
+    }
+    with _lock:
+        while len(_sessions) >= MAX_SESSIONS:
+            _sessions.popitem(last=False)
+        _sessions[sid] = session
+
+    stages = MODES[mode]
+    return jsonify({
+        "session_id": sid,
+        "mode": mode,
+        "stage": 1,
+        "max_stage": max(stages),
+        "stage_name": stages[1][0],
+        "guard_active": session["secret_answer"] is not None,
+    })
+
+
+@app.post("/api/chat")
+def chat():
+    data = _body()
+    message = data.get("message")
+    if not isinstance(message, str) or not message.strip():
+        return _error("message must not be empty", 400)
+    if len(message) > MAX_MESSAGE_CHARS:
+        return _error(f"message must be at most {MAX_MESSAGE_CHARS} characters", 400)
+    message = message.strip()
+
+    with _lock:
+        session = _get_session(data.get("session_id"))
+        if session is None:
+            return _error("unknown session", 404)
+        mode = session["mode"]
+        stage = session["stage"]
+        history = list(session["history"])
+        problem, material = session["problem"], session["material"]
+        secret = session["secret_answer"]
+
+    stages = MODES[mode]
+    max_stage = max(stages)
+    solved_now = False
+    try:
+        if mode == "socratic":
+            solved_now = tutor_ai.check_answer(message, secret)
+            if solved_now:
+                stage = max_stage
+            result = tutor_ai.ask_tutor(problem, message, stage, history, secret)
+            reply, blocked = result["reply"], bool(result["blocked"])
+        else:
+            reply = tutor_ai.memorize_coach(material, message, stage, history)["reply"]
+            blocked = False
+    except tutor_ai.TutorUnavailable:
+        return _error(UNAVAILABLE_MSG, 503)  # stage is NOT advanced
+
+    with _lock:
+        session["stage"] = min(stage + 1, max_stage)
+        session["solved"] = session["solved"] or solved_now
+        session["history"].extend([
+            {"role": "user", "content": message},
+            {"role": "assistant", "content": reply},
+        ])
+        del session["history"][:-MAX_HISTORY]
+        solved = session["solved"]
+
+    return jsonify({
+        "reply": reply,
+        "stage": stage,
+        "stage_name": stages[stage][0],
+        "max_stage": max_stage,
+        "blocked": blocked,
+        "solved": solved,
+    })
+
+
+@app.post("/api/reveal")
+def reveal():
+    data = _body()
+    with _lock:
+        session = _get_session(data.get("session_id"))
+        if session is None:
+            return _error("unknown session", 404)
+        pin_expected = os.environ.get("TUTOR_PIN", "")
+        if not pin_expected:
+            return _error("Tutor PIN not configured", 403)
+        if session["failed_pin_attempts"] >= MAX_PIN_FAILURES:
+            return _error("Too many wrong PIN attempts for this session", 429)
+        pin = data.get("pin")
+        pin = pin if isinstance(pin, str) else ""
+        if not hmac.compare_digest(pin.encode("utf-8"), pin_expected.encode("utf-8")):
+            session["failed_pin_attempts"] += 1
+            return _error("Wrong PIN", 403)
+        if session["secret_answer"] is None:
+            return _error("No answer was stored for this session", 404)
+        return jsonify({"secret_answer": session["secret_answer"]})
+
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=5000, debug=False)

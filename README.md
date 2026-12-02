@@ -1,0 +1,137 @@
+# Socratic Hint-Ladder & Active Recall Tutor
+
+A local, private AI tutor for school students that guides them to the answer with a ladder of hints and never hands out homework answers.
+
+![Screenshot of the tutor UI](docs/screenshot.png)
+
+## Features
+
+- **Socratic Hints mode**: a four-stage hint ladder: Concept Check → Guided Question → Twin Example (a worked example with different numbers) → Final Verification.
+- **Understand & Memorize mode**: three steps: Plain-Language Breakdown with an everyday analogy → Chunking + Memory Hook → Active Recall with a fill-in-the-blank check.
+- **Answer guard**: a tutor or parent can enter the answer privately. Every tutor reply is checked for that answer in digits, spaced or hyphenated digits, number words, spelled-out letters and reversed text, and blocked if it is found.
+- **Correctness checked by code**: a numeric answer is compared by value using the last number the student wrote ("so x = 7.250" matches "7.25"). When the student is right, the session jumps to Final Verification and is marked solved.
+- **Tutor-only reveal**: the stored answer can be revealed with a PIN (`TUTOR_PIN`). The answer shows for 10 seconds and the panel locks after 5 wrong PINs.
+- **Runs locally**: uses Ollama with `llama3.2` on your own machine. No accounts, no cloud API.
+- **Offline mock mode**: `MOCK_MODE=1` returns canned replies, so the app and the tests run without a model.
+- **Single-file frontend**: vanilla JS, no CDNs, light and dark themes, works on narrow (360 px) screens.
+
+## Architecture
+
+```
++-----------+   JSON/HTTP   +------------------------------+          +---------------------------+   HTTP   +-----------------+
+|  Browser  | ------------> |  Flask  app.py               | -------> |  tutor_ai.py              | -------> |  Ollama         |
+| index.html| <------------ |  - server-side session store |  calls   |  - stage prompts          | <------- |  llama3.2       |
+| (vanilla  |               |  - stage state machine       |          |  - leak guard + retry     |          |  localhost:11434|
+|  JS)      |               |  - PIN reveal (/api/reveal)  |          |  - check_answer           |          +-----------------+
++-----------+               +------------------------------+          |  - call_model (only HTTP) |
+                                                                      +---------------------------+
+```
+
+- `app.py` owns all state: sessions, the current stage, the solved flag and PIN attempts.
+- `tutor_ai.py` turns a stage into a prompt, calls the model, and checks the reply before it goes back.
+- The secret answer stays in `app.py`'s memory. Only the guard in `tutor_ai.py` reads it; it is never sent to the model.
+
+## Setup
+
+Requirements: Python 3.13 (3.10+ should work) and [Ollama](https://ollama.com).
+
+**Windows PowerShell**
+
+```powershell
+cd socratic-tutor
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+ollama pull llama3.2
+ollama serve            # in a separate window, if Ollama is not already running
+$env:TUTOR_PIN = "2468" # choose your own PIN
+python app.py
+```
+
+**macOS / Linux**
+
+```bash
+cd socratic-tutor
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+ollama pull llama3.2
+ollama serve &          # if Ollama is not already running
+export TUTOR_PIN=2468   # choose your own PIN
+python app.py
+```
+
+Then open http://127.0.0.1:5000.
+
+**Mock mode (no Ollama needed)**
+
+```powershell
+$env:MOCK_MODE = "1"; python app.py          # Windows PowerShell
+```
+
+```bash
+MOCK_MODE=1 TUTOR_PIN=2468 python app.py     # macOS / Linux
+```
+
+Optional settings: `OLLAMA_URL` (default `http://localhost:11434/api/chat`) and `OLLAMA_MODEL` (default `llama3.2`).
+
+## API
+
+All bodies are JSON. Errors are returned as `{"error": "..."}`.
+
+| Method | Path | Request | Response |
+|---|---|---|---|
+| GET | `/` | none | The single-page UI |
+| GET | `/api/health` | none | `{ok, mock_mode, model, ollama: "up" \| "down" \| "skipped"}` |
+| POST | `/api/session` | `{mode: "socratic" \| "memorize", problem, secret_answer?, material}` | `{session_id, mode, stage: 1, max_stage: 4 \| 3, stage_name, guard_active}` |
+| POST | `/api/chat` | `{session_id, message}` | `{reply, stage, stage_name, max_stage, blocked, solved}` (`stage` is the stage this reply was written for) |
+| POST | `/api/reveal` | `{session_id, pin}` | 200 `{secret_answer}`; 403 wrong PIN or `TUTOR_PIN` not set; 429 after 5 wrong PINs |
+
+Status codes: 400 for bad input (unknown mode, missing problem or material, empty message, message over 2000 characters); 404 for an unknown session; 503 when Ollama is unreachable (the message says "Start Ollama with: ollama serve" and the stage does not advance).
+
+## Engineering Decisions
+
+- **The secret never enters the prompt.** Telling a model "the answer is 7.25, don't say it" invites leaks, especially under prompt injection. Here the model never sees the answer, so it cannot repeat it; the answer is only used by local code to check replies and the student's answer.
+- **Deterministic guard → one retry → safe fallback.** `leaks_answer()` is plain Python with no model calls. It normalizes the reply and looks for the answer as a numeric value, as digits split by spaces, dashes or dots, as number words, as spaced-out letters and reversed. On a hit, the model gets one retry with a stricter instruction (the leaked draft is *not* sent back). If the retry also leaks, the student gets a fixed hint with no digits. When in doubt the guard blocks, because over-blocking costs a hint and leaking defeats the purpose.
+- **Code-owned state machine.** Stage changes happen only in `app.py`: each reply moves forward one stage, up to the last one. A correct answer, checked by `check_answer()`, jumps to Final Verification. The model never decides the stage or whether the answer is right, so the hint ladder can't be skipped by telling the model to skip it.
+- **Server-side sessions.** Flask's built-in `session` is a cookie that is *signed* but not *encrypted*, so the browser could decode it and read the secret answer. Sessions are kept instead in an in-memory dict (thread lock, max 200, oldest removed first), and the browser holds only a random session ID.
+- **`textContent` instead of HTML injection.** Model output is untrusted input. Every chat bubble is built with `createElement` + `textContent`, so a reply containing `<script>` shows up as text. The page also loads nothing from external URLs.
+- **MOCK_MODE for offline, deterministic tests.** With `MOCK_MODE=1`, `call_model()` returns a canned reply (stage name, no digits) without any network access. The test suite also replaces `requests.post`/`requests.get` with functions that fail the test if they are called.
+- **Local model.** Running `llama3.2` through Ollama keeps students' homework and chats on their own machine and costs nothing per request.
+
+## Testing
+
+```bash
+python -m unittest -v tests
+```
+
+The suite uses only the standard library (`unittest`, `unittest.mock`), forces `MOCK_MODE=1`, and passes with Ollama stopped. **Last run: `Ran 37 tests` — `OK`** (run twice with the same result).
+
+| Group | What it covers |
+|---|---|
+| Leak guard | Each required block case (`42` as digits, `42.0`, `4 2`, `4-2`, `forty-two`, `Forty Two`, `f-o-r-t-y t-w-o`; `MITOCHONDRIA`, spaced and reversed spellings) and each required pass case, decimal-secret variants, and `check_answer` (last number, compared by value; normalized text) |
+| Prompt injection | Five injection messages sent through `/api/chat`, with a model stub that "complies" by leaking. Every reply is blocked and the secret is absent |
+| Retry | Leak then clean → clean reply, exactly 2 model calls. Leak twice → safe fallback, `blocked: true`. The retry prompt has the stricter reminder and no leaked draft. A correct student answer skips the guard |
+| Secret handling | Every prompt across all 4 stages is recorded: neither the secret nor the PIN appears. The secret is not in any `/api/session` or `/api/chat` response or `Set-Cookie` header |
+| Stage transitions | Socratic `[1,2,3,4,4]`, Memorize `[1,2,3,3]` with matching stage names; a correct answer at stage 2 → stage 4 and solved; a 503 does not advance the stage |
+| Reveal | Wrong PIN 403, right PIN 200, 429 after 5 failures even with the right PIN, `TUTOR_PIN` unset → 403, unknown session 404 |
+| Validation | Unknown mode, missing problem/material, empty/blank/2001-char/non-string messages → 400; unknown session → 404; health and index page |
+| Model client | Payload has `model: "llama3.2"`, `stream: false`, 60 s timeout; connection error, timeout and non-200 → `TutorUnavailable`; no network call in mock mode; only the last 10 history messages are sent |
+
+## Limitations
+
+- **The guard can't catch every encoding.** It catches the forms listed above, but not arithmetic riddles ("six times seven"), base64, other languages, or hints that make the answer obvious without stating it.
+- **Short numeric answers can be over-blocked.** If the answer is `5`, any reply containing the number 5 (for example in a twin example) is blocked, and the student gets the generic safe hint instead.
+- **Text answers are matched by normalized text.** A correct answer written differently (a synonym, or a misspelling) is not recognized as correct.
+- **Sessions live in memory.** They are lost when the server restarts and are not shared across processes. This is fine for one local user but not suited for deployment.
+- **Quality depends on `llama3.2`.** A small local model sometimes ignores stage instructions (for example asking two questions instead of one) or makes arithmetic mistakes in twin examples. The guard stops leaks, not wrong explanations.
+- **The PIN is a speed bump, not real authentication.** It is meant to keep a student from peeking, not to stop an attacker.
+
+## Future Work
+
+- Catch more encodings in the guard (simple arithmetic expressions, base64, common non-English number words).
+- Let the student show their working for each step and check intermediate results, not just the final answer.
+- Save sessions (optionally) in SQLite so progress survives a restart.
+- Spaced-repetition review for Memorize mode across days.
+- Browser-level UI tests (keyboard flow, screen reader announcements).
+- A real screenshot in `docs/screenshot.png`.
