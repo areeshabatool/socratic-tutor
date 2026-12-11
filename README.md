@@ -14,6 +14,7 @@ A local, private AI tutor for school students that guides them to the answer wit
 - **Correctness checked by code**: a numeric answer is compared by value using the last number the student wrote ("so x = 7.250" matches "7.25"). When the student is right, the session jumps to Final Verification and is marked solved.
 - **Tutor-only reveal**: the stored answer can be revealed with a PIN (`TUTOR_PIN`). The answer shows for 10 seconds and the panel locks after 5 wrong PINs.
 - **Runs locally**: uses Ollama with `llama3.2` on your own machine. No accounts, no cloud API.
+- **Faster on CPU-only laptops**: the model is loaded in the background when the app starts and kept in memory for 30 minutes between messages (`keep_alive`), and replies are capped at 4 short sentences (`num_predict` 300). Replies are not streamed, so each one passes the answer guard in full before the student sees it.
 - **Offline mock mode**: `MOCK_MODE=1` returns canned replies, so the app and the tests run without a model.
 - **Single-file frontend**: vanilla JS, no CDNs, light and dark themes, works on narrow (360 px) screens.
 

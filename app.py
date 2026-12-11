@@ -204,5 +204,15 @@ def reveal():
         return jsonify({"secret_answer": session["secret_answer"]})
 
 
+def start_warm_up():
+    """Start loading the model in a background thread; None in mock mode (no network)."""
+    if tutor_ai.mock_mode():
+        return None
+    thread = threading.Thread(target=tutor_ai.warm_up, name="ollama-warm-up", daemon=True)
+    thread.start()
+    return thread
+
+
 if __name__ == "__main__":
+    start_warm_up()
     app.run(host="127.0.0.1", port=5000, debug=False)

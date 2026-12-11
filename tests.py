@@ -369,6 +369,9 @@ class ModelClientTests(TutorTestCase):
         self.assertIs(payload["stream"], False)
         self.assertEqual(payload["messages"], msgs)
         self.assertEqual(post.call_args.kwargs["timeout"], (5, 180))
+        self.assertEqual(payload["keep_alive"], "30m")
+        self.assertEqual(payload["options"]["num_predict"], 300)
+        self.assertEqual(payload["options"]["temperature"], 0.3)
 
     def test_connection_errors_become_unavailable(self):
         for exc in (requests.ConnectionError("refused"), requests.Timeout("slow")):
@@ -513,6 +516,76 @@ class SolvedTests(TutorTestCase):
         page = self.client.get("/").get_data(as_text=True)
         self.assertIn("state.solved = state.solved || !!d.solved", page)
         self.assertIn("guard off", page)
+
+
+# ---------------------------------------------------------------- j) speed settings
+
+class SpeedTests(TutorTestCase):
+    def _ok_response(self):
+        res = mock.Mock(status_code=200)
+        res.json.return_value = {"message": {"role": "assistant", "content": ""}}
+        return res
+
+    def test_every_stage_and_step_asks_for_short_replies(self):
+        for table in (tutor_ai.SOCRATIC_STAGES, tutor_ai.MEMORIZE_STEPS):
+            for number, (name, instruction) in table.items():
+                with self.subTest(stage=name):
+                    self.assertIn("at most 4 short sentences", instruction)
+
+    def test_length_rule_reaches_the_model_prompt(self):
+        with mock.patch("tutor_ai.call_model", return_value="ok") as cm:
+            tutor_ai.ask_tutor(PROBLEM, "help", 3, [], SECRET)
+            tutor_ai.memorize_coach(MATERIAL, "help", 2, [])
+        for call in cm.call_args_list:
+            self.assertIn("at most 4 short sentences", call.args[0][0]["content"])
+
+    def test_retry_request_also_uses_keep_alive_and_num_predict(self):
+        os.environ["MOCK_MODE"] = "0"
+        leak, clean = self._ok_response(), self._ok_response()
+        leak.json.return_value = {"message": {"content": "It is 7.25"}}
+        clean.json.return_value = {"message": {"content": "Check your division."}}
+        with mock.patch("tutor_ai.requests.post", side_effect=[leak, clean]) as post:
+            out = tutor_ai.ask_tutor(PROBLEM, "help", 2, [], SECRET)
+        self.assertEqual(out["reply"], "Check your division.")
+        self.assertEqual(post.call_count, 2)
+        for call in post.call_args_list:
+            self.assertEqual(call.kwargs["json"]["keep_alive"], "30m")
+            self.assertEqual(call.kwargs["json"]["options"]["num_predict"], 300)
+            self.assertIs(call.kwargs["json"]["stream"], False)
+
+    def test_warm_up_skipped_in_mock_mode(self):
+        self.assertIsNone(app.start_warm_up())
+        tutor_ai.warm_up()  # tripwires in tearDown prove no network call
+
+    def test_warm_up_runs_in_background_thread(self):
+        os.environ["MOCK_MODE"] = "0"
+        with mock.patch("tutor_ai.requests.post", return_value=self._ok_response()) as post:
+            thread = app.start_warm_up()
+            self.assertIsNotNone(thread)
+            self.assertTrue(thread.daemon)
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+        post.assert_called_once()
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["messages"], [])
+        self.assertEqual(payload["keep_alive"], "30m")
+        self.assertIs(payload["stream"], False)
+
+    def test_warm_up_ignores_errors(self):
+        os.environ["MOCK_MODE"] = "0"
+        failures = (requests.ConnectionError("refused"), requests.Timeout("slow"),
+                    RuntimeError("boom"))
+        for exc in failures:
+            with self.subTest(exc=type(exc).__name__):
+                with mock.patch("tutor_ai.requests.post", side_effect=exc):
+                    self.assertIsNone(tutor_ai.warm_up())
+        with mock.patch("tutor_ai.requests.post", return_value=mock.Mock(status_code=404)):
+            self.assertIsNone(tutor_ai.warm_up())
+
+    def test_app_main_starts_warm_up(self):
+        with open(app.__file__, encoding="utf-8") as fh:
+            main_block = fh.read().split('if __name__ == "__main__":', 1)[1]
+        self.assertIn("start_warm_up()", main_block)
 
 
 if __name__ == "__main__":

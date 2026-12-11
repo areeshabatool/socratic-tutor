@@ -14,6 +14,9 @@ import requests
 DEFAULT_OLLAMA_URL = "http://localhost:11434/api/chat"
 DEFAULT_MODEL = "llama3.2"
 HISTORY_LIMIT = 10
+KEEP_ALIVE = "30m"   # keep the model loaded between messages (slow CPU-only laptops)
+NUM_PREDICT = 300    # cap reply length in tokens
+REPLY_LENGTH = " Reply in at most 4 short sentences."
 
 
 MODEL_TIMEOUT = (5, 180)  # (connect, read) seconds: the first reply may wait for the model to load
@@ -84,29 +87,36 @@ SOCRATIC_STAGES = {
     1: ("Concept Check",
         "Explain ONLY the underlying rule or concept in at most two short lines. "
         "Do NOT use any numbers, values or steps from the student's problem. "
-        "End by asking what the first step might be."),
+        "End by asking what the first step might be."
+        + REPLY_LENGTH),
     2: ("Guided Question",
         "Read the student's latest attempt. Ask exactly ONE guiding question that helps "
-        "them fix their reasoning or take the next step. Do not solve any step for them."),
+        "them fix their reasoning or take the next step. Do not solve any step for them."
+        + REPLY_LENGTH),
     3: ("Twin Example",
         "Show one fully worked twin example of the same kind of problem using DIFFERENT "
-        "numbers, explaining each step. Do NOT solve or touch the student's original problem."),
+        "numbers, explaining each step. Do NOT solve or touch the student's original problem."
+        + REPLY_LENGTH),
     4: ("Final Verification",
         "Give feedback on the student's METHOD. Whether their final answer is correct is "
         "decided by the app, not by you: follow the verdict below. If it is not yet correct, "
-        "point to the step to recheck without giving the final result."),
+        "point to the step to recheck without giving the final result."
+        + REPLY_LENGTH),
 }
 
 MEMORIZE_STEPS = {
     1: ("Plain-Language Breakdown",
         "Explain the material in plain, simple language a school student understands, "
-        "then give exactly one everyday analogy."),
+        "then give exactly one everyday analogy."
+        + REPLY_LENGTH),
     2: ("Chunking + Memory Hook",
         "Split the material into a few small chunks and give one memorable hook "
-        "(mnemonic, rhyme or image). Then ask the student to repeat it in their own words."),
+        "(mnemonic, rhyme or image). Then ask the student to repeat it in their own words."
+        + REPLY_LENGTH),
     3: ("Active Recall",
         "Compare the student's restatement with the material: say what they got right and "
-        "what they missed. Then give exactly one fill-in-the-blank sentence to practise."),
+        "what they missed. Then give exactly one fill-in-the-blank sentence to practise."
+        + REPLY_LENGTH),
 }
 
 SOCRATIC_BASE = (
@@ -159,7 +169,8 @@ def call_model(messages) -> str:
         "model": model_name(),
         "messages": messages,
         "stream": False,
-        "options": {"temperature": 0.3},
+        "keep_alive": KEEP_ALIVE,
+        "options": {"temperature": 0.3, "num_predict": NUM_PREDICT},
     }
     try:
         res = requests.post(ollama_url(), json=payload, timeout=MODEL_TIMEOUT)
@@ -182,6 +193,20 @@ def call_model(messages) -> str:
         raise TutorUnavailable("unexpected response format", TutorUnavailable.OLLAMA_ERROR,
                                200) from exc
     return content if isinstance(content, str) else str(content)
+
+
+def warm_up() -> None:
+    """Load the model into memory ahead of the first student message. Never raises.
+
+    An empty message list makes Ollama load the model without generating any text.
+    Does nothing in mock mode.
+    """
+    if mock_mode():
+        return
+    try:
+        call_model([])
+    except Exception:  # best effort: a real chat request will report any problem
+        pass
 
 
 def ollama_status() -> str:
