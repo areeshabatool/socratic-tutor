@@ -25,7 +25,7 @@ Local Flask app that coaches school students with hints and active recall and ne
   - Socratic: if `answer_verdict()` is CORRECT at any stage, reply as stage 4 and set solved=true
 - `POST /api/reveal {session_id, pin}` → 200 `{secret_answer}`; wrong PIN 403; 5 failures → 429 (even for the right PIN); `TUTOR_PIN` unset → 403 "Tutor PIN not configured"
 - 400 bad input (unknown mode, missing problem/material, empty message, message > 2000 chars); 404 unknown session; 503 on `TutorUnavailable` (stage does NOT advance) with a reason-specific message from `tutor_ai.unavailable_message()`: not running → "...Start Ollama with: ollama serve"; read timeout → model still loading/too slow; 404 → "run: ollama pull <model>"; other non-200 → Ollama's own error text (replaced by the generic message if it would leak the secret)
-- Socratic `check_answer`: if the message has `<letter> = <number>` assignments, all must equal the secret; otherwise the last number must. `solved` is sticky for the session.
+- Socratic final answer (same rule with or without a secret): the last `<letter> = <number>`, else the last number. A list of different guesses ("x = 4 or x = 5", "1 2 3 4 5") is never CORRECT (UNKNOWN). A wrong answer next to other numbers is UNKNOWN whether or not one of them is right (no probing); a lone wrong answer is INCORRECT. `solved` is sticky for the session.
 - Socratic `answer_verdict` (CORRECT/INCORRECT/UNKNOWN, given to the stage-4 prompt): with a secret, `check_answer` decides; without one, a one-variable equation in the problem ("Solve 3x + 5 = 20") is checked by substituting the student's value via `safe_eval` (AST walk: numbers, one letter, + - * / ** ^, brackets, "3x" = 3*x; never `eval`); anything else is UNKNOWN.
 
 ## Stages

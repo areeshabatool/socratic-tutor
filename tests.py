@@ -556,6 +556,53 @@ class VerdictTests(TutorTestCase):
             with self.subTest(problem=problem, message=message):
                 self.assertEqual(tutor_ai.answer_verdict(problem, message, None), expected)
 
+    def test_final_answer_rule_same_with_and_without_secret(self):
+        cases = [("3x = 15 so 3(5)+5=20", "UNKNOWN"),          # working, no final answer
+                 ("yeah like 3(5)+5=20", "UNKNOWN"),
+                 ("3x = 15, so x = 5, check 3(5)+5=20", "CORRECT"),
+                 ("x = 4? no wait, x = 5", "CORRECT"),          # last "x = N" counts
+                 ("x = 5? no wait, x = 4", "UNKNOWN"),          # wrong, other numbers present
+                 ("it is 5", "CORRECT"),
+                 ("it is 4", "INCORRECT"),
+                 ("x = 4", "INCORRECT"),
+                 ("1 2 3 4 5 6", "UNKNOWN"),                    # lists of guesses
+                 ("1 2 3 4 5", "UNKNOWN"),
+                 ("4, 5 or 6", "UNKNOWN"),
+                 ("maybe 4 or 5", "UNKNOWN"),
+                 ("x = 4 or x = 5", "UNKNOWN"),
+                 ("x=4? x=5?", "UNKNOWN"),
+                 ("x=1, x=2, x=3, x=4, x=5, x=6", "UNKNOWN"),
+                 ("I am stuck", None)]                          # secret: INCORRECT, none: UNKNOWN
+        for text, expected in cases:
+            for secret in ("5", None):
+                want = expected or ("INCORRECT" if secret else "UNKNOWN")
+                with self.subTest(text=text, secret=secret):
+                    self.assertEqual(tutor_ai.answer_verdict(self.EQ, text, secret), want)
+                    if secret:
+                        self.assertIs(tutor_ai.check_answer(text, secret), want == "CORRECT")
+
+    def test_extra_numbers_do_not_reveal_whether_one_is_right(self):
+        # A wrong final answer next to other numbers gets the same verdict whether or not one of
+        # those numbers is the answer, so one message can't test many candidates at once.
+        for secret in ("5", None):
+            with self.subTest(secret=secret):
+                with_answer = tutor_ai.answer_verdict(self.EQ, "3 4 5 6 then 18", secret)
+                without = tutor_ai.answer_verdict(self.EQ, "3 4 6 7 then 18", secret)
+                self.assertEqual(with_answer, without)
+                self.assertNotEqual(with_answer, "CORRECT")
+
+    def test_working_then_final_answer_solves_without_secret(self):
+        sid = self.sid(problem=self.EQ, secret=None)
+        self.assertFalse(self.chat(sid, "3x = 15 so 3(5)+5=20").get_json()["solved"])
+        self.assertFalse(self.chat(sid, "1 2 3 4 5").get_json()["solved"])
+        d = self.chat(sid, "3x = 15, so x = 5, check 3(5)+5=20").get_json()
+        self.assertEqual((d["solved"], d["stage"]), (True, 4))
+
+    def test_unknown_prompt_asks_for_final_answer(self):
+        prompt = self._stage4_prompt(self.EQ, "3x = 15 so 3(5)+5=20", "5")
+        self.assertIn(tutor_ai.VERDICT_INSTRUCTIONS["UNKNOWN"], prompt)
+        self.assertIn("So what is your final answer for x?", prompt)
+
     def test_secret_decides_verdict_when_given(self):
         self.assertEqual(tutor_ai.answer_verdict(self.EQ, "x = 5", "5"), "CORRECT")
         self.assertEqual(tutor_ai.answer_verdict(self.EQ, "x = 4", "5"), "INCORRECT")

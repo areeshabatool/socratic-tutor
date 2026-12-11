@@ -137,9 +137,10 @@ VERDICT_INSTRUCTIONS = {
     INCORRECT: ("INCORRECT. The student's answer is not right yet. Do NOT reveal the correct "
                 "answer. Encourage them and point to exactly ONE step of their working to "
                 "recheck."),
-    UNKNOWN: ("UNKNOWN. The app could not check the answer. NEVER say or suggest that the "
-              "student is wrong. Encourage them and ask them to check it themselves by putting "
-              "their answer back into the original problem."),
+    UNKNOWN: ("UNKNOWN. The app could not confirm a single final answer. NEVER say or suggest "
+              "that the student is wrong. Encourage them, ask for ONE clear final answer (for "
+              "example: \"So what is your final answer for x?\") and ask them to check it "
+              "themselves by putting their answer back into the original problem."),
 }
 
 MEMORIZE_BASE = (
@@ -405,25 +406,50 @@ def leaks_answer(text: str, secret) -> bool:
 
 _ASSIGN_RE = re.compile(
     r"(?<![\w.])[a-z]\s*=\s*(-?(?:\d+(?:\.\d+)?|\.\d+)(?:\s*/\s*\d+(?:\.\d+)?)?)(?!\w|\.\d)")
+# What may sit between the items of a list of guesses: "4, 5 or 6", "x = 4? x = 5", "4 and 5".
+_LIST_GAP_RE = re.compile(r"[\s,;?&]*(?:(?:or|and|maybe|perhaps)(?![a-z])[\s,;?&]*)*")
+
+
+def _ends_in_guess_list(items, text):
+    """items: (value, start, end) in text order. True if the last item is joined to an earlier
+    one with a different value by list separators only."""
+    values = {items[-1][0]} if items else set()
+    for (value, _, end), (_, start, _) in zip(reversed(items[:-1]), reversed(items[1:])):
+        if not _LIST_GAP_RE.fullmatch(text[end:start]):
+            break
+        values.add(value)
+    return len(values) > 1
+
+
+def _final_answer(student_text):
+    """(answer, is_list, all_numbers) for a student message, or (None, False, []) if no number.
+
+    The answer is the last "<letter> = <number>" if there is one, otherwise the last number.
+    is_list is True when that answer is one of a list of different guesses.
+    """
+    text = _THOUSANDS_RE.sub("", _fold(student_text or ""))
+    numbers = [(v, m.start(), m.end()) for m in _NUM_FIND_RE.finditer(text)
+               if (v := _to_fraction(m.group(0))) is not None]
+    assigned = [(v, m.start(), m.end()) for m in _ASSIGN_RE.finditer(text)
+                if (v := _to_fraction(m.group(1))) is not None]
+    items = assigned or numbers
+    if not items:
+        return None, False, []
+    return items[-1][0], _ends_in_guess_list(items, text), [v for v, _, _ in numbers]
 
 
 def check_answer(student_text: str, secret) -> bool:
     """True if the student's text gives the correct final answer.
 
-    Numeric secret: if the text has "<letter> = <number>" assignments, every one of them must
-    give exactly that value ("x = 5, check: 3(5) + 5 = 20"; "x = 4 or x = 5" does not count).
-    Otherwise the last number in the text must equal it.
+    Numeric secret: the student's final answer (see _final_answer) must equal it, and must not
+    be part of a list of guesses ("x = 4 or x = 5", "1 2 3 4 5").
     """
     if not student_text or secret is None or not str(secret).strip():
         return False
     value = _parse_numeric_secret(str(secret))
     if value is not None:
-        assigned = {_to_fraction(m) for m in _ASSIGN_RE.findall(
-            _THOUSANDS_RE.sub("", _fold(student_text)))}
-        if assigned:
-            return assigned == {value}
-        numbers = _numbers_in(student_text)
-        return bool(numbers) and numbers[-1] == value
+        answer, is_list, _ = _final_answer(student_text)
+        return answer is not None and not is_list and answer == value
     target = _normalize_answer(str(secret))
     said = _normalize_answer(student_text)
     return bool(target) and (said == target or said.endswith(" " + target))
@@ -565,36 +591,47 @@ def _equation(problem):
     return lhs_tree, rhs_tree, var
 
 
-def _student_values(student_text):
-    """The values the student gave: all "<letter> = <number>" assignments, else the last number."""
-    folded = _THOUSANDS_RE.sub("", _fold(student_text or ""))
-    assigned = [_to_fraction(m) for m in _ASSIGN_RE.findall(folded)]
-    assigned = [v for v in assigned if v is not None]
-    if assigned:
-        return assigned
-    numbers = _numbers_in(student_text or "")
-    return numbers[-1:]
-
-
 def answer_verdict(problem, student_text, secret=None) -> str:
     """CORRECT, INCORRECT or UNKNOWN for the student's answer, decided by code, never the model.
 
-    With a secret answer, check_answer() decides. Without one, a one-variable equation in the
-    problem is checked by substituting the student's value into both sides; anything else is
-    UNKNOWN.
+    The same rule applies with a numeric secret and with a one-variable equation in the
+    problem (checked by substituting into both sides). The answer is the last "x = N", else
+    the last number (_final_answer). Then:
+      - a list of different guesses ("x = 4 or x = 5", "1 2 3 4 5") is never CORRECT: UNKNOWN;
+      - a right answer is CORRECT;
+      - a wrong answer next to other numbers (working such as "3x = 15 so 3(5)+5=20") is
+        UNKNOWN, so the tutor asks for the final answer. This does not depend on whether one
+        of those numbers is right, so several numbers in one message can't be used to probe
+        for the answer;
+      - otherwise INCORRECT.
+    A text secret is compared by check_answer(). Anything else is UNKNOWN.
     """
-    if secret is not None and str(secret).strip():
+    has_secret = secret is not None and bool(str(secret).strip())
+    target = _parse_numeric_secret(str(secret)) if has_secret else None
+    if has_secret and target is None:
         return CORRECT if check_answer(student_text, secret) else INCORRECT
-    equation = _equation(problem)
-    values = _student_values(student_text)
-    if equation is None or not values:
+    equation = None if has_secret else _equation(problem)
+    if not has_secret and equation is None:
         return UNKNOWN
-    lhs, rhs, var = equation
-    try:
-        ok = all(_eval_node(lhs, {var: v}) == _eval_node(rhs, {var: v}) for v in values)
-    except (ValueError, RecursionError):
+
+    answer, is_list, numbers = _final_answer(student_text)
+    if answer is None:
+        return INCORRECT if has_secret else UNKNOWN
+    if is_list:
         return UNKNOWN
-    return CORRECT if ok else INCORRECT
+    if has_secret:
+        right = answer == target
+    else:
+        lhs, rhs, var = equation
+        try:
+            right = _eval_node(lhs, {var: answer}) == _eval_node(rhs, {var: answer})
+        except (ValueError, RecursionError):
+            return UNKNOWN
+    if right:
+        return CORRECT
+    if any(v != answer for v in numbers):
+        return UNKNOWN
+    return INCORRECT
 
 
 # ---------------------------------------------------------------- tutors
