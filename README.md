@@ -1,3 +1,5 @@
+[![tests](https://github.com/areeshabatool/socratic-tutor/actions/workflows/tests.yml/badge.svg)](https://github.com/areeshabatool/socratic-tutor/actions/workflows/tests.yml)
+
 # Socratic Hint-Ladder & Active Recall Tutor
 
 A local, private AI tutor for school students that guides them to the answer with a ladder of hints and never hands out homework answers.
