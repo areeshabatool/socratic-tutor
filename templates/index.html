@@ -206,6 +206,7 @@
         <label for="secret-answer">Tutor: secret answer (optional)</label>
         <input id="secret-answer" type="password" autocomplete="off" maxlength="200">
         <p class="hint">If a tutor or parent enters the answer here, the app makes sure the AI never says it.</p>
+        <p id="secret-tip" class="hint">Tip: add the answer so the tutor can confirm when the student is right.</p>
       </div>
       <div id="memorize-fields" hidden>
         <label for="material">Study material</label>
@@ -520,8 +521,14 @@
       $("problem").value = "";
       $("material").value = "";
     }
+    updateSecretTip();
     $("message").value = "";
     setComposerEnabled(false);
+  }
+
+  // The tip sits inside the Socratic fields, so it only shows in Socratic mode.
+  function updateSecretTip() {
+    $("secret-tip").hidden = $("secret-answer").value.trim() !== "";
   }
 
   function setMode(mode) {
@@ -560,6 +567,7 @@
       }
       var d = res.data;
       $("secret-answer").value = "";
+      updateSecretTip();
       hideBanner();
       state.sessionId = d.session_id;
       state.stage = d.stage;
@@ -571,7 +579,7 @@
       chip.hidden = state.mode !== "socratic";
       chip.className = "chip guard" + (d.guard_active ? "" : " off");
       chip.textContent = d.guard_active ? "🔒 Answer guard on"
-        : "🔓 No secret answer: guard off, can't detect solved";
+        : "🔓 No secret answer: guard off";
       var source = state.mode === "socratic" ? body.problem : body.material;
       $("summary-line").textContent = (state.mode === "socratic" ? "Problem: " : "Material: ")
         + (source.length > 160 ? source.slice(0, 160) + "…" : source);
@@ -710,6 +718,7 @@
     });
   }
   $("setup-form").addEventListener("submit", startSession);
+  $("secret-answer").addEventListener("input", updateSecretTip);
   $("composer").addEventListener("submit", sendMessage);
   $("message").addEventListener("keydown", onKeyDown);
   $("reveal-btn").addEventListener("click", reveal);

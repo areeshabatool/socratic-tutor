@@ -4,7 +4,7 @@ Local Flask app that coaches school students with hints and active recall and ne
 
 ## Files
 - `app.py`: Flask routes, server-side session store, deterministic stage progression, PIN reveal
-- `tutor_ai.py`: env config, `call_model()`, stage prompts, `leaks_answer()`, `check_answer()`, `ask_tutor()`, `memorize_coach()`
+- `tutor_ai.py`: env config, `call_model()`, stage prompts, `leaks_answer()`, `check_answer()`, `answer_verdict()`, `safe_eval()`, `ask_tutor()`, `memorize_coach()`
 - `templates/index.html`: single-page frontend
 - `tests.py`: unittest suite
 - `requirements.txt`: flask, requests (the only allowed third-party deps; everything else is stdlib)
@@ -22,10 +22,11 @@ Local Flask app that coaches school students with hints and active recall and ne
   → `{session_id, mode, stage: 1, max_stage: 4|3, stage_name, guard_active}`
 - `POST /api/chat {session_id, message}` → `{reply, stage, stage_name, max_stage, blocked, solved}`
   - `stage` = the stage this reply was written for; afterwards stage = min(stage + 1, max_stage)
-  - Socratic: if `check_answer()` is True at any stage, reply as stage 4 and set solved=true
+  - Socratic: if `answer_verdict()` is CORRECT at any stage, reply as stage 4 and set solved=true
 - `POST /api/reveal {session_id, pin}` → 200 `{secret_answer}`; wrong PIN 403; 5 failures → 429 (even for the right PIN); `TUTOR_PIN` unset → 403 "Tutor PIN not configured"
 - 400 bad input (unknown mode, missing problem/material, empty message, message > 2000 chars); 404 unknown session; 503 on `TutorUnavailable` (stage does NOT advance) with a reason-specific message from `tutor_ai.unavailable_message()`: not running → "...Start Ollama with: ollama serve"; read timeout → model still loading/too slow; 404 → "run: ollama pull <model>"; other non-200 → Ollama's own error text (replaced by the generic message if it would leak the secret)
 - Socratic `check_answer`: if the message has `<letter> = <number>` assignments, all must equal the secret; otherwise the last number must. `solved` is sticky for the session.
+- Socratic `answer_verdict` (CORRECT/INCORRECT/UNKNOWN, given to the stage-4 prompt): with a secret, `check_answer` decides; without one, a one-variable equation in the problem ("Solve 3x + 5 = 20") is checked by substituting the student's value via `safe_eval` (AST walk: numbers, one letter, + - * / ** ^, brackets, "3x" = 3*x; never `eval`); anything else is UNKNOWN.
 
 ## Stages
 - Socratic 1-4: Concept Check, Guided Question, Twin Example, Final Verification

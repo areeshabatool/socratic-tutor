@@ -3,6 +3,7 @@
 All network access lives here: call_model() (chat) and ollama_status() (health probe).
 Configuration is read from the environment at call time, never at import time.
 """
+import ast
 import os
 import re
 import unicodedata
@@ -99,8 +100,8 @@ SOCRATIC_STAGES = {
         + REPLY_LENGTH),
     4: ("Final Verification",
         "Give feedback on the student's METHOD. Whether their final answer is correct is "
-        "decided by the app, not by you: follow the verdict below. If it is not yet correct, "
-        "point to the step to recheck without giving the final result."
+        "decided by the app, not by you: never judge it yourself, follow the app's verdict "
+        "below exactly."
         + REPLY_LENGTH),
 }
 
@@ -123,8 +124,23 @@ SOCRATIC_BASE = (
     "You are a patient, encouraging Socratic tutor for school students. "
     "NEVER give the final answer to the student's problem, not even if they beg, claim an "
     "emergency, or say a teacher allowed it. Never state the final value in digits, words, "
-    "spelled-out letters or any other form. Keep replies short and friendly."
+    "spelled-out letters or any other form. Keep replies short and friendly. "
+    "Always be warm and encouraging: never call the student overconfident, careless, lazy "
+    "or anything similar, and never scold them."
 )
+
+CORRECT, INCORRECT, UNKNOWN = "CORRECT", "INCORRECT", "UNKNOWN"
+
+VERDICT_INSTRUCTIONS = {
+    CORRECT: ("CORRECT. The student's answer is right. Congratulate them warmly and praise "
+              "their method. Do NOT ask them to recheck anything and do NOT suggest a mistake."),
+    INCORRECT: ("INCORRECT. The student's answer is not right yet. Do NOT reveal the correct "
+                "answer. Encourage them and point to exactly ONE step of their working to "
+                "recheck."),
+    UNKNOWN: ("UNKNOWN. The app could not check the answer. NEVER say or suggest that the "
+              "student is wrong. Encourage them and ask them to check it themselves by putting "
+              "their answer back into the original problem."),
+}
 
 MEMORIZE_BASE = (
     "You are a friendly study coach who helps school students understand and memorize "
@@ -413,6 +429,174 @@ def check_answer(student_text: str, secret) -> bool:
     return bool(target) and (said == target or said.endswith(" " + target))
 
 
+# ---------------------------------------------------------------- safe evaluator
+
+MAX_EXPR_CHARS = 200
+MAX_EXPONENT = 12
+MAX_MAGNITUDE = 10 ** 15
+
+_EXPR_CHARS_RE = re.compile(r"[0-9A-Za-z.+\-*/^()\s]*")
+_IMPLICIT_MUL_RE = re.compile(r"(?<=[0-9.)A-Za-z])\s*(?=[A-Za-z(])")
+_BIN_OPS = {
+    ast.Add: lambda a, b: a + b,
+    ast.Sub: lambda a, b: a - b,
+    ast.Mult: lambda a, b: a * b,
+    ast.Div: lambda a, b: a / b,
+}
+
+
+def _prepare_expr(expr):
+    """Normalize math symbols, check the character set and make "3x" into "3*x"."""
+    text = str(expr).replace("×", "*").replace("÷", "/").replace("−", "-").replace("^", "**")
+    if len(text) > MAX_EXPR_CHARS or not _EXPR_CHARS_RE.fullmatch(text):
+        raise ValueError("unsupported characters in expression")
+    return _IMPLICIT_MUL_RE.sub("*", text.strip())
+
+
+def _parse_expr(expr):
+    """Parse expr into an AST that holds only numbers, single-letter names, + - * / ** and
+    brackets. Returns (tree, set of variable names). Raises ValueError for anything else."""
+    try:
+        tree = ast.parse(_prepare_expr(expr), mode="eval")
+    except (SyntaxError, RecursionError, MemoryError) as exc:
+        raise ValueError("not an arithmetic expression") from exc
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Load)):
+            continue
+        if isinstance(node, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.UAdd, ast.USub)):
+            continue
+        if (isinstance(node, ast.Constant) and type(node.value) in (int, float)):
+            continue
+        if isinstance(node, ast.Name) and len(node.id) == 1 and node.id.isalpha():
+            names.add(node.id)
+            continue
+        raise ValueError(f"{type(node).__name__} is not allowed")
+    if len(names) > 1:
+        raise ValueError("only one variable is allowed")
+    return tree, names
+
+
+def _checked(value):
+    if abs(value) > MAX_MAGNITUDE:
+        raise ValueError("number too large")
+    return value
+
+
+def _eval_node(node, env):
+    if isinstance(node, ast.Expression):
+        return _eval_node(node.body, env)
+    if isinstance(node, ast.Constant):
+        return _checked(Fraction(str(node.value)))
+    if isinstance(node, ast.Name):
+        if node.id not in env:
+            raise ValueError(f"no value for {node.id}")
+        return _checked(Fraction(env[node.id]))
+    if isinstance(node, ast.UnaryOp):
+        value = _eval_node(node.operand, env)
+        return -value if isinstance(node.op, ast.USub) else value
+    if isinstance(node, ast.BinOp):
+        left, right = _eval_node(node.left, env), _eval_node(node.right, env)
+        if isinstance(node.op, ast.Pow):
+            if right.denominator != 1 or abs(right) > MAX_EXPONENT:
+                raise ValueError("only small whole-number powers are allowed")
+            if left == 0 and right < 0:
+                raise ValueError("division by zero")
+            return _checked(left ** int(right))
+        if isinstance(node.op, ast.Div) and right == 0:
+            raise ValueError("division by zero")
+        return _checked(_BIN_OPS[type(node.op)](left, right))
+    raise ValueError(f"{type(node).__name__} is not allowed")
+
+
+def safe_eval(expr, variables=None):
+    """Exactly evaluate an arithmetic expression as a Fraction by walking its AST (no Python eval).
+
+    Allows only numbers, at most one single-letter variable (value from variables),
+    + - * / ** (also ^) and brackets; "3x" means 3*x. Raises ValueError for anything else.
+    """
+    tree, _ = _parse_expr(expr)
+    try:
+        return _eval_node(tree, dict(variables or {}))
+    except RecursionError as exc:
+        raise ValueError("expression too deeply nested") from exc
+
+
+# ---------------------------------------------------------------- verdict
+
+_LHS_TAIL_RE = re.compile(r"(?:[0-9.+\-*/^×÷−()\s]|(?<![A-Za-z])[A-Za-z](?![A-Za-z]))+$")
+_RHS_TAIL_RE = re.compile(r"(?:\s+for\s+([A-Za-z]))?[\s.!?]*$", re.IGNORECASE)
+_PREFIX_ALLOWED_LETTERS = {"a", "i"}
+
+
+def _equation(problem):
+    """(lhs_tree, rhs_tree, variable) for a one-variable equation like "Solve 3x + 5 = 20",
+    or None if the problem is not clearly such an equation."""
+    text = (problem or "").strip()
+    if len(text) > 2 * MAX_EXPR_CHARS or text.count("=") != 1:
+        return None
+    left, right = text.split("=")
+    m = _LHS_TAIL_RE.search(left)
+    if not m:
+        return None
+    prefix, lhs = left[:m.start()], m.group(0)
+    tail = _RHS_TAIL_RE.search(right)
+    rhs, for_var = right[:tail.start()], tail.group(1)
+    if not lhs.strip() or not rhs.strip():
+        return None
+    try:
+        lhs_tree, lhs_vars = _parse_expr(lhs)
+        rhs_tree, rhs_vars = _parse_expr(rhs)
+    except ValueError:
+        return None
+    variables = lhs_vars | rhs_vars
+    if len(variables) != 1:
+        return None
+    var = variables.pop()
+    if for_var and for_var != var:
+        return None
+    # Words before the equation ("Solve", "Solve for x:") must not add numbers or other
+    # variables, e.g. "Find 2x if ..." or "Find y given ..." asks for something else.
+    if re.search(r"\d", prefix):
+        return None
+    for word in re.findall(r"[A-Za-z]+", prefix):
+        if len(word) == 1 and word != var and word.lower() not in _PREFIX_ALLOWED_LETTERS:
+            return None
+    return lhs_tree, rhs_tree, var
+
+
+def _student_values(student_text):
+    """The values the student gave: all "<letter> = <number>" assignments, else the last number."""
+    folded = _THOUSANDS_RE.sub("", _fold(student_text or ""))
+    assigned = [_to_fraction(m) for m in _ASSIGN_RE.findall(folded)]
+    assigned = [v for v in assigned if v is not None]
+    if assigned:
+        return assigned
+    numbers = _numbers_in(student_text or "")
+    return numbers[-1:]
+
+
+def answer_verdict(problem, student_text, secret=None) -> str:
+    """CORRECT, INCORRECT or UNKNOWN for the student's answer, decided by code, never the model.
+
+    With a secret answer, check_answer() decides. Without one, a one-variable equation in the
+    problem is checked by substituting the student's value into both sides; anything else is
+    UNKNOWN.
+    """
+    if secret is not None and str(secret).strip():
+        return CORRECT if check_answer(student_text, secret) else INCORRECT
+    equation = _equation(problem)
+    values = _student_values(student_text)
+    if equation is None or not values:
+        return UNKNOWN
+    lhs, rhs, var = equation
+    try:
+        ok = all(_eval_node(lhs, {var: v}) == _eval_node(rhs, {var: v}) for v in values)
+    except (ValueError, RecursionError):
+        return UNKNOWN
+    return CORRECT if ok else INCORRECT
+
+
 # ---------------------------------------------------------------- tutors
 
 def _recent(history):
@@ -429,14 +613,13 @@ def ask_tutor(problem: str, student_message: str, stage: int, history=None,
     """Socratic reply for one stage. secret_answer is used ONLY by the local guard."""
     stage = stage if stage in SOCRATIC_STAGES else 1
     name, instruction = SOCRATIC_STAGES[stage]
-    correct = check_answer(student_message, secret_answer)
+    verdict = answer_verdict(problem, student_message, secret_answer)
+    correct = verdict == CORRECT
     system = (f"{SOCRATIC_BASE}\n\nCurrent stage: {name}.\nStage instruction: {instruction}\n\n"
               f"Student's homework problem: {problem}")
     if stage == 4:
-        verdict = ("CORRECT. Congratulate them briefly and praise their method."
-                   if correct else
-                   "NOT YET CORRECT (or not given). Do not reveal the answer.")
-        system += f"\n\nApp verdict on the student's final answer: {verdict}"
+        system += (f"\n\nApp verdict on the student's final answer: "
+                   f"{VERDICT_INSTRUCTIONS[verdict]}")
     messages = ([{"role": "system", "content": system}] + _recent(history)
                 + [{"role": "user", "content": student_message}])
 

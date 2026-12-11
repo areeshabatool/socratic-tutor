@@ -148,7 +148,8 @@ def chat():
     solved_now = False
     try:
         if mode == "socratic":
-            solved_now = tutor_ai.check_answer(message, secret)
+            verdict = tutor_ai.answer_verdict(problem, message, secret)
+            solved_now = verdict == tutor_ai.CORRECT
             if solved_now:
                 stage = max_stage
             result = tutor_ai.ask_tutor(problem, message, stage, history, secret)

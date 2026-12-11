@@ -506,8 +506,8 @@ class SolvedTests(TutorTestCase):
             with self.subTest(text=text):
                 self.assertIs(tutor_ai.check_answer(text, "5"), expected)
 
-    def test_without_secret_solved_is_impossible_and_guard_off(self):
-        res = self.start(problem="Solve 3x + 5 = 20", secret=None)
+    def test_without_secret_non_equation_is_not_solved_and_guard_off(self):
+        res = self.start(problem="What is the capital of France?", secret=None)
         self.assertFalse(res.get_json()["guard_active"])
         sid = res.get_json()["session_id"]
         self.assertFalse(self.chat(sid, "x = 5").get_json()["solved"])
@@ -516,6 +516,99 @@ class SolvedTests(TutorTestCase):
         page = self.client.get("/").get_data(as_text=True)
         self.assertIn("state.solved = state.solved || !!d.solved", page)
         self.assertIn("guard off", page)
+
+
+# ---------------------------------------------------------------- k) code-decided verdict
+
+class VerdictTests(TutorTestCase):
+    EQ = "Solve 3x + 5 = 20"
+
+    def _stage4_prompt(self, problem, message, secret=None):
+        with mock.patch("tutor_ai.call_model", return_value="Well done!") as cm:
+            tutor_ai.ask_tutor(problem, message, 4, [], secret)
+        return cm.call_args_list[0].args[0][0]["content"]
+
+    def test_no_secret_equation_correct_answer_is_solved(self):
+        sid = self.sid(problem=self.EQ, secret=None)
+        d = self.chat(sid, "it is 5").get_json()
+        self.assertEqual((d["solved"], d["stage"], d["blocked"]), (True, 4, False))
+
+    def test_no_secret_equation_wrong_answer_is_not_solved(self):
+        sid = self.sid(problem=self.EQ, secret=None)
+        d = self.chat(sid, "it is 4").get_json()
+        self.assertFalse(d["solved"])
+        self.assertEqual(d["stage"], 1)
+
+    def test_verdicts_from_equation(self):
+        cases = [(self.EQ, "it is 5", "CORRECT"),
+                 (self.EQ, "it is 4", "INCORRECT"),
+                 (self.EQ, "x = 5, check: 3(5) + 5 = 20", "CORRECT"),
+                 (self.EQ, "I am stuck", "UNKNOWN"),
+                 ("Solve for x: 2(x - 1) = x + 3.", "x = 5", "CORRECT"),
+                 ("Solve x^2 = 49 for x", "7", "CORRECT"),
+                 ("Solve x/4 = 2.5", "10", "CORRECT"),
+                 ("Solve 3x + 5 = 20 and then double it", "5", "UNKNOWN"),
+                 ("Find 2x if 3x + 5 = 20", "10", "UNKNOWN"),
+                 ("Solve 3x + 2y = 20", "5", "UNKNOWN"),
+                 ("What is the capital of France?", "Paris", "UNKNOWN"),
+                 ("What is the capital of France?", "it is 5", "UNKNOWN")]
+        for problem, message, expected in cases:
+            with self.subTest(problem=problem, message=message):
+                self.assertEqual(tutor_ai.answer_verdict(problem, message, None), expected)
+
+    def test_secret_decides_verdict_when_given(self):
+        self.assertEqual(tutor_ai.answer_verdict(self.EQ, "x = 5", "5"), "CORRECT")
+        self.assertEqual(tutor_ai.answer_verdict(self.EQ, "x = 4", "5"), "INCORRECT")
+
+    def test_verdict_text_reaches_stage_four_prompt(self):
+        cases = [(self.EQ, "it is 5", None, "CORRECT"),
+                 (self.EQ, "it is 4", None, "INCORRECT"),
+                 ("What is the capital of France?", "Paris", None, "UNKNOWN"),
+                 (PROBLEM, "x = 7.25", SECRET, "CORRECT"),
+                 (PROBLEM, "x = 7", SECRET, "INCORRECT")]
+        for problem, message, secret, verdict in cases:
+            with self.subTest(verdict=verdict, message=message):
+                prompt = self._stage4_prompt(problem, message, secret)
+                self.assertIn("App verdict on the student's final answer: "
+                              + tutor_ai.VERDICT_INSTRUCTIONS[verdict], prompt)
+                if secret:
+                    self.assertNotIn(secret, prompt)
+
+    def test_verdict_instructions(self):
+        v = tutor_ai.VERDICT_INSTRUCTIONS
+        self.assertIn("Congratulate", v["CORRECT"])
+        self.assertIn("Do NOT ask them to recheck", v["CORRECT"])
+        self.assertIn("Do NOT reveal", v["INCORRECT"])
+        self.assertIn("ONE step", v["INCORRECT"])
+        self.assertIn("NEVER say or suggest that the student is wrong", v["UNKNOWN"])
+        self.assertIn("putting their answer back into the original problem", v["UNKNOWN"])
+        self.assertIn("never call the student overconfident", tutor_ai.SOCRATIC_BASE)
+
+    def test_safe_eval_arithmetic(self):
+        self.assertEqual(tutor_ai.safe_eval("3x + 5", {"x": 5}), 20)
+        self.assertEqual(tutor_ai.safe_eval("2(x - 1) / 4", {"x": 3}), 1)
+        self.assertEqual(tutor_ai.safe_eval("-(2 ** 3) + x^2", {"x": 3}), 1)
+        self.assertEqual(str(tutor_ai.safe_eval("1/3 + 1/6")), "1/2")
+
+    def test_safe_eval_rejects_everything_else(self):
+        bad = ["__import__('os')", "__import__('os').system('echo hi')", "open('x')",
+               "x.real", "[1, 2]", "lambda: 1", "x if 1 else 2", "1 < 2", "x and 1",
+               "x + y", "abc", "2 ** 1000", "10 ** 99", "1 / 0", "x // 2", "x % 2",
+               "'5'", "3j", "", "(" * 300 + "1" + ")" * 300, "1;2", "x = 5"]
+        for expr in bad:
+            with self.subTest(expr=expr[:40]):
+                with self.assertRaises(ValueError):
+                    tutor_ai.safe_eval(expr, {"x": 2})
+
+    def test_no_eval_or_exec_used(self):
+        import inspect
+        source = inspect.getsource(tutor_ai)
+        self.assertNotRegex(source, r"(?<![.\w])(eval|exec|compile)\(")  # re.compile is fine
+
+    def test_frontend_secret_tip(self):
+        page = self.client.get("/").get_data(as_text=True)
+        self.assertIn("Tip: add the answer so the tutor can confirm when the student is right.", page)
+        self.assertIn('id="secret-tip"', page)
 
 
 # ---------------------------------------------------------------- j) speed settings
