@@ -163,6 +163,8 @@
   .tts label { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-size: .85rem; color: var(--muted); }
   .tts input[type=range] { width: 90px; accent-color: var(--accent); }
   .speak-btn { padding: 0 6px; font-size: .8rem; line-height: 1.4; border-radius: 8px; }
+  body:not(.tts-ready) .speak-btn { display: none; }
+  .tts-note { font-size: .8rem; color: var(--muted); }
 
   @media (max-width: 480px) {
     .wrap { padding: 8px; }
@@ -177,6 +179,7 @@
   <header>
     <h1>🦉 Socratic Tutor</h1>
     <span id="status-chip" class="chip neutral" role="status">Checking…</span>
+    <span id="tts-note" class="tts-note" hidden>No offline voice found</span>
     <span id="tts-controls" class="tts" hidden>
       <button id="tts-toggle" type="button" aria-pressed="false">🔊 Read replies aloud</button>
       <label for="tts-rate">Speed
@@ -265,17 +268,22 @@
   };
   var revealTimer = null;
 
-  // ---------- read aloud (Web Speech API, voices on this device preferred)
+  // ---------- read aloud (Web Speech API, on-device voices ONLY)
   // Only tutor replies from /api/chat are ever spoken: they already passed the
   // server's answer guard. The Tutor-only reveal panel is never spoken.
+  // If no voice has localService === true, nothing is spoken and the controls stay hidden.
   var synth = ("speechSynthesis" in window && typeof window.SpeechSynthesisUtterance === "function")
     ? window.speechSynthesis : null;
-  var tts = { on: false, rate: 1 };
+  var tts = { on: false, rate: 1, ready: false };
+
+  function localVoices() {
+    if (!synth) return [];
+    return (synth.getVoices() || []).filter(function (v) { return v.localService === true; });
+  }
 
   function pickVoice() {
-    var voices = synth.getVoices() || [];
-    var local = voices.filter(function (v) { return v.localService === true; });
-    if (!local.length) return null;  // let the browser use its default voice
+    var local = localVoices();
+    if (!local.length) return null;
     var lang = (document.documentElement.lang || "en").toLowerCase();
     function match(v) { return (v.lang || "").toLowerCase().indexOf(lang) === 0; }
     return local.filter(function (v) { return match(v) && v.default; })[0]
@@ -287,16 +295,18 @@
   }
 
   function speak(text) {
-    if (!synth || !text) return;
+    if (!synth || !text || !tts.ready) return;
     stopSpeaking();
     var voice = pickVoice();
+    if (!voice) return;  // never fall back to a possibly online voice
     // Speak sentence by sentence: some browsers cut off long utterances.
     var parts = String(text).match(/[^.!?\n]+[.!?]*|[.!?]+/g) || [String(text)];
     parts.forEach(function (part) {
       part = part.trim();
       if (!part) return;
       var u = new SpeechSynthesisUtterance(part);
-      if (voice) { u.voice = voice; u.lang = voice.lang; }
+      u.voice = voice;
+      u.lang = voice.lang;
       u.rate = tts.rate;
       synth.speak(u);
     });
@@ -308,13 +318,31 @@
     if (!on) stopSpeaking();
   }
 
-  function initTts() {
-    if (!synth) return;  // controls stay hidden
-    $("tts-controls").hidden = false;
-    if (typeof synth.addEventListener === "function") {
-      synth.addEventListener("voiceschanged", function () { synth.getVoices(); });
+  // Voices can load after the page does, so this runs again on voiceschanged.
+  // finalCheck: show the "No offline voice found" note (not before voices had a chance to load).
+  function refreshVoices(finalCheck) {
+    var ready = localVoices().length > 0;
+    tts.ready = ready;
+    $("tts-controls").hidden = !ready;
+    document.body.classList.toggle("tts-ready", ready);
+    if (ready) {
+      $("tts-note").hidden = true;
+    } else {
+      if (tts.on) setTtsOn(false);
+      stopSpeaking();
+      if (finalCheck) $("tts-note").hidden = false;
     }
-    synth.getVoices();
+  }
+
+  function initTts() {
+    if (!synth) { $("tts-note").hidden = false; return; }  // controls stay hidden
+    if (typeof synth.addEventListener === "function") {
+      synth.addEventListener("voiceschanged", function () {
+        refreshVoices((synth.getVoices() || []).length > 0);
+      });
+    }
+    refreshVoices(false);
+    setTimeout(function () { refreshVoices(true); }, 2000);
     $("tts-toggle").addEventListener("click", function () { setTtsOn(!tts.on); });
     $("tts-rate").addEventListener("input", function () {
       var r = parseFloat(this.value);
