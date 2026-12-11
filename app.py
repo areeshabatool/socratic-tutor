@@ -20,7 +20,7 @@ MAX_TEXT_CHARS = 10000
 MAX_HISTORY = 50
 MAX_PIN_FAILURES = 5
 MODES = {"socratic": tutor_ai.SOCRATIC_STAGES, "memorize": tutor_ai.MEMORIZE_STEPS}
-UNAVAILABLE_MSG = "The tutor model is not reachable. Start Ollama with: ollama serve"
+UNAVAILABLE_FALLBACK = "The tutor model is not reachable. Start Ollama with: ollama serve"
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
@@ -156,8 +156,11 @@ def chat():
         else:
             reply = tutor_ai.memorize_coach(material, message, stage, history)["reply"]
             blocked = False
-    except tutor_ai.TutorUnavailable:
-        return _error(UNAVAILABLE_MSG, 503)  # stage is NOT advanced
+    except tutor_ai.TutorUnavailable as exc:
+        msg = tutor_ai.unavailable_message(exc)
+        if secret and tutor_ai.leaks_answer(msg, secret):  # Ollama's text is never trusted
+            msg = UNAVAILABLE_FALLBACK
+        return _error(msg, 503)  # stage is NOT advanced
 
     with _lock:
         session["stage"] = min(stage + 1, max_stage)

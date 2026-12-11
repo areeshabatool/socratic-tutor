@@ -76,6 +76,7 @@
   .chip.bad { color: var(--bad); background: var(--bad-bg); }
   .chip.neutral { color: var(--muted); background: var(--tutor); }
   .chip.guard { color: var(--ok); background: var(--ok-bg); }
+  .chip.guard.off { color: var(--warn); background: var(--warn-bg); }
   .chip.guard::before, .chip.plain::before { display: none; }
 
   button, textarea, input { font: inherit; color: inherit; }
@@ -237,7 +238,7 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var MSG_503 = "Ollama isn't running — start it with: ollama serve";
+  var MSG_503 = "The tutor model is not reachable. Start Ollama with: ollama serve";
   var MSG_NET = "Can't reach the tutor server. Is the app still running?";
 
   var state = {
@@ -273,7 +274,6 @@
   function hideBanner() { $("banner").hidden = true; }
 
   function errorText(res, fallback) {
-    if (res.status === 503) return MSG_503;
     return (res.data && typeof res.data.error === "string" && res.data.error) || fallback;
   }
 
@@ -403,8 +403,9 @@
     $("setup-panel").hidden = false;
     $("setup-error").hidden = true;
     $("start-btn").disabled = false;
-    $("secret-answer").value = "";
     if (clearInputs) {
+      // problem and secret answer are cleared together, so a kept problem never loses its guard
+      $("secret-answer").value = "";
       $("problem").value = "";
       $("material").value = "";
     }
@@ -421,7 +422,8 @@
     $("socratic-fields").hidden = mode !== "socratic";
     $("memorize-fields").hidden = mode !== "memorize";
     $("tutor-reveal").hidden = mode !== "socratic";
-    resetSession(false);
+    // After a session the secret field is already empty: clear the problem too.
+    resetSession(!!state.sessionId);
   }
 
   function startSession(evt) {
@@ -454,7 +456,11 @@
       state.stageName = d.stage_name;
       state.solved = false;
 
-      $("guard-chip").hidden = !d.guard_active;
+      var chip = $("guard-chip");
+      chip.hidden = state.mode !== "socratic";
+      chip.className = "chip guard" + (d.guard_active ? "" : " off");
+      chip.textContent = d.guard_active ? "🔒 Answer guard on"
+        : "🔓 No secret answer: guard off, can't detect solved";
       var source = state.mode === "socratic" ? body.problem : body.material;
       $("summary-line").textContent = (state.mode === "socratic" ? "Problem: " : "Material: ")
         + (source.length > 160 ? source.slice(0, 160) + "…" : source);
@@ -496,7 +502,7 @@
       if (sid !== state.sessionId) return;
       if (!res.ok) {
         if (res.status === 503) {
-          showBanner(MSG_503);
+          showBanner(errorText(res, MSG_503));
         } else if (res.status === 404) {
           showBanner("This session has expired. Press \"New session\" to start again.");
         } else {
@@ -510,7 +516,7 @@
       state.stage = d.stage;
       state.maxStage = d.max_stage;
       state.stageName = d.stage_name;
-      state.solved = !!d.solved;
+      state.solved = state.solved || !!d.solved;  // once solved, stays solved
       addMessage("tutor", d.reply, {
         blocked: !!d.blocked,
         stageLabel: d.stage_name

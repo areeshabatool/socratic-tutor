@@ -16,8 +16,52 @@ DEFAULT_MODEL = "llama3.2"
 HISTORY_LIMIT = 10
 
 
+MODEL_TIMEOUT = (5, 180)  # (connect, read) seconds: the first reply may wait for the model to load
+ERROR_TEXT_LIMIT = 300
+
+
 class TutorUnavailable(Exception):
-    """The language model could not be reached or answered with an error."""
+    """The language model could not be reached or answered with an error.
+
+    reason is one of NOT_RUNNING, LOADING, MODEL_MISSING, OLLAMA_ERROR; detail is
+    Ollama's own error text (OLLAMA_ERROR only).
+    """
+    NOT_RUNNING = "not_running"
+    LOADING = "loading"
+    MODEL_MISSING = "model_missing"
+    OLLAMA_ERROR = "ollama_error"
+
+    def __init__(self, detail="", reason=NOT_RUNNING, status=None):
+        super().__init__(detail or reason)
+        self.reason = reason
+        self.detail = detail
+        self.status = status
+
+
+def unavailable_message(exc: "TutorUnavailable") -> str:
+    """Plain-language explanation of a TutorUnavailable, for the 503 response."""
+    model = model_name()
+    if exc.reason == TutorUnavailable.LOADING:
+        return (f"The model ({model}) is still loading or too slow to answer "
+                f"(no reply within {MODEL_TIMEOUT[1]} s). Wait a moment and send your message again.")
+    if exc.reason == TutorUnavailable.MODEL_MISSING:
+        return f"The model {model} is not installed. In a terminal, run: ollama pull {model}"
+    if exc.reason == TutorUnavailable.OLLAMA_ERROR:
+        code = f" (HTTP {exc.status})" if exc.status else ""
+        return f"Ollama returned an error{code}: {exc.detail or 'no details given'}"
+    return "Ollama isn't running (connection refused). Start Ollama with: ollama serve"
+
+
+def _error_text(res) -> str:
+    try:
+        data = res.json()
+        text = data.get("error") if isinstance(data, dict) else None
+    except ValueError:
+        text = None
+    if not isinstance(text, str) or not text.strip():
+        text = getattr(res, "text", "") or ""
+    text = " ".join(str(text).split())
+    return text[:ERROR_TEXT_LIMIT]
 
 
 # ---------------------------------------------------------------- config
@@ -118,17 +162,25 @@ def call_model(messages) -> str:
         "options": {"temperature": 0.3},
     }
     try:
-        res = requests.post(ollama_url(), json=payload, timeout=60)
-    except (requests.ConnectionError, requests.Timeout) as exc:
-        raise TutorUnavailable("Could not reach the model server.") from exc
+        res = requests.post(ollama_url(), json=payload, timeout=MODEL_TIMEOUT)
+    except requests.ConnectTimeout as exc:  # also a ConnectionError: could not connect at all
+        raise TutorUnavailable("connect timeout", TutorUnavailable.NOT_RUNNING) from exc
+    except requests.Timeout as exc:  # connected, but no reply in time: loading or too slow
+        raise TutorUnavailable("read timeout", TutorUnavailable.LOADING) from exc
+    except requests.ConnectionError as exc:
+        raise TutorUnavailable("connection refused", TutorUnavailable.NOT_RUNNING) from exc
     except requests.RequestException as exc:
-        raise TutorUnavailable("Model request failed.") from exc
+        raise TutorUnavailable(type(exc).__name__, TutorUnavailable.OLLAMA_ERROR) from exc
     if res.status_code != 200:
-        raise TutorUnavailable(f"Model server returned HTTP {res.status_code}.")
+        text = _error_text(res)
+        if res.status_code == 404 and ("model" in text.lower() or not text):
+            raise TutorUnavailable(text, TutorUnavailable.MODEL_MISSING, 404)
+        raise TutorUnavailable(text, TutorUnavailable.OLLAMA_ERROR, res.status_code)
     try:
         content = res.json()["message"]["content"]
     except (ValueError, KeyError, TypeError) as exc:
-        raise TutorUnavailable("Model server returned an unexpected response.") from exc
+        raise TutorUnavailable("unexpected response format", TutorUnavailable.OLLAMA_ERROR,
+                               200) from exc
     return content if isinstance(content, str) else str(content)
 
 
@@ -310,12 +362,25 @@ def leaks_answer(text: str, secret) -> bool:
     return _tokens_spell(tokens, target) or _tokens_spell(tokens, target[::-1])
 
 
+_ASSIGN_RE = re.compile(
+    r"(?<![\w.])[a-z]\s*=\s*(-?(?:\d+(?:\.\d+)?|\.\d+)(?:\s*/\s*\d+(?:\.\d+)?)?)(?!\w|\.\d)")
+
+
 def check_answer(student_text: str, secret) -> bool:
-    """True if the student's text gives the correct final answer."""
+    """True if the student's text gives the correct final answer.
+
+    Numeric secret: if the text has "<letter> = <number>" assignments, every one of them must
+    give exactly that value ("x = 5, check: 3(5) + 5 = 20"; "x = 4 or x = 5" does not count).
+    Otherwise the last number in the text must equal it.
+    """
     if not student_text or secret is None or not str(secret).strip():
         return False
     value = _parse_numeric_secret(str(secret))
     if value is not None:
+        assigned = {_to_fraction(m) for m in _ASSIGN_RE.findall(
+            _THOUSANDS_RE.sub("", _fold(student_text)))}
+        if assigned:
+            return assigned == {value}
         numbers = _numbers_in(student_text)
         return bool(numbers) and numbers[-1] == value
     target = _normalize_answer(str(secret))

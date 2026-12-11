@@ -24,7 +24,8 @@ Local Flask app that coaches school students with hints and active recall and ne
   - `stage` = the stage this reply was written for; afterwards stage = min(stage + 1, max_stage)
   - Socratic: if `check_answer()` is True at any stage, reply as stage 4 and set solved=true
 - `POST /api/reveal {session_id, pin}` → 200 `{secret_answer}`; wrong PIN 403; 5 failures → 429 (even for the right PIN); `TUTOR_PIN` unset → 403 "Tutor PIN not configured"
-- 400 bad input (unknown mode, missing problem/material, empty message, message > 2000 chars); 404 unknown session; 503 "Start Ollama with: ollama serve" on `TutorUnavailable` (stage does NOT advance)
+- 400 bad input (unknown mode, missing problem/material, empty message, message > 2000 chars); 404 unknown session; 503 on `TutorUnavailable` (stage does NOT advance) with a reason-specific message from `tutor_ai.unavailable_message()`: not running → "...Start Ollama with: ollama serve"; read timeout → model still loading/too slow; 404 → "run: ollama pull <model>"; other non-200 → Ollama's own error text (replaced by the generic message if it would leak the secret)
+- Socratic `check_answer`: if the message has `<letter> = <number>` assignments, all must equal the secret; otherwise the last number must. `solved` is sticky for the session.
 
 ## Stages
 - Socratic 1-4: Concept Check, Guided Question, Twin Example, Final Verification

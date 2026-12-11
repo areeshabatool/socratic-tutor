@@ -368,7 +368,7 @@ class ModelClientTests(TutorTestCase):
         self.assertEqual(payload["model"], "llama3.2")
         self.assertIs(payload["stream"], False)
         self.assertEqual(payload["messages"], msgs)
-        self.assertEqual(post.call_args.kwargs["timeout"], 60)
+        self.assertEqual(post.call_args.kwargs["timeout"], (5, 180))
 
     def test_connection_errors_become_unavailable(self):
         for exc in (requests.ConnectionError("refused"), requests.Timeout("slow")):
@@ -397,6 +397,122 @@ class ModelClientTests(TutorTestCase):
         sent = cm.call_args.args[0]
         self.assertEqual(len(sent), 1 + 10 + 1)
         self.assertEqual([m["content"] for m in sent[1:-1]], [f"m{i}" for i in range(15, 25)])
+
+
+# ---------------------------------------------------------------- i) specific 503 reasons
+
+def _http_response(status, body=None, text=""):
+    res = mock.Mock(status_code=status, text=text)
+    if body is None:
+        res.json.side_effect = ValueError("no json")
+    else:
+        res.json.return_value = body
+    return res
+
+
+class UnavailableReasonTests(TutorTestCase):
+    MSGS = [{"role": "user", "content": "hi"}]
+    CASES = [
+        ("refused", requests.ConnectionError("refused"), tutor_ai.TutorUnavailable.NOT_RUNNING,
+         "Start Ollama with: ollama serve"),
+        ("connect timeout", requests.ConnectTimeout("no route"),
+         tutor_ai.TutorUnavailable.NOT_RUNNING, "ollama serve"),
+        ("read timeout", requests.ReadTimeout("slow"), tutor_ai.TutorUnavailable.LOADING,
+         "still loading or too slow"),
+        ("404", _http_response(404, {"error": 'model "llama3.2" not found, try pulling it first'}),
+         tutor_ai.TutorUnavailable.MODEL_MISSING, "run: ollama pull llama3.2"),
+        ("500", _http_response(500, {"error": "model requires more system memory"}),
+         tutor_ai.TutorUnavailable.OLLAMA_ERROR, "model requires more system memory"),
+        ("502 text", _http_response(502, None, "bad gateway"),
+         tutor_ai.TutorUnavailable.OLLAMA_ERROR, "bad gateway"),
+    ]
+
+    def setUp(self):
+        super().setUp()
+        os.environ["MOCK_MODE"] = "0"
+
+    def _post(self, outcome):
+        if isinstance(outcome, Exception):
+            return mock.patch("tutor_ai.requests.post", side_effect=outcome)
+        return mock.patch("tutor_ai.requests.post", return_value=outcome)
+
+    def test_call_model_reasons(self):
+        for name, outcome, reason, text in self.CASES:
+            with self.subTest(case=name):
+                with self._post(outcome), self.assertRaises(tutor_ai.TutorUnavailable) as cm:
+                    tutor_ai.call_model(self.MSGS)
+                self.assertEqual(cm.exception.reason, reason)
+                self.assertIn(text, tutor_ai.unavailable_message(cm.exception))
+
+    def test_chat_503_shows_reason_and_keeps_stage(self):
+        for name, outcome, _reason, text in self.CASES:
+            with self.subTest(case=name):
+                sid = self.sid()
+                with self._post(outcome):
+                    res = self.chat(sid)
+                self.assertEqual(res.status_code, 503)
+                self.assertIn(text, res.get_json()["error"])
+                os.environ["MOCK_MODE"] = "1"
+                self.assertEqual(self.chat(sid).get_json()["stage"], 1)
+                os.environ["MOCK_MODE"] = "0"
+
+    def test_ollama_error_text_with_secret_is_not_returned(self):
+        sid = self.sid(secret="42")
+        with self._post(_http_response(500, {"error": "bad input: the answer is 42"})):
+            res = self.chat(sid)
+        self.assertEqual(res.status_code, 503)
+        self.assertNotIn("42", res.get_json()["error"])
+        self.assertIn("ollama serve", res.get_json()["error"])
+
+    def test_frontend_banner_uses_server_message(self):
+        page = self.client.get("/").get_data(as_text=True)
+        self.assertNotIn("if (res.status === 503) return MSG_503", page)
+        self.assertIn("showBanner(errorText(res, MSG_503))", page)
+
+
+# ---------------------------------------------------------------- j) solved badge
+
+class SolvedTests(TutorTestCase):
+    def test_answer_at_stage_four_sets_solved_and_it_sticks(self):
+        sid = self.sid(problem="Solve 3x + 5 = 20", secret="5")
+        for _ in range(3):
+            self.assertFalse(self.chat(sid, "I am stuck").get_json()["solved"])
+        d = self.chat(sid, "x = 5").get_json()
+        self.assertEqual((d["stage"], d["stage_name"], d["solved"]), (4, "Final Verification", True))
+        for msg in ["thanks", "x = 4", "what next?"]:
+            with self.subTest(msg=msg):
+                d = self.chat(sid, msg).get_json()
+                self.assertTrue(d["solved"])
+                self.assertEqual(d["stage"], 4)
+
+    def test_correct_reply_with_answer_is_not_blocked(self):
+        sid = self.sid(problem="Solve 3x + 5 = 20", secret="5")
+        with mock.patch("tutor_ai.call_model", return_value="Yes, x = 5 is right!"):
+            d = self.chat(sid, "x = 5").get_json()
+        self.assertEqual((d["reply"], d["blocked"], d["solved"]), ("Yes, x = 5 is right!", False, True))
+
+    def test_answer_with_check_counts(self):
+        cases = [("x = 5, check: 3(5) + 5 = 20", True),
+                 ("X=5 because 15+5=20", True),
+                 ("so x = 5.", True),
+                 ("x = 4 or x = 5", False),
+                 ("x=1, x=2, x=3, x=4, x=5, x=6", False),
+                 ("3x = 15 so 3(5)+5=20", False),
+                 ("yeah like 3(5)+5=20", False)]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertIs(tutor_ai.check_answer(text, "5"), expected)
+
+    def test_without_secret_solved_is_impossible_and_guard_off(self):
+        res = self.start(problem="Solve 3x + 5 = 20", secret=None)
+        self.assertFalse(res.get_json()["guard_active"])
+        sid = res.get_json()["session_id"]
+        self.assertFalse(self.chat(sid, "x = 5").get_json()["solved"])
+
+    def test_frontend_keeps_solved_and_shows_guard_off(self):
+        page = self.client.get("/").get_data(as_text=True)
+        self.assertIn("state.solved = state.solved || !!d.solved", page)
+        self.assertIn("guard off", page)
 
 
 if __name__ == "__main__":
