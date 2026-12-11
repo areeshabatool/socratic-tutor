@@ -158,6 +158,12 @@
   .status-msg.bad { color: var(--bad); }
   [hidden] { display: none !important; }
 
+  .tts { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .tts button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+  .tts label { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-size: .85rem; color: var(--muted); }
+  .tts input[type=range] { width: 90px; accent-color: var(--accent); }
+  .speak-btn { padding: 0 6px; font-size: .8rem; line-height: 1.4; border-radius: 8px; }
+
   @media (max-width: 480px) {
     .wrap { padding: 8px; }
     header h1 { font-size: 1.1rem; flex-basis: 100%; }
@@ -171,6 +177,13 @@
   <header>
     <h1>🦉 Socratic Tutor</h1>
     <span id="status-chip" class="chip neutral" role="status">Checking…</span>
+    <span id="tts-controls" class="tts" hidden>
+      <button id="tts-toggle" type="button" aria-pressed="false">🔊 Read replies aloud</button>
+      <label for="tts-rate">Speed
+        <input id="tts-rate" type="range" min="0.8" max="1.2" step="0.1" value="1">
+        <span id="tts-rate-value">1.0x</span>
+      </label>
+    </span>
     <button id="new-session" type="button">New session</button>
   </header>
 
@@ -251,6 +264,65 @@
     busy: false
   };
   var revealTimer = null;
+
+  // ---------- read aloud (Web Speech API, voices on this device preferred)
+  // Only tutor replies from /api/chat are ever spoken: they already passed the
+  // server's answer guard. The Tutor-only reveal panel is never spoken.
+  var synth = ("speechSynthesis" in window && typeof window.SpeechSynthesisUtterance === "function")
+    ? window.speechSynthesis : null;
+  var tts = { on: false, rate: 1 };
+
+  function pickVoice() {
+    var voices = synth.getVoices() || [];
+    var local = voices.filter(function (v) { return v.localService === true; });
+    if (!local.length) return null;  // let the browser use its default voice
+    var lang = (document.documentElement.lang || "en").toLowerCase();
+    function match(v) { return (v.lang || "").toLowerCase().indexOf(lang) === 0; }
+    return local.filter(function (v) { return match(v) && v.default; })[0]
+      || local.filter(match)[0] || local[0];
+  }
+
+  function stopSpeaking() {
+    if (synth) synth.cancel();
+  }
+
+  function speak(text) {
+    if (!synth || !text) return;
+    stopSpeaking();
+    var voice = pickVoice();
+    // Speak sentence by sentence: some browsers cut off long utterances.
+    var parts = String(text).match(/[^.!?\n]+[.!?]*|[.!?]+/g) || [String(text)];
+    parts.forEach(function (part) {
+      part = part.trim();
+      if (!part) return;
+      var u = new SpeechSynthesisUtterance(part);
+      if (voice) { u.voice = voice; u.lang = voice.lang; }
+      u.rate = tts.rate;
+      synth.speak(u);
+    });
+  }
+
+  function setTtsOn(on) {
+    tts.on = on;
+    $("tts-toggle").setAttribute("aria-pressed", on ? "true" : "false");
+    if (!on) stopSpeaking();
+  }
+
+  function initTts() {
+    if (!synth) return;  // controls stay hidden
+    $("tts-controls").hidden = false;
+    if (typeof synth.addEventListener === "function") {
+      synth.addEventListener("voiceschanged", function () { synth.getVoices(); });
+    }
+    synth.getVoices();
+    $("tts-toggle").addEventListener("click", function () { setTtsOn(!tts.on); });
+    $("tts-rate").addEventListener("input", function () {
+      var r = parseFloat(this.value);
+      tts.rate = isFinite(r) ? Math.min(1.2, Math.max(0.8, r)) : 1;
+      $("tts-rate-value").textContent = tts.rate.toFixed(1) + "x";
+    });
+    window.addEventListener("pagehide", stopSpeaking);
+  }
 
   // ---------- helpers
   function api(method, path, body) {
@@ -334,6 +406,16 @@
       tag.title = "The tutor's first reply gave away too much, so a safe hint was shown instead.";
       meta.appendChild(tag);
     }
+    if (opts.speakable && synth) {
+      var speakBtn = document.createElement("button");
+      speakBtn.type = "button";
+      speakBtn.className = "speak-btn";
+      speakBtn.textContent = "🔊";
+      speakBtn.title = "Read this reply aloud";
+      speakBtn.setAttribute("aria-label", "Read this reply aloud");
+      speakBtn.addEventListener("click", function () { speak(text); });
+      meta.appendChild(speakBtn);
+    }
 
     wrap.appendChild(meta);
     wrap.appendChild(bubble);
@@ -391,6 +473,7 @@
   }
 
   function resetSession(clearInputs) {
+    stopSpeaking();
     state.sessionId = null;
     state.solved = false;
     state.stage = 1;
@@ -490,6 +573,7 @@
     var text = input.value.trim();
     if (!text || state.busy || !state.sessionId) return;
 
+    stopSpeaking();
     state.busy = true;
     setComposerEnabled(false);
     addMessage("student", text);
@@ -517,11 +601,14 @@
       state.maxStage = d.max_stage;
       state.stageName = d.stage_name;
       state.solved = state.solved || !!d.solved;  // once solved, stays solved
-      addMessage("tutor", d.reply, {
+      var reply = typeof d.reply === "string" ? d.reply : "";
+      addMessage("tutor", reply, {
         blocked: !!d.blocked,
-        stageLabel: d.stage_name
+        stageLabel: d.stage_name,
+        speakable: true
       });
       renderBadge();
+      if (tts.on) speak(reply);
     }).catch(function () {
       thinking.remove();
       if (sid !== state.sessionId) return;
@@ -607,6 +694,7 @@
     ($("problem").offsetParent ? $("problem") : $("material")).focus();
   });
 
+  initTts();
   setMode("socratic");
   checkHealth();
 })();
