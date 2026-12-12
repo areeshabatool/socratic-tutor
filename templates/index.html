@@ -109,6 +109,9 @@
   .segmented button[aria-pressed="true"] {
     background: var(--panel); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.15);
   }
+  .field-label { display: block; font-weight: 600; margin: 10px 0 4px; }
+  .segmented.compact { margin-bottom: 0; max-width: 320px; }
+  .segmented.compact button { padding: 6px 8px; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .row.end { justify-content: flex-end; margin-top: 12px; }
 
@@ -200,6 +203,11 @@
   <section id="setup-panel" class="card" aria-labelledby="setup-title">
     <h2 id="setup-title" style="margin:0;font-size:1.05rem">Set up your session</h2>
     <form id="setup-form" novalidate>
+      <span class="field-label" id="language-label">Language</span>
+      <div id="language-select" class="segmented compact" role="group" aria-labelledby="language-label">
+        <button type="button" data-lang="en" aria-pressed="true">English</button>
+        <button type="button" data-lang="roman_ur" aria-pressed="false">Roman Urdu</button>
+      </div>
       <div id="socratic-fields">
         <label for="problem">Problem</label>
         <textarea id="problem" rows="3" maxlength="10000" placeholder="e.g. Solve 4x + 1 = 30"></textarea>
@@ -260,6 +268,8 @@
 
   var state = {
     mode: "socratic",
+    language: "en",         // language chosen in the setup panel
+    sessionLanguage: "en",  // language of the running session (used for read-aloud)
     sessionId: null,
     stage: 1,
     maxStage: 4,
@@ -282,11 +292,18 @@
     return (synth.getVoices() || []).filter(function (v) { return v.localService === true; });
   }
 
+  function voiceLang(v) { return (v.lang || "").toLowerCase().replace("_", "-"); }
+
   function pickVoice() {
     var local = localVoices();
     if (!local.length) return null;
+    // Roman Urdu reads best with an Indian English voice; use one only if it is on-device.
+    if (state.sessionLanguage === "roman_ur") {
+      var enIn = local.filter(function (v) { return voiceLang(v) === "en-in"; })[0];
+      if (enIn) return enIn;
+    }
     var lang = (document.documentElement.lang || "en").toLowerCase();
-    function match(v) { return (v.lang || "").toLowerCase().indexOf(lang) === 0; }
+    function match(v) { return voiceLang(v).indexOf(lang) === 0; }
     return local.filter(function (v) { return match(v) && v.default; })[0]
       || local.filter(match)[0] || local[0];
   }
@@ -544,11 +561,20 @@
     resetSession(!!state.sessionId);
   }
 
+  function setLanguage(lang) {
+    state.language = lang === "roman_ur" ? "roman_ur" : "en";
+    var buttons = $("language-select").querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].setAttribute("aria-pressed",
+        buttons[i].getAttribute("data-lang") === state.language ? "true" : "false");
+    }
+  }
+
   function startSession(evt) {
     evt.preventDefault();
     var errEl = $("setup-error");
     errEl.hidden = true;
-    var body = { mode: state.mode };
+    var body = { mode: state.mode, language: state.language };
     if (state.mode === "socratic") {
       body.problem = $("problem").value.trim();
       body.secret_answer = $("secret-answer").value.trim();
@@ -570,6 +596,7 @@
       updateSecretTip();
       hideBanner();
       state.sessionId = d.session_id;
+      state.sessionLanguage = d.language === "roman_ur" ? "roman_ur" : "en";
       state.stage = d.stage;
       state.maxStage = d.max_stage;
       state.stageName = d.stage_name;
@@ -715,6 +742,12 @@
     modeButtons[i].addEventListener("click", function () {
       var mode = this.getAttribute("data-mode");
       if (mode !== state.mode || state.sessionId) setMode(mode);
+    });
+  }
+  var langButtons = $("language-select").querySelectorAll("button");
+  for (var j = 0; j < langButtons.length; j++) {
+    langButtons[j].addEventListener("click", function () {
+      setLanguage(this.getAttribute("data-lang"));
     });
   }
   $("setup-form").addEventListener("submit", startSession);

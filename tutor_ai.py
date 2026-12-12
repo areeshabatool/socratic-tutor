@@ -131,6 +131,18 @@ SOCRATIC_BASE = (
 
 CORRECT, INCORRECT, UNKNOWN = "CORRECT", "INCORRECT", "UNKNOWN"
 
+ENGLISH, ROMAN_URDU = "en", "roman_ur"
+LANGUAGES = (ENGLISH, ROMAN_URDU)
+ROMAN_URDU_INSTRUCTION = (
+    "Language: reply in simple Roman Urdu (Urdu written in English letters, for example "
+    "\"Pehle dono taraf se 5 minus karo\"). Keep maths terms and digits in English. "
+    "Never use Urdu script. All stage rules above still apply."
+)
+
+
+def _language_rule(language):
+    return f"\n\n{ROMAN_URDU_INSTRUCTION}" if language == ROMAN_URDU else ""
+
 VERDICT_INSTRUCTIONS = {
     CORRECT: ("CORRECT. The student's answer is right. Congratulate them warmly and praise "
               "their method. Do NOT ask them to recheck anything and do NOT suggest a mistake."),
@@ -329,6 +341,129 @@ def _number_word_forms(secret):
     return forms
 
 
+# Roman Urdu number words 0-100 with common spelling variants. Matched as whole words only
+# (so "do" = 2 never matches inside "dono").
+ROMAN_URDU_NUMBERS = {
+    0: ("sifar", "sifr", "sefar"),
+    1: ("aik", "ek", "ik", "ayk", "eik"),
+    2: ("do", "doh"),
+    3: ("teen", "tin", "theen"),
+    4: ("chaar", "char", "chaarr"),
+    5: ("paanch", "panch", "paanc", "panj"),
+    6: ("chhe", "che", "chay", "chhay", "chha", "chhah", "chheh", "chhey", "chey"),
+    7: ("saat", "sat"),
+    8: ("aath", "ath", "aat", "aathh"),
+    9: ("nau", "no", "nao", "naw", "nou"),
+    10: ("das", "dus", "dass"),
+    11: ("gyarah", "gyara", "gyaarah", "gyaara", "giyarah", "giyara"),
+    12: ("barah", "bara", "baarah", "baara"),
+    13: ("terah", "tera", "teraa", "tehra"),
+    14: ("chaudah", "chauda", "chodah", "choda", "chaudha", "chodha"),
+    15: ("pandrah", "pandra", "pundrah", "pundra", "pandhra"),
+    16: ("solah", "sola", "sollah"),
+    17: ("satrah", "satra", "sattrah", "sattra"),
+    18: ("atharah", "athara", "attharah", "atthara", "athaara"),
+    19: ("unnees", "unnis", "unees", "unis"),
+    20: ("bees", "bis", "biss"),
+    21: ("ikkees", "ikkis", "ikees", "ikis"),
+    22: ("baais", "bais", "baees", "baaees", "bayees"),
+    23: ("teis", "teyis", "taees", "tais", "teees", "tayees"),
+    24: ("chaubees", "chaubis", "chobees", "chobis"),
+    25: ("pachees", "pachis", "pachchees", "pachchis"),
+    26: ("chhabbees", "chabbees", "chhabbis", "chabbis"),
+    27: ("sattais", "sattaees", "sataees", "satais"),
+    28: ("atthais", "athais", "athaees", "atthaees"),
+    29: ("untees", "unatees", "untis", "unatis"),
+    30: ("tees", "tis", "tiss"),
+    31: ("ikattees", "iktees", "ikatis", "iktis", "ikatees"),
+    32: ("battees", "batees", "battis", "batis"),
+    33: ("taintees", "tetees", "tentees", "taintis", "tetis", "tentis"),
+    34: ("chauntees", "chontees", "chautees", "chauntis", "chontis", "chautis"),
+    35: ("paintees", "pentees", "paintis", "pentis"),
+    36: ("chhattees", "chattees", "chhattis", "chattis"),
+    37: ("saintees", "sentees", "saintis", "sentis"),
+    38: ("artees", "adtees", "artis", "adtis", "arrtees"),
+    39: ("untalees", "untalis", "unchalees", "unchalis"),
+    40: ("chalees", "chalis", "chaalees", "chaalis"),
+    41: ("iktalees", "iktalis", "ikatalees", "ikatalis"),
+    42: ("bayalis", "beyalis", "bayalees", "beyalees", "biyalis", "byalis", "baialis"),
+    43: ("taintalees", "tentalees", "taintalis", "tentalis", "tetalis"),
+    44: ("chawalees", "chauvalees", "chawalis", "chauvalis", "chavalis"),
+    45: ("paintalees", "pentalees", "paintalis", "pentalis"),
+    46: ("chhiyalees", "chiyalees", "chhiyalis", "chiyalis"),
+    47: ("saintalees", "sentalees", "saintalis", "sentalis"),
+    48: ("artalees", "artalis", "adtalees", "adtalis"),
+    49: ("unchaas", "unchas", "unchass"),
+    50: ("pachaas", "pachas", "pachchas"),
+    51: ("ikyavan", "ikyawan", "ikavan", "ikawan"),
+    52: ("bavan", "bawan", "baawan", "baavan"),
+    53: ("tirepan", "tirpan", "trepan", "tripan"),
+    54: ("chavan", "chauwan", "chowan", "chauvan", "chawan"),
+    55: ("pachpan", "pachpun"),
+    56: ("chhappan", "chappan"),
+    57: ("sattavan", "sattawan", "satavan", "satawan"),
+    58: ("athavan", "athawan", "atthawan", "atthavan"),
+    59: ("unsath", "unsadh", "unsaath"),
+    60: ("saath", "sath"),
+    61: ("iksath", "eksath", "iksaath"),
+    62: ("basath", "baasath", "basaath"),
+    63: ("tirsath", "tresath", "tirsaath"),
+    64: ("chausath", "chonsath", "chausaath", "chonsaath"),
+    65: ("painsath", "pensath", "painsaath"),
+    66: ("chhiyasath", "chiyasath", "chhiyasaath"),
+    67: ("sarsath", "sarsaath", "satsath"),
+    68: ("arsath", "adsath", "arsaath"),
+    69: ("unhattar", "unhatar"),
+    70: ("sattar", "satar"),
+    71: ("ikhattar", "ikhatar"),
+    72: ("bahattar", "bahatar"),
+    73: ("tihattar", "tihatar"),
+    74: ("chauhattar", "chohattar", "chauhatar"),
+    75: ("pachhattar", "pachattar", "pachhatar"),
+    76: ("chhihattar", "chihattar", "chhihatar"),
+    77: ("sathattar", "satattar", "sathatar"),
+    78: ("athattar", "athhattar", "athatar"),
+    79: ("unasi", "unaasi", "unnasi"),
+    80: ("assi", "assee", "asi", "ussi"),
+    81: ("ikyasi", "ikasi", "ikiasi"),
+    82: ("bayasi", "biyasi", "beyasi"),
+    83: ("tirasi", "tiraasi"),
+    84: ("chaurasi", "chorasi", "chauraasi"),
+    85: ("pachasi", "pachaasi"),
+    86: ("chhiyasi", "chiyasi", "chhiyaasi"),
+    87: ("sattasi", "sataasi", "sattaasi"),
+    88: ("athasi", "athaasi", "atthasi"),
+    89: ("navasi", "nawasi", "nawaasi"),
+    90: ("nabbe", "nabbay", "nawway", "navve", "nabbey"),
+    91: ("ikyanve", "ikyanway", "ikyanwe", "ikanve"),
+    92: ("baanve", "banve", "banway", "baanway", "banwe"),
+    93: ("tiranve", "tiranway", "tiranwe"),
+    94: ("chauranve", "chauranway", "choranve", "choranway"),
+    95: ("pachanve", "pachanway", "pachanwe"),
+    96: ("chhiyanve", "chiyanve", "chhiyanway", "chiyanway"),
+    97: ("sattanve", "sattanway", "sattanwe"),
+    98: ("athanve", "athanway", "atthanve"),
+    99: ("ninnanve", "ninyanway", "ninanve", "ninnanway", "ninyanve"),
+    100: ("sau", "so", "saw"),
+}
+
+# Roman Urdu number words that are also everyday English words. In an English session they
+# would block almost every reply ("What do you do first?"), so they are checked only in a
+# Roman Urdu session; every other word is checked in both languages.
+ROMAN_URDU_ENGLISH_HOMONYMS = frozenset(
+    {"do", "no", "so", "saw", "sat", "tin", "char", "bees", "teen", "tees"})
+
+
+def _roman_urdu_number_words(value, language):
+    """Whole-word Roman Urdu spellings of value (a Fraction) if it is an integer 0-100."""
+    if value is None or value.denominator != 1 or not 0 <= value <= 100:
+        return set()
+    words = set(ROMAN_URDU_NUMBERS[int(value)])
+    if language != ROMAN_URDU:
+        words -= ROMAN_URDU_ENGLISH_HOMONYMS
+    return words
+
+
 # ---------------------------------------------------------------- text normalization
 
 def _fold(text):
@@ -365,8 +500,13 @@ def _normalize_answer(text):
 
 # ---------------------------------------------------------------- guard
 
-def leaks_answer(text: str, secret) -> bool:
-    """Deterministically decide whether text reveals secret. Errs on the side of blocking."""
+def leaks_answer(text: str, secret, language=ROMAN_URDU) -> bool:
+    """Deterministically decide whether text reveals secret. Errs on the side of blocking.
+
+    Integer secrets 0-100 are also caught as whole Roman Urdu number words ("paanch",
+    "bayalis"). Words that are also everyday English words ("do", "no") are skipped only
+    when language is "en"; by default every word is checked.
+    """
     if not text or secret is None or not str(secret).strip():
         return False
     secret = str(secret)
@@ -388,6 +528,9 @@ def leaks_answer(text: str, secret) -> bool:
         for form in _number_word_forms(secret):
             if _tokens_spell(tokens, form) or (len(form) >= 6 and form in joined):
                 return True
+        # 4) Roman Urdu number words, whole words only ("paanch", "bayalis"; not "dono")
+        if _roman_urdu_number_words(value, language) & set(tokens):
+            return True
         return False
 
     # Text secret
@@ -646,7 +789,7 @@ def _recent(history):
 
 
 def ask_tutor(problem: str, student_message: str, stage: int, history=None,
-              secret_answer=None) -> dict:
+              secret_answer=None, language=ENGLISH) -> dict:
     """Socratic reply for one stage. secret_answer is used ONLY by the local guard."""
     stage = stage if stage in SOCRATIC_STAGES else 1
     name, instruction = SOCRATIC_STAGES[stage]
@@ -657,27 +800,30 @@ def ask_tutor(problem: str, student_message: str, stage: int, history=None,
     if stage == 4:
         system += (f"\n\nApp verdict on the student's final answer: "
                    f"{VERDICT_INSTRUCTIONS[verdict]}")
+    system += _language_rule(language)
     messages = ([{"role": "system", "content": system}] + _recent(history)
                 + [{"role": "user", "content": student_message}])
 
     reply = call_model(messages)
     if correct or not secret_answer:
         return {"reply": reply, "blocked": False}
-    if not leaks_answer(reply, secret_answer):
+    if not leaks_answer(reply, secret_answer, language):
         return {"reply": reply, "blocked": False}
 
     strict = [{"role": "system", "content": system + "\n\n" + STRICT_REMINDER}] + messages[1:]
     reply = call_model(strict)
-    if not leaks_answer(reply, secret_answer):
+    if not leaks_answer(reply, secret_answer, language):
         return {"reply": reply, "blocked": False}
     return {"reply": SAFE_HINT, "blocked": True}
 
 
-def memorize_coach(material: str, student_message: str, step: int, history=None) -> dict:
+def memorize_coach(material: str, student_message: str, step: int, history=None,
+                   language=ENGLISH) -> dict:
     step = step if step in MEMORIZE_STEPS else 1
     name, instruction = MEMORIZE_STEPS[step]
     system = (f"{MEMORIZE_BASE}\n\nCurrent step: {name}.\nStep instruction: {instruction}\n\n"
               f"Study material:\n{material}")
+    system += _language_rule(language)
     messages = ([{"role": "system", "content": system}] + _recent(history)
                 + [{"role": "user", "content": student_message}])
     return {"reply": call_model(messages)}

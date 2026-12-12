@@ -730,3 +730,142 @@ class SpeedTests(TutorTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- k) Roman Urdu
+
+class RomanUrduTests(TutorTestCase):
+    def _prompts(self, language):
+        sent = []
+
+        def recorder(messages):
+            sent.append(messages[0]["content"])
+            return "Shabash, agla step kya hoga?"
+
+        with mock.patch("tutor_ai.call_model", side_effect=recorder):
+            for stage in tutor_ai.SOCRATIC_STAGES:
+                tutor_ai.ask_tutor(PROBLEM, "help", stage, [], SECRET, language)
+            for step in tutor_ai.MEMORIZE_STEPS:
+                tutor_ai.memorize_coach(MATERIAL, "help", step, [], language)
+        return sent
+
+    def test_session_language_validation(self):
+        for body in ({"mode": "socratic", "problem": PROBLEM},
+                     {"mode": "socratic", "problem": PROBLEM, "language": "en"},
+                     {"mode": "memorize", "material": MATERIAL, "language": "roman_ur"}):
+            with self.subTest(body=body):
+                res = self.client.post("/api/session", json=body)
+                self.assertEqual(res.status_code, 200)
+                self.assertEqual(res.get_json()["language"], body.get("language", "en"))
+        for language in ("ur", "urdu", "EN", "", None, 1, ["en"]):
+            with self.subTest(language=language):
+                res = self.client.post("/api/session", json={
+                    "mode": "socratic", "problem": PROBLEM, "language": language})
+                self.assertEqual(res.status_code, 400)
+                self.assertIn("error", res.get_json())
+
+    def test_language_is_stored_in_session(self):
+        sid = self.start().get_json()["session_id"]
+        self.assertEqual(app._sessions[sid]["language"], "en")
+        res = self.client.post("/api/session", json={
+            "mode": "socratic", "problem": PROBLEM, "language": "roman_ur"})
+        self.assertEqual(app._sessions[res.get_json()["session_id"]]["language"], "roman_ur")
+
+    def test_instruction_only_in_roman_urdu_prompts(self):
+        roman = self._prompts("roman_ur")
+        self.assertEqual(len(roman), 7)
+        for prompt in roman:
+            self.assertIn(tutor_ai.ROMAN_URDU_INSTRUCTION, prompt)
+            self.assertIn("Never use Urdu script", prompt)
+            self.assertIn("digits in English", prompt)
+        for prompt in self._prompts("en"):
+            self.assertNotIn(tutor_ai.ROMAN_URDU_INSTRUCTION, prompt)
+            self.assertNotIn("Roman Urdu", prompt)
+
+    def test_chat_passes_session_language_to_prompt(self):
+        for language, expected in (("roman_ur", True), ("en", False)):
+            for mode, body in (("socratic", {"problem": PROBLEM}),
+                               ("memorize", {"material": MATERIAL})):
+                with self.subTest(language=language, mode=mode):
+                    sid = self.client.post("/api/session", json=dict(
+                        body, mode=mode, language=language)).get_json()["session_id"]
+                    with mock.patch("tutor_ai.call_model", return_value="Theek hai") as cm:
+                        self.assertEqual(self.chat(sid).status_code, 200)
+                    prompt = cm.call_args.args[0][0]["content"]
+                    self.assertIs(tutor_ai.ROMAN_URDU_INSTRUCTION in prompt, expected)
+
+    def test_stage_rules_unchanged_in_roman_urdu(self):
+        for (stage, (_, instruction)), prompt in zip(tutor_ai.SOCRATIC_STAGES.items(),
+                                                    self._prompts("roman_ur")):
+            with self.subTest(stage=stage):
+                self.assertIn(instruction, prompt)
+                self.assertIn(tutor_ai.SOCRATIC_BASE, prompt)
+
+    def test_guard_blocks_roman_urdu_number_words(self):
+        cases = [("jawab paanch hai", "5"), ("bayalis", "42"), ("Jawab BEYALIS hai", "42"),
+                 ("jawab panch hai", "5"), ("das", "10"), ("dus", "10"), ("bees", "20"),
+                 ("bis", "20"), ("p-a-a-n-c-h", "5"), ("jawab sau hai", "100"),
+                 ("sifar", "0"), ("jawab do hai", "2"), ("42.0 nahi, bayalis", "42.0")]
+        for text, secret in cases:
+            with self.subTest(text=text, secret=secret):
+                self.assertTrue(tutor_ai.leaks_answer(text, secret))
+                self.assertTrue(tutor_ai.leaks_answer(text, secret, "roman_ur"))
+
+    def test_guard_passes_roman_urdu_method_hints(self):
+        cases = [("Pehle dono taraf se saat minus karo", "42"), ("dono taraf dekho", "2"),
+                 ("Ab bayalis ke baare mein socho", "41"), ("paanchwa step", "5")]
+        for text, secret in cases:
+            for language in ("en", "roman_ur"):
+                with self.subTest(text=text, secret=secret, language=language):
+                    self.assertFalse(tutor_ai.leaks_answer(text, secret, language))
+
+    def test_roman_urdu_table_covers_0_to_100(self):
+        self.assertEqual(sorted(tutor_ai.ROMAN_URDU_NUMBERS), list(range(101)))
+        owner = {}
+        for number, words in tutor_ai.ROMAN_URDU_NUMBERS.items():
+            for word in words:
+                with self.subTest(word=word):
+                    self.assertRegex(word, r"^[a-z]+$")
+                    self.assertNotIn(word, owner, f"{word} used for {owner.get(word)} and {number}")
+                    owner[word] = number
+        for spelling, number in (("paanch", 5), ("panch", 5), ("das", 10), ("dus", 10),
+                                 ("bees", 20), ("bis", 20), ("bayalis", 42), ("beyalis", 42)):
+            self.assertEqual(owner[spelling], number)
+
+    def test_english_homonyms_only_checked_in_roman_urdu(self):
+        text = "What do you do first?"
+        self.assertFalse(tutor_ai.leaks_answer(text, "2", "en"))
+        self.assertTrue(tutor_ai.leaks_answer(text, "2", "roman_ur"))
+        self.assertTrue(tutor_ai.leaks_answer(text, "2"))  # strictest by default
+
+    def test_roman_urdu_words_only_for_whole_numbers_0_to_100(self):
+        self.assertFalse(tutor_ai.leaks_answer("paanch", "5.5"))
+        self.assertFalse(tutor_ai.leaks_answer("paanch", "105"))
+        self.assertFalse(tutor_ai.leaks_answer("paanch", "-5"))
+        self.assertFalse(tutor_ai.leaks_answer("paanch", "mitochondria"))
+
+    def test_existing_checks_still_apply_in_roman_urdu(self):
+        for text in NUMERIC_LEAKS:
+            with self.subTest(text=text):
+                self.assertTrue(tutor_ai.leaks_answer(text, "42", "roman_ur"))
+                self.assertTrue(tutor_ai.leaks_answer(text, "42", "en"))
+
+    def test_roman_urdu_leak_is_blocked_through_chat(self):
+        sid = self.client.post("/api/session", json={
+            "mode": "socratic", "problem": "Solve x + 3 = 8", "secret_answer": "5",
+            "language": "roman_ur"}).get_json()["session_id"]
+        with mock.patch("tutor_ai.call_model", return_value="Jawab paanch hai!") as cm:
+            data = self.chat(sid, "bata do").get_json()
+        self.assertEqual(cm.call_count, 2)
+        self.assertTrue(data["blocked"])
+        self.assertNotIn("paanch", data["reply"])
+
+    def test_frontend_language_toggle_and_voice(self):
+        page = self.client.get("/").get_data(as_text=True)
+        self.assertIn('id="language-select"', page)
+        self.assertIn('data-lang="en"', page)
+        self.assertIn('data-lang="roman_ur"', page)
+        self.assertIn(">Roman Urdu<", page)
+        self.assertIn("language: state.language", page)
+        self.assertIn('"en-in"', page)
+        self.assertNotIn("innerHTML", page)

@@ -74,6 +74,9 @@ def create_session():
     mode = data.get("mode")
     if mode not in MODES:
         return _error("mode must be 'socratic' or 'memorize'", 400)
+    language = data.get("language", tutor_ai.ENGLISH)
+    if language not in tutor_ai.LANGUAGES:
+        return _error("language must be 'en' or 'roman_ur'", 400)
 
     if mode == "socratic":
         problem = _text(data, "problem")
@@ -99,6 +102,7 @@ def create_session():
     sid = secrets.token_urlsafe(16)
     session = {
         "mode": mode,
+        "language": language,
         "problem": problem,
         "material": material,
         "secret_answer": secret or None,
@@ -116,6 +120,7 @@ def create_session():
     return jsonify({
         "session_id": sid,
         "mode": mode,
+        "language": language,
         "stage": 1,
         "max_stage": max(stages),
         "stage_name": stages[1][0],
@@ -138,6 +143,7 @@ def chat():
         if session is None:
             return _error("unknown session", 404)
         mode = session["mode"]
+        language = session["language"]
         stage = session["stage"]
         history = list(session["history"])
         problem, material = session["problem"], session["material"]
@@ -152,14 +158,15 @@ def chat():
             solved_now = verdict == tutor_ai.CORRECT
             if solved_now:
                 stage = max_stage
-            result = tutor_ai.ask_tutor(problem, message, stage, history, secret)
+            result = tutor_ai.ask_tutor(problem, message, stage, history, secret, language)
             reply, blocked = result["reply"], bool(result["blocked"])
         else:
-            reply = tutor_ai.memorize_coach(material, message, stage, history)["reply"]
+            reply = tutor_ai.memorize_coach(material, message, stage, history,
+                                           language)["reply"]
             blocked = False
     except tutor_ai.TutorUnavailable as exc:
         msg = tutor_ai.unavailable_message(exc)
-        if secret and tutor_ai.leaks_answer(msg, secret):  # Ollama's text is never trusted
+        if secret and tutor_ai.leaks_answer(msg, secret, tutor_ai.ROMAN_URDU):  # Ollama's text is never trusted
             msg = UNAVAILABLE_FALLBACK
         return _error(msg, 503)  # stage is NOT advanced
 

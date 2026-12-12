@@ -12,6 +12,7 @@ A local, private AI tutor for school students that guides them to the answer wit
 - **Understand & Memorize mode**: three steps: Plain-Language Breakdown with an everyday analogy → Chunking + Memory Hook → Active Recall with a fill-in-the-blank check.
 - **Answer guard**: a tutor or parent can enter the answer privately. Every tutor reply is checked for that answer in digits, spaced or hyphenated digits, number words, spelled-out letters and reversed text, and blocked if it is found.
 - **Correctness checked by code**: a numeric answer is compared by value using the last number the student wrote ("so x = 7.250" matches "7.25"). With no secret answer, a one-variable equation such as "Solve 3x + 5 = 20" is checked by putting the student's value into both sides (a small AST-based evaluator, never `eval`). When the student is right, the session jumps to Final Verification and is marked solved. The model is told the code's verdict (CORRECT, INCORRECT or UNKNOWN) and never judges correctness itself.
+- **Roman Urdu option**: an "English | Roman Urdu" toggle in the setup panel. In Roman Urdu the tutor replies in simple Urdu written in English letters ("Pehle dono taraf se 5 minus karo"), with maths terms and digits kept in English and never in Urdu script. The stages and their rules stay the same. The answer guard also catches whole-number answers from 0 to 100 written as Roman Urdu number words, with common spelling variants ("paanch"/"panch", "das"/"dus", "bayalis"/"beyalis"), matched as whole words only so "do" (2) never matches inside "dono". Read-aloud uses an on-device Indian English (en-IN) voice for Roman Urdu if one is installed, otherwise the usual on-device voice.
 - **Tutor-only reveal**: the stored answer can be revealed with a PIN (`TUTOR_PIN`). The answer shows for 10 seconds and the panel locks after 5 wrong PINs.
 - **Runs locally**: uses Ollama with `llama3.2` on your own machine. No accounts, no cloud API.
 - **Faster on CPU-only laptops**: the model is loaded in the background when the app starts and kept in memory for 30 minutes between messages (`keep_alive`), and replies are capped at 4 short sentences (`num_predict` 300). Replies are not streamed, so each one passes the answer guard in full before the student sees it.
@@ -86,11 +87,11 @@ All bodies are JSON. Errors are returned as `{"error": "..."}`.
 |---|---|---|---|
 | GET | `/` | none | The single-page UI |
 | GET | `/api/health` | none | `{ok, mock_mode, model, ollama: "up" \| "down" \| "skipped"}` |
-| POST | `/api/session` | `{mode: "socratic" \| "memorize", problem, secret_answer?, material}` | `{session_id, mode, stage: 1, max_stage: 4 \| 3, stage_name, guard_active}` |
+| POST | `/api/session` | `{mode: "socratic" \| "memorize", language?: "en" \| "roman_ur", problem, secret_answer?, material}` | `{session_id, mode, language, stage: 1, max_stage: 4 \| 3, stage_name, guard_active}` |
 | POST | `/api/chat` | `{session_id, message}` | `{reply, stage, stage_name, max_stage, blocked, solved}` (`stage` is the stage this reply was written for) |
 | POST | `/api/reveal` | `{session_id, pin}` | 200 `{secret_answer}`; 403 wrong PIN or `TUTOR_PIN` not set; 429 after 5 wrong PINs |
 
-Status codes: 400 for bad input (unknown mode, missing problem or material, empty message, message over 2000 characters); 404 for an unknown session; 503 when Ollama is unreachable (the message says "Start Ollama with: ollama serve" and the stage does not advance).
+Status codes: 400 for bad input (unknown mode, a `language` other than `en` (the default) or `roman_ur`, missing problem or material, empty message, message over 2000 characters); 404 for an unknown session; 503 when Ollama is unreachable (the message says "Start Ollama with: ollama serve" and the stage does not advance).
 
 ## Engineering Decisions
 
@@ -108,7 +109,7 @@ Status codes: 400 for bad input (unknown mode, missing problem or material, empt
 python -m unittest -v tests
 ```
 
-The suite uses only the standard library (`unittest`, `unittest.mock`), forces `MOCK_MODE=1`, and passes with Ollama stopped. **Last run: `Ran 37 tests` — `OK`** (run twice with the same result).
+The suite uses only the standard library (`unittest`, `unittest.mock`), forces `MOCK_MODE=1`, and passes with Ollama stopped. **Last run: `Ran 80 tests` — `OK`**.
 
 | Group | What it covers |
 |---|---|
@@ -119,13 +120,16 @@ The suite uses only the standard library (`unittest`, `unittest.mock`), forces `
 | Stage transitions | Socratic `[1,2,3,4,4]`, Memorize `[1,2,3,3]` with matching stage names; a correct answer at stage 2 → stage 4 and solved; a 503 does not advance the stage |
 | Reveal | Wrong PIN 403, right PIN 200, 429 after 5 failures even with the right PIN, `TUTOR_PIN` unset → 403, unknown session 404 |
 | Validation | Unknown mode, missing problem/material, empty/blank/2001-char/non-string messages → 400; unknown session → 404; health and index page |
+| Roman Urdu | `language` validation and storage; the Roman Urdu instruction is in every stage/step prompt only when chosen; the guard blocks `jawab paanch hai` (secret 5) and `bayalis` (secret 42) and passes `Pehle dono taraf se saat minus karo` (secret 42) and `dono taraf dekho` (secret 2); the 0-100 table; the language toggle in the page |
 | Model client | Payload has `model: "llama3.2"`, `stream: false`, 60 s timeout; connection error, timeout and non-200 → `TutorUnavailable`; no network call in mock mode; only the last 10 history messages are sent |
 
 ## Limitations
 
-- **The guard can't catch every encoding.** It catches the forms listed above, but not arithmetic riddles ("six times seven"), base64, other languages, or hints that make the answer obvious without stating it.
+- **The guard can't catch every encoding.** It catches the forms listed above, but not arithmetic riddles ("six times seven"), base64, other languages (apart from Roman Urdu number words, below), or hints that make the answer obvious without stating it.
 - **Short numeric answers can be over-blocked.** If the answer is `5`, any reply containing the number 5 (for example in a twin example) is blocked, and the student gets the generic safe hint instead.
 - **Text answers are matched by normalized text.** A correct answer written differently (a synonym, or a misspelling) is not recognized as correct.
+- **Roman Urdu quality depends on `llama3.2`.** A small model writes uneven Roman Urdu: it may mix in English sentences, spell words inconsistently, or occasionally slip into Urdu script despite the instruction.
+- **The guard only knows Roman Urdu number words from 0 to 100.** Larger numbers, decimals and fractions in Roman Urdu ("ek sau paanch", "saadhe teen") are not caught, nor are unusual spellings missing from the table. Words that are also everyday English words ("do" = 2, "no" = 9, "so" = 100, "sat" = 7, "teen" = 3 and a few others) are only checked in Roman Urdu sessions, so that English replies such as "What do you do first?" are not blocked when the answer is 2. In a Roman Urdu session the same reply would be blocked.
 - **Sessions live in memory.** They are lost when the server restarts and are not shared across processes. This is fine for one local user but not suited for deployment.
 - **Quality depends on `llama3.2`.** A small local model sometimes ignores stage instructions (for example asking two questions instead of one) or makes arithmetic mistakes in twin examples. The guard stops leaks, not wrong explanations.
 - **The PIN is a speed bump, not real authentication.** It is meant to keep a student from peeking, not to stop an attacker.
