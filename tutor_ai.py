@@ -146,7 +146,8 @@ ROMAN_URDU_INSTRUCTION = (
     "Language: write simple Roman Urdu, the way Pakistani students text. Use everyday "
     "Urdu in English letters, mixed with English subject words. Short sentences, max 12 "
     "words each. Common words only. Always spell: " + ", ".join(ROMAN_URDU_SPELLINGS) + ". "
-    "Keep maths terms and digits in English. Never use Urdu script. "
+    "Keep subject words, maths terms and digits in English, never translated "
+    "(say glucose, not shakkar). Never use Urdu script. "
     "All stage rules above still apply.\nGood examples:\n"
     + "\n".join("- " + e for e in ROMAN_URDU_EXAMPLES)
 )

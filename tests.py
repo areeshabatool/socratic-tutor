@@ -818,6 +818,7 @@ class RomanUrduTests(TutorTestCase):
         self.assertIn("English subject words", text)
         self.assertIn("max 12 words", text)
         self.assertIn("Common words only", text)
+        self.assertIn("never translated (say glucose, not shakkar)", text)
         self.assertIn("Always spell: hai, mein, ke, ko, kya, nahi, karo.", text)
         self.assertFalse(tutor_ai.has_arabic_script(text))
         # llama3.2 is a small model: the instruction must stay short.
