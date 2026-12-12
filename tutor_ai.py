@@ -140,8 +140,24 @@ ROMAN_URDU_INSTRUCTION = (
 )
 
 
+LANGUAGE_NAMES = {ENGLISH: "English", ROMAN_URDU: "Roman Urdu (Urdu written in English letters)"}
+# Added to every prompt. The guard and read-aloud can't handle Urdu/Arabic script, so a
+# student must not be able to switch the tutor into it by asking ("in urdu").
+LANGUAGE_LOCK = (
+    "If the student asks you to reply in another language or script, politely keep replying "
+    "in {language}, the language chosen in setup. Never use Urdu or Arabic script."
+)
+
+
+def _language_name(language):
+    return LANGUAGE_NAMES.get(language, LANGUAGE_NAMES[ENGLISH])
+
+
 def _language_rule(language):
-    return f"\n\n{ROMAN_URDU_INSTRUCTION}" if language == ROMAN_URDU else ""
+    lock = LANGUAGE_LOCK.format(language=_language_name(language))
+    if language == ROMAN_URDU:
+        return f"\n\n{ROMAN_URDU_INSTRUCTION}\n{lock}"
+    return f"\n\nLanguage: reply in English. {lock}"
 
 VERDICT_INSTRUCTIONS = {
     CORRECT: ("CORRECT. The student's answer is right. Congratulate them warmly and praise "
@@ -167,10 +183,21 @@ STRICT_REMINDER = (
     "Focus only on the method."
 )
 
+SCRIPT_REMINDER = (
+    "IMPORTANT: Your previous draft used Urdu or Arabic script and was discarded. "
+    "Write a new reply in {language}, the language chosen in setup, using only English "
+    "letters and digits 0-9, even if the student asked for another language."
+)
+
 SAFE_HINT = (
     "Let's slow down and focus on the method rather than the final answer. "
     "Which rule or operation do you think applies first here? "
     "Tell me what you would try, and I'll guide you from there."
+)
+
+SAFE_MEMORIZE_HINT = (
+    "Let's keep going in the language chosen at the start. "
+    "In your own words, what do you remember about the material so far?"
 )
 
 
@@ -498,18 +525,41 @@ def _normalize_answer(text):
     return " ".join(re.sub(r"[^a-z0-9]+", " ", _fold(text)).split())
 
 
+# Arabic-Indic (U+0660-0669) and Extended/Urdu (U+06F0-06F9) digits, plus the Arabic
+# decimal (U+066B) and thousands (U+066C) separators, mapped to ASCII.
+_EASTERN_DIGITS = str.maketrans({
+    **{chr(0x0660 + i): str(i) for i in range(10)},
+    **{chr(0x06F0 + i): str(i) for i in range(10)},
+    "٫": ".",
+    "٬": ",",
+})
+_ARABIC_SCRIPT_RE = re.compile("[؀-ۿ]")
+
+
+def normalize_digits(text) -> str:
+    """Replace Arabic-Indic and Urdu digits ("۵", "٥") with 0-9."""
+    return str(text or "").translate(_EASTERN_DIGITS)
+
+
+def has_arabic_script(text) -> bool:
+    """True if text contains any Arabic/Urdu script character (U+0600 to U+06FF)."""
+    return bool(_ARABIC_SCRIPT_RE.search(text or ""))
+
+
 # ---------------------------------------------------------------- guard
 
 def leaks_answer(text: str, secret, language=ROMAN_URDU) -> bool:
     """Deterministically decide whether text reveals secret. Errs on the side of blocking.
 
+    Arabic-Indic and Urdu digits are converted to 0-9 first ("۵" counts as 5).
     Integer secrets 0-100 are also caught as whole Roman Urdu number words ("paanch",
     "bayalis"). Words that are also everyday English words ("do", "no") are skipped only
     when language is "en"; by default every word is checked.
     """
     if not text or secret is None or not str(secret).strip():
         return False
-    secret = str(secret)
+    text = normalize_digits(text)
+    secret = normalize_digits(secret)
     tokens = _letter_tokens(text)
     value = _parse_numeric_secret(secret)
 
@@ -804,17 +854,34 @@ def ask_tutor(problem: str, student_message: str, stage: int, history=None,
     messages = ([{"role": "system", "content": system}] + _recent(history)
                 + [{"role": "user", "content": student_message}])
 
+    guard_secret = None if correct else secret_answer  # a correct answer may be repeated
+    return _checked_reply(messages, language, guard_secret, SAFE_HINT)
+
+
+def _reply_problems(reply, language, secret):
+    """Reminders needed for a draft reply: Urdu/Arabic script (always checked) and, when a
+    secret is given, a leak of it. An empty list means the reply may be shown."""
+    problems = []
+    if secret and leaks_answer(reply, secret, language):
+        problems.append(STRICT_REMINDER)
+    if has_arabic_script(reply):
+        problems.append(SCRIPT_REMINDER.format(language=_language_name(language)))
+    return problems
+
+
+def _checked_reply(messages, language, secret, fallback):
+    """Ask the model; on a leak or Urdu/Arabic script retry once with reminders, and if the
+    retry fails too return the fallback with blocked=True."""
     reply = call_model(messages)
-    if correct or not secret_answer:
-        return {"reply": reply, "blocked": False}
-    if not leaks_answer(reply, secret_answer, language):
+    problems = _reply_problems(reply, language, secret)
+    if not problems:
         return {"reply": reply, "blocked": False}
 
-    strict = [{"role": "system", "content": system + "\n\n" + STRICT_REMINDER}] + messages[1:]
-    reply = call_model(strict)
-    if not leaks_answer(reply, secret_answer, language):
+    system = messages[0]["content"] + "\n\n" + "\n\n".join(problems)
+    reply = call_model([{"role": "system", "content": system}] + messages[1:])
+    if not _reply_problems(reply, language, secret):
         return {"reply": reply, "blocked": False}
-    return {"reply": SAFE_HINT, "blocked": True}
+    return {"reply": fallback, "blocked": True}
 
 
 def memorize_coach(material: str, student_message: str, step: int, history=None,
@@ -826,4 +893,4 @@ def memorize_coach(material: str, student_message: str, step: int, history=None,
     system += _language_rule(language)
     messages = ([{"role": "system", "content": system}] + _recent(history)
                 + [{"role": "user", "content": student_message}])
-    return {"reply": call_model(messages)}
+    return _checked_reply(messages, language, None, SAFE_MEMORIZE_HINT)

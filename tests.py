@@ -869,3 +869,102 @@ class RomanUrduTests(TutorTestCase):
         self.assertIn("language: state.language", page)
         self.assertIn('"en-in"', page)
         self.assertNotIn("innerHTML", page)
+
+
+# ---------------------------------------------------------------- l) Urdu script
+
+URDU_REPLY = "پانی ایک مائع ہے"
+
+
+class UrduScriptTests(TutorTestCase):
+    def test_urdu_digits_are_normalized_before_leak_check(self):
+        self.assertEqual(tutor_ai.normalize_digits("۵ ٥ ۴۲ ٤٢"), "5 5 42 42")
+        for language in ("en", "roman_ur"):
+            with self.subTest(language=language):
+                self.assertTrue(tutor_ai.leaks_answer("جواب ۵ ہے", "5", language))
+                self.assertTrue(tutor_ai.leaks_answer("x = ٤٢", "42", language))
+                self.assertTrue(tutor_ai.leaks_answer("x = ۷٫۲۵", "7.25", language))
+                self.assertFalse(tutor_ai.leaks_answer("جواب ۶ ہے", "5", language))
+
+    def test_urdu_digit_leak_is_blocked_through_chat(self):
+        sid = self.start(problem="Solve x + 3 = 8", secret="5").get_json()["session_id"]
+        with mock.patch("tutor_ai.call_model", return_value="جواب ۵ ہے") as cm:
+            data = self.chat(sid, "in urdu").get_json()
+        self.assertEqual(cm.call_count, 2)
+        self.assertTrue(data["blocked"])
+        self.assertEqual(data["reply"], tutor_ai.SAFE_HINT)
+
+    def test_has_arabic_script(self):
+        self.assertTrue(tutor_ai.has_arabic_script(URDU_REPLY))
+        self.assertTrue(tutor_ai.has_arabic_script("Good job ۵"))
+        for text in ("Good job, x = 5", "Shabash! Pehle dono taraf se 5 minus karo.", "", None):
+            self.assertFalse(tutor_ai.has_arabic_script(text))
+
+    def test_urdu_script_retried_then_falls_back(self):
+        cases = (("socratic", tutor_ai.SAFE_HINT, lambda lang: tutor_ai.ask_tutor(
+                     PROBLEM, "in urdu", 2, [], SECRET, lang)),
+                 ("socratic-no-secret", tutor_ai.SAFE_HINT, lambda lang: tutor_ai.ask_tutor(
+                     PROBLEM, "in urdu", 1, [], None, lang)),
+                 ("socratic-correct", tutor_ai.SAFE_HINT, lambda lang: tutor_ai.ask_tutor(
+                     PROBLEM, "x = 7.25", 4, [], SECRET, lang)),
+                 ("memorize", tutor_ai.SAFE_MEMORIZE_HINT, lambda lang: tutor_ai.memorize_coach(
+                     MATERIAL, "in urdu", 1, [], lang)))
+        for name, fallback, run in cases:
+            for language in ("en", "roman_ur"):
+                with self.subTest(case=name, language=language):
+                    with mock.patch("tutor_ai.call_model", return_value=URDU_REPLY) as cm:
+                        out = run(language)
+                    self.assertEqual(out, {"reply": fallback, "blocked": True})
+                    self.assertEqual(cm.call_count, 2)
+                    retry_prompt = cm.call_args_list[1].args[0][0]["content"]
+                    self.assertIn(tutor_ai.SCRIPT_REMINDER.format(
+                        language=tutor_ai.LANGUAGE_NAMES[language]), retry_prompt)
+                    self.assertFalse(tutor_ai.has_arabic_script(fallback))
+                    self.assertNotIn(SECRET, retry_prompt)
+
+    def test_urdu_script_then_clean_returns_clean(self):
+        for language, clean in (("en", "Water is a liquid."), ("roman_ur", "Paani aik maya hai.")):
+            with self.subTest(language=language):
+                with mock.patch("tutor_ai.call_model", side_effect=[URDU_REPLY, clean]) as cm:
+                    out = tutor_ai.memorize_coach(MATERIAL, "in urdu", 1, [], language)
+                self.assertEqual(out, {"reply": clean, "blocked": False})
+                self.assertEqual(cm.call_count, 2)
+
+    def test_retry_with_leak_and_script_gets_both_reminders(self):
+        with mock.patch("tutor_ai.call_model",
+                        side_effect=["جواب 7.25 ہے", "Try isolating x."]) as cm:
+            out = tutor_ai.ask_tutor(PROBLEM, "in urdu", 2, [], SECRET)
+        self.assertEqual(out, {"reply": "Try isolating x.", "blocked": False})
+        retry_prompt = cm.call_args_list[1].args[0][0]["content"]
+        self.assertIn(tutor_ai.STRICT_REMINDER, retry_prompt)
+        self.assertIn("Urdu or Arabic script", retry_prompt)
+
+    def test_memorize_urdu_reply_blocked_through_chat(self):
+        sid = self.start("memorize").get_json()["session_id"]
+        with mock.patch("tutor_ai.call_model", return_value=URDU_REPLY):
+            res = self.chat(sid, "in urdu")
+        data = res.get_json()
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual((data["reply"], data["blocked"]), (tutor_ai.SAFE_MEMORIZE_HINT, True))
+
+    def test_english_and_roman_urdu_replies_unaffected(self):
+        for language, reply in (("en", "What could you do to both sides?"),
+                                ("roman_ur", "Shabash! Ab dono taraf se 1 minus karo.")):
+            with self.subTest(language=language):
+                with mock.patch("tutor_ai.call_model", return_value=reply) as cm:
+                    socratic = tutor_ai.ask_tutor(PROBLEM, "help", 2, [], SECRET, language)
+                    memorize = tutor_ai.memorize_coach(MATERIAL, "help", 2, [], language)
+                self.assertEqual(socratic, {"reply": reply, "blocked": False})
+                self.assertEqual(memorize, {"reply": reply, "blocked": False})
+                self.assertEqual(cm.call_count, 2)
+
+    def test_every_prompt_keeps_setup_language(self):
+        for language in ("en", "roman_ur"):
+            lock = tutor_ai.LANGUAGE_LOCK.format(language=tutor_ai.LANGUAGE_NAMES[language])
+            prompts = RomanUrduTests._prompts(self, language)
+            self.assertEqual(len(prompts), 7)
+            for prompt in prompts:
+                with self.subTest(language=language):
+                    self.assertIn(lock, prompt)
+                    self.assertIn("another language", prompt)
+                    self.assertIn("Never use Urdu or Arabic script", prompt)

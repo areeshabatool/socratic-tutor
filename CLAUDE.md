@@ -21,6 +21,7 @@ Local Flask app that coaches school students with hints and active recall and ne
 - `POST /api/session {mode: "socratic"|"memorize", language?: "en"|"roman_ur" (default "en"), problem, secret_answer?, material}`
   → `{session_id, mode, language, stage: 1, max_stage: 4|3, stage_name, guard_active}`
   - `roman_ur` adds `ROMAN_URDU_INSTRUCTION` to every stage/step prompt; `leaks_answer` also catches integer secrets 0-100 as whole Roman Urdu number words (`ROMAN_URDU_NUMBERS`); words that are also English words are checked only in `roman_ur` sessions
+  - Every prompt says to keep the setup language if the student asks for another. Any reply (both modes) containing Urdu/Arabic script (U+0600-U+06FF) is retried once with `SCRIPT_REMINDER`, then replaced by the safe fallback with blocked=true. `leaks_answer` converts Arabic-Indic/Urdu digits to 0-9 first.
 - `POST /api/chat {session_id, message}` → `{reply, stage, stage_name, max_stage, blocked, solved}`
   - `stage` = the stage this reply was written for; afterwards stage = min(stage + 1, max_stage)
   - Socratic: if `answer_verdict()` is CORRECT at any stage, reply as stage 4 and set solved=true

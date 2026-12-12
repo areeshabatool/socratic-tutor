@@ -159,11 +159,9 @@ def chat():
             if solved_now:
                 stage = max_stage
             result = tutor_ai.ask_tutor(problem, message, stage, history, secret, language)
-            reply, blocked = result["reply"], bool(result["blocked"])
         else:
-            reply = tutor_ai.memorize_coach(material, message, stage, history,
-                                           language)["reply"]
-            blocked = False
+            result = tutor_ai.memorize_coach(material, message, stage, history, language)
+        reply, blocked = result["reply"], bool(result["blocked"])
     except tutor_ai.TutorUnavailable as exc:
         msg = tutor_ai.unavailable_message(exc)
         if secret and tutor_ai.leaks_answer(msg, secret, tutor_ai.ROMAN_URDU):  # Ollama's text is never trusted
