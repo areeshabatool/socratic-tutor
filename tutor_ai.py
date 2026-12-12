@@ -134,10 +134,21 @@ CORRECT, INCORRECT, UNKNOWN = "CORRECT", "INCORRECT", "UNKNOWN"
 
 ENGLISH, ROMAN_URDU = "en", "roman_ur"
 LANGUAGES = (ENGLISH, ROMAN_URDU)
+# Kept short: llama3.2 is a small model. The examples have no digits, so the model can't
+# copy a number from them into a hint.
+ROMAN_URDU_EXAMPLES = (
+    "Maths hint: \"Pehle dono sides se constant minus karo.\"",
+    "Science: \"Photosynthesis mein plant sunlight use kar ke apna khana banata hai.\"",
+    "Question: \"Ab tum batao, next step kya hoga?\"",
+)
+ROMAN_URDU_SPELLINGS = ("hai", "mein", "ke", "ko", "kya", "nahi", "karo")
 ROMAN_URDU_INSTRUCTION = (
-    "Language: reply in simple Roman Urdu (Urdu written in English letters, for example "
-    "\"Pehle dono taraf se 5 minus karo\"). Keep maths terms and digits in English. "
-    "Never use Urdu script. All stage rules above still apply."
+    "Language: write simple Roman Urdu, the way Pakistani students text. Use everyday "
+    "Urdu in English letters, mixed with English subject words. Short sentences, max 12 "
+    "words each. Common words only. Always spell: " + ", ".join(ROMAN_URDU_SPELLINGS) + ". "
+    "Keep maths terms and digits in English. Never use Urdu script. "
+    "All stage rules above still apply.\nGood examples:\n"
+    + "\n".join("- " + e for e in ROMAN_URDU_EXAMPLES)
 )
 
 

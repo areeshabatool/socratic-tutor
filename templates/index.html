@@ -180,25 +180,19 @@
   .story-scene { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: 520px; text-align: center; }
   .story-emoji { font-size: clamp(3rem, 14vw, 5.5rem); line-height: 1.1; }
   .story-caption { margin: 0; font-size: 1.15rem; font-weight: 600; overflow-wrap: anywhere; }
-  .story-next {
-    display: flex; flex-direction: column; align-items: center; gap: 2px;
-    border: 0; background: transparent; color: var(--muted); padding: 6px; font-size: 1.6rem;
-  }
-  .story-next .peek { font-size: 1.4rem; opacity: .6; }
-  .story-progress { color: var(--muted); font-size: .85rem; margin: 0; }
+  .story-nav { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .story-nav button { min-width: 96px; font-size: 1rem; }
+  .story-progress { color: var(--muted); font-size: .95rem; font-weight: 600; margin: 0; text-align: center; }
+  .story-auto { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 10px; font-size: .9rem; }
+  .story-auto label { display: inline-flex; align-items: center; gap: 6px; margin: 0; }
+  .story-auto input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--accent); }
   .story-enter { animation: story-in .7s ease-out both; }
-  .story-next.story-enter { animation-name: story-nudge; animation-duration: 1.2s; }
   @keyframes story-in {
     from { opacity: 0; transform: scale(.85); }
     to { opacity: 1; transform: scale(1); }
   }
-  @keyframes story-nudge {
-    0% { opacity: 0; transform: translateX(-8px); }
-    60% { opacity: 1; transform: translateX(4px); }
-    100% { opacity: 1; transform: translateX(0); }
-  }
   @media (prefers-reduced-motion: reduce) {
-    .story-enter, .story-next.story-enter { animation: none; }
+    .story-enter { animation: none; }
   }
 
   @media (max-width: 480px) {
@@ -273,8 +267,7 @@
   <section id="story-panel" class="card" aria-labelledby="story-title" hidden>
     <div class="row">
       <h2 id="story-title">🎬 Visual Story</h2>
-      <button id="story-play" type="button">⏸ Pause</button>
-      <button id="story-replay" type="button">↺ Replay</button>
+      <button id="story-replay" type="button">↺ Start again</button>
       <button id="story-close" type="button" aria-label="Close the visual story">✕</button>
     </div>
     <div class="story-stage">
@@ -282,12 +275,21 @@
         <div id="story-emoji" class="story-emoji" aria-hidden="true"></div>
         <p id="story-caption" class="story-caption" aria-live="polite"></p>
       </div>
-      <button id="story-next" class="story-next" type="button" aria-label="Next scene">
-        <span aria-hidden="true">➜</span>
-        <span id="story-peek" class="peek" aria-hidden="true"></span>
-      </button>
     </div>
-    <p id="story-progress" class="story-progress"></p>
+    <div class="story-nav">
+      <button id="story-back" type="button">◀ Back</button>
+      <p id="story-progress" class="story-progress" aria-live="polite"></p>
+      <button id="story-next" type="button">Next ▶</button>
+    </div>
+    <div class="story-auto">
+      <label><input id="story-auto" type="checkbox" role="switch"> Auto-play</label>
+      <label for="story-speed">Auto-play speed
+        <select id="story-speed" disabled>
+          <option value="normal" selected>Normal</option>
+          <option value="slow">Slow</option>
+        </select>
+      </label>
+    </div>
   </section>
 
   <div id="chat-window" aria-live="polite" aria-label="Conversation" role="log">
@@ -366,22 +368,33 @@
     if (synth) synth.cancel();
   }
 
-  function speak(text) {
-    if (!synth || !text || !tts.ready) return;
+  // onDone (optional) runs once when the last part has been spoken (or speech was cancelled).
+  // Returns true if anything was queued; false means nothing will be spoken.
+  function speak(text, onDone) {
+    if (!synth || !text || !tts.ready) return false;
     stopSpeaking();
     var voice = pickVoice();
-    if (!voice) return;  // never fall back to a possibly online voice
+    if (!voice) return false;  // never fall back to a possibly online voice
     // Speak sentence by sentence: some browsers cut off long utterances.
-    var parts = String(text).match(/[^.!?\n]+[.!?]*|[.!?]+/g) || [String(text)];
-    parts.forEach(function (part) {
-      part = part.trim();
-      if (!part) return;
+    var parts = (String(text).match(/[^.!?\n]+[.!?]*|[.!?]+/g) || [String(text)])
+      .map(function (part) { return part.trim(); })
+      .filter(function (part) { return part; });
+    if (!parts.length) return false;
+    var done = false;
+    function finish() {
+      if (done) return;
+      done = true;
+      if (onDone) onDone();
+    }
+    parts.forEach(function (part, i) {
       var u = new SpeechSynthesisUtterance(part);
       u.voice = voice;
       u.lang = voice.lang;
       u.rate = tts.rate;
+      if (i === parts.length - 1) { u.onend = finish; u.onerror = finish; }
       synth.speak(u);
     });
+    return true;
   }
 
   function setTtsOn(on) {
@@ -754,8 +767,24 @@
   // ---------- visual story (Memorize mode)
   // Scenes come from /api/visualize, already validated by the server. Everything is built
   // with textContent; the animation is CSS only and is switched off for reduced motion.
-  var SCENE_MS = 4000;
-  var story = { scenes: [], index: 0, playing: false, timer: null, loading: false };
+  // Manual by default (Back / Next). With Auto-play on, a scene moves on only when BOTH:
+  //   - it has been on screen for at least minMs, and
+  //   - if read-aloud is on, its caption has finished being spoken, plus padMs.
+  var STORY_SPEEDS = {
+    normal: { minMs: 7000, padMs: 2000 },
+    slow: { minMs: 12000, padMs: 4000 }
+  };
+  // Some browsers never fire the end of speech; don't let auto-play hang forever.
+  var STORY_SPEECH_MAX_MS = 30000;
+  var story = {
+    scenes: [], index: 0, loading: false,
+    auto: false, speed: "normal",
+    token: 0,          // bumped on every scene change, so stale timers/callbacks do nothing
+    minTimer: null, speechTimer: null, capTimer: null,
+    minDone: false, speechDone: true
+  };
+
+  function storySpeed() { return STORY_SPEEDS[story.speed] || STORY_SPEEDS.normal; }
 
   function restartAnimation(el) {
     el.classList.remove("story-enter");
@@ -763,55 +792,86 @@
     el.classList.add("story-enter");
   }
 
-  function setPlayLabel() {
-    var atEnd = !story.playing && story.index >= story.scenes.length - 1;
-    $("story-play").textContent = story.playing ? "⏸ Pause" : (atEnd ? "▶ Play again" : "▶ Play");
+  function clearStoryTimers() {
+    ["minTimer", "speechTimer", "capTimer"].forEach(function (k) {
+      if (story[k]) { clearTimeout(story[k]); story[k] = null; }
+    });
   }
 
-  function clearStoryTimer() {
-    if (story.timer) { clearTimeout(story.timer); story.timer = null; }
+  function maybeAdvance(token) {
+    if (token !== story.token || !story.auto || !story.minDone || !story.speechDone) return;
+    if (story.index < story.scenes.length - 1) showScene(story.index + 1);
+  }
+
+  // Start the minimum on-screen time for the current scene (auto-play only).
+  function startMinTimer() {
+    var token = story.token;
+    if (story.minTimer) clearTimeout(story.minTimer);
+    story.minDone = false;
+    story.minTimer = setTimeout(function () {
+      if (token !== story.token) return;
+      story.minDone = true;
+      maybeAdvance(token);
+    }, storySpeed().minMs);
+  }
+
+  function speechFinished(token) {
+    if (token !== story.token || story.speechDone || story.speechTimer) return;
+    if (story.capTimer) { clearTimeout(story.capTimer); story.capTimer = null; }
+    story.speechTimer = setTimeout(function () {
+      if (token !== story.token) return;
+      story.speechDone = true;
+      maybeAdvance(token);
+    }, storySpeed().padMs);
   }
 
   function showScene(i) {
-    clearStoryTimer();
     var n = story.scenes.length;
     if (!n) return;
+    clearStoryTimers();
+    story.token++;
+    var token = story.token;
     story.index = Math.max(0, Math.min(i, n - 1));
     var scene = story.scenes[story.index];
     var last = story.index === n - 1;
     $("story-emoji").textContent = scene.emoji;
     $("story-caption").textContent = scene.caption;
-    $("story-peek").textContent = last ? "🏁" : story.scenes[story.index + 1].emoji;
+    $("story-back").disabled = story.index === 0;
     $("story-next").disabled = last;
     $("story-progress").textContent = "Scene " + (story.index + 1) + " of " + n;
     restartAnimation($("story-scene"));
-    restartAnimation($("story-next"));
-    if (tts.on) speak(scene.caption);
-    if (story.playing) {
-      story.timer = setTimeout(function () {
-        if (last) { story.playing = false; setPlayLabel(); }
-        else showScene(story.index + 1);
-      }, SCENE_MS);
+    story.speechDone = true;
+    if (tts.on) {
+      story.speechDone = false;
+      var queued = speak(scene.caption, function () { speechFinished(token); });
+      if (!queued) story.speechDone = true;
+      else story.capTimer = setTimeout(function () { speechFinished(token); }, STORY_SPEECH_MAX_MS);
     }
-    setPlayLabel();
+    if (story.auto && !last) startMinTimer();
   }
 
-  function playStory(fromStart) {
-    if (!story.scenes.length) return;
-    var atEnd = story.index >= story.scenes.length - 1 && !story.playing;
-    story.playing = true;
-    showScene(fromStart || atEnd ? 0 : story.index);
+  function setStoryAuto(on) {
+    story.auto = on;
+    $("story-auto").checked = on;
+    $("story-speed").disabled = !on;
+    if (story.minTimer) { clearTimeout(story.minTimer); story.minTimer = null; }
+    // The scene's full minimum time starts when auto-play is switched on.
+    if (on && story.scenes.length && story.index < story.scenes.length - 1) startMinTimer();
   }
 
-  function pauseStory() {
-    story.playing = false;
-    clearStoryTimer();
+  function setStorySpeed(speed) {
+    story.speed = STORY_SPEEDS[speed] ? speed : "normal";
+    if (story.auto && story.scenes.length && story.index < story.scenes.length - 1) startMinTimer();
+  }
+
+  function stopStory() {
+    clearStoryTimers();
+    story.token++;
     stopSpeaking();
-    setPlayLabel();
   }
 
   function closeStory() {
-    pauseStory();
+    stopStory();
     story.scenes = [];
     $("story-panel").hidden = true;
   }
@@ -837,7 +897,7 @@
       hideBanner();
       story.scenes = scenes;
       $("story-panel").hidden = false;
-      playStory(true);
+      showScene(0);
       $("story-panel").scrollIntoView({ block: "nearest" });
     }).catch(function () {
       if (sid === state.sessionId) showBanner(MSG_NET);
@@ -911,11 +971,11 @@
   $("message").addEventListener("keydown", onKeyDown);
   $("reveal-btn").addEventListener("click", reveal);
   $("story-btn").addEventListener("click", loadStory);
-  $("story-play").addEventListener("click", function () {
-    if (story.playing) pauseStory(); else playStory(false);
-  });
-  $("story-replay").addEventListener("click", function () { playStory(true); });
+  $("story-replay").addEventListener("click", function () { showScene(0); });
+  $("story-back").addEventListener("click", function () { showScene(story.index - 1); });
   $("story-next").addEventListener("click", function () { showScene(story.index + 1); });
+  $("story-auto").addEventListener("change", function () { setStoryAuto(this.checked); });
+  $("story-speed").addEventListener("change", function () { setStorySpeed(this.value); });
   $("story-close").addEventListener("click", closeStory);
   $("pin").addEventListener("keydown", function (evt) {
     if (evt.key === "Enter") { evt.preventDefault(); reveal(); }

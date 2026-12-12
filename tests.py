@@ -5,6 +5,7 @@ os.environ["MOCK_MODE"] = "1"
 os.environ["TUTOR_PIN"] = "2468"
 
 import json
+import re
 import unittest
 from unittest import mock
 
@@ -811,6 +812,35 @@ class RomanUrduTests(TutorTestCase):
                 self.assertTrue(tutor_ai.leaks_answer(text, secret))
                 self.assertTrue(tutor_ai.leaks_answer(text, secret, "roman_ur"))
 
+    def test_instruction_style_rules(self):
+        text = tutor_ai.ROMAN_URDU_INSTRUCTION
+        self.assertIn("the way Pakistani students text", text)
+        self.assertIn("English subject words", text)
+        self.assertIn("max 12 words", text)
+        self.assertIn("Common words only", text)
+        self.assertIn("Always spell: hai, mein, ke, ko, kya, nahi, karo.", text)
+        self.assertFalse(tutor_ai.has_arabic_script(text))
+        # llama3.2 is a small model: the instruction must stay short.
+        self.assertLessEqual(len(text.split()), 100)
+
+    def test_instruction_has_three_good_examples(self):
+        examples = tutor_ai.ROMAN_URDU_EXAMPLES
+        self.assertEqual(len(examples), 3)
+        self.assertEqual([e.split(":")[0] for e in examples],
+                         ["Maths hint", "Science", "Question"])
+        self.assertIn("Photosynthesis mein plant sunlight use kar ke apna khana banata hai.",
+                      examples[1])
+        self.assertTrue(examples[2].rstrip('"').endswith("?"))
+        for example in examples:
+            with self.subTest(example=example):
+                self.assertIn(example, tutor_ai.ROMAN_URDU_INSTRUCTION)
+                sentence = example.split(": ", 1)[1].strip('"')
+                self.assertLessEqual(len(sentence.split()), 12)
+                # No digits or number words for the model to copy into a hint.
+                self.assertNotRegex(sentence, r"\d")
+                for secret in ("5", "42", "7.25"):
+                    self.assertFalse(tutor_ai.leaks_answer(sentence, secret, "roman_ur"))
+
     def test_guard_passes_roman_urdu_method_hints(self):
         cases = [("Pehle dono taraf se saat minus karo", "42"), ("dono taraf dekho", "2"),
                  ("Ab bayalis ke baare mein socho", "41"), ("paanchwa step", "5")]
@@ -1144,10 +1174,39 @@ class VisualStoryTests(TutorTestCase):
 
     def test_frontend_story_player(self):
         page = self.client.get("/").get_data(as_text=True)
-        for needle in ('id="story-btn"', "🎬 Visual Story", "/api/visualize", 'id="story-play"',
-                       'id="story-replay"', "SCENE_MS = 4000", "prefers-reduced-motion",
-                       "@keyframes story-in", "speak(scene.caption)"):
+        for needle in ('id="story-btn"', "🎬 Visual Story", "/api/visualize",
+                       'id="story-replay"', "prefers-reduced-motion",
+                       "@keyframes story-in", "speak(scene.caption"):
             self.assertIn(needle, page)
+
+    def test_frontend_story_player_manual_by_default(self):
+        page = self.client.get("/").get_data(as_text=True)
+        for needle in ('id="story-back"', "◀ Back", 'id="story-next"', "Next ▶",
+                       '"Scene " + (story.index + 1) + " of " + n',
+                       '<input id="story-auto" type="checkbox" role="switch">', "Auto-play",
+                       "auto: false"):
+            self.assertIn(needle, page)
+        # The auto-play switch is off by default and nothing old auto-advances.
+        self.assertNotRegex(page, r'id="story-auto"[^>]*checked')
+        for gone in ("SCENE_MS", 'id="story-play"', "story.playing"):
+            self.assertNotIn(gone, page)
+
+    def test_frontend_story_autoplay_timing(self):
+        page = self.client.get("/").get_data(as_text=True)
+        # Slow / Normal choice, Normal selected.
+        self.assertIn('<select id="story-speed" disabled>', page)
+        self.assertIn('<option value="normal" selected>Normal</option>', page)
+        self.assertIn('<option value="slow">Slow</option>', page)
+        # Each scene at least 7 s; with read-aloud, wait for speech to end plus 2 s.
+        self.assertIn("normal: { minMs: 7000, padMs: 2000 }", page)
+        self.assertRegex(page, r"slow: \{ minMs: (\d+), padMs: (\d+) \}")
+        slow_min, slow_pad = map(int, re.search(
+            r"slow: \{ minMs: (\d+), padMs: (\d+) \}", page).groups())
+        self.assertGreater(slow_min, 7000)
+        self.assertGreaterEqual(slow_pad, 2000)
+        self.assertIn("!story.minDone || !story.speechDone", page)
+        self.assertIn("speak(scene.caption, function () { speechFinished(token); })", page)
+        self.assertIn("u.onend = finish; u.onerror = finish;", page)
         self.assertNotIn("innerHTML", page)
         self.assertNotRegex(page, r"(src|href)=\"https?:")
         self.assertNotIn("<video", page)
