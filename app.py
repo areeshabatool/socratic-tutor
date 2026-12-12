@@ -188,6 +188,32 @@ def chat():
     })
 
 
+STORY_FAILED = ("Sorry, the tutor couldn't make a visual story this time. "
+                "Please press the button again in a moment.")
+
+
+@app.post("/api/visualize")
+def visualize():
+    """A short emoji + caption story of the study material (memorize sessions only).
+    Does not change the step or the history."""
+    data = _body()
+    with _lock:
+        session = _get_session(data.get("session_id"))
+        if session is None:
+            return _error("unknown session", 404)
+        if session["mode"] != "memorize":
+            return _error("Visual Story is only available in Understand & Memorize mode", 400)
+        material, language = session["material"], session["language"]
+
+    try:
+        scenes = tutor_ai.visual_story(material, language)
+    except tutor_ai.StoryInvalid:
+        return _error(STORY_FAILED, 502)
+    except tutor_ai.TutorUnavailable as exc:
+        return _error(tutor_ai.unavailable_message(exc), 503)  # no secret in memorize sessions
+    return jsonify({"scenes": scenes})
+
+
 @app.post("/api/reveal")
 def reveal():
     data = _body()

@@ -4,6 +4,7 @@ All network access lives here: call_model() (chat) and ollama_status() (health p
 Configuration is read from the environment at call time, never at import time.
 """
 import ast
+import json
 import os
 import re
 import unicodedata
@@ -203,7 +204,9 @@ SAFE_MEMORIZE_HINT = (
 
 # ---------------------------------------------------------------- model access
 
-def _mock_reply(messages) -> str:
+def _mock_reply(messages, fmt=None) -> str:
+    if fmt is not None:  # a structured (JSON) request: only the visual story uses one
+        return json.dumps({"scenes": MOCK_STORY}, ensure_ascii=False)
     system = messages[0]["content"] if messages and messages[0].get("role") == "system" else ""
     m = re.search(r"Current (stage|step): ([^\n.]+)", system)
     kind, name = (m.group(1), m.group(2)) if m else ("stage", "Unknown")
@@ -214,20 +217,23 @@ def _mock_reply(messages) -> str:
     return re.sub(r"\d", "", reply)
 
 
-def call_model(messages) -> str:
+def call_model(messages, fmt=None, num_predict=NUM_PREDICT) -> str:
     """Send chat messages to Ollama and return the reply text.
 
+    fmt, if given, is a JSON schema passed as Ollama's "format" option (structured output).
     The ONLY function that sends chat requests. In mock mode it makes no network call.
     """
     if mock_mode():
-        return _mock_reply(messages)
+        return _mock_reply(messages, fmt)
     payload = {
         "model": model_name(),
         "messages": messages,
         "stream": False,
         "keep_alive": KEEP_ALIVE,
-        "options": {"temperature": 0.3, "num_predict": NUM_PREDICT},
+        "options": {"temperature": 0.3, "num_predict": num_predict},
     }
+    if fmt is not None:
+        payload["format"] = fmt
     try:
         res = requests.post(ollama_url(), json=payload, timeout=MODEL_TIMEOUT)
     except requests.ConnectTimeout as exc:  # also a ConnectionError: could not connect at all
@@ -894,3 +900,176 @@ def memorize_coach(material: str, student_message: str, step: int, history=None,
     messages = ([{"role": "system", "content": system}] + _recent(history)
                 + [{"role": "user", "content": student_message}])
     return _checked_reply(messages, language, None, SAFE_MEMORIZE_HINT)
+
+
+# ---------------------------------------------------------------- visual story
+
+STORY_MIN_SCENES, STORY_MAX_SCENES = 3, 6
+STORY_MAX_CAPTION_WORDS = 12
+STORY_MAX_EMOJI = 3
+STORY_NUM_PREDICT = 500  # up to 6 scenes of JSON need more tokens than a chat reply
+
+# Passed to Ollama as the "format" option, so the model must answer with this JSON shape.
+# The schema is only a hint to the model: story_error() checks every rule again in code.
+STORY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "scenes": {
+            "type": "array",
+            "minItems": STORY_MIN_SCENES,
+            "maxItems": STORY_MAX_SCENES,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "emoji": {"type": "string", "description": "1-3 emoji"},
+                    "caption": {"type": "string", "description": "max 12 words"},
+                },
+                "required": ["emoji", "caption"],
+            },
+        },
+    },
+    "required": ["scenes"],
+}
+
+STORY_BASE = (
+    "You are a friendly study coach who helps school students picture what they study. "
+    "Turn the study material below into a short visual story of 3 to 6 scenes, in the "
+    "order the ideas appear. Each scene has \"emoji\": 1 to 3 emoji that picture the idea "
+    "(emoji only, no letters, digits or words), and \"caption\": a simple sentence of at "
+    "most 12 words. Use ONLY facts from the study material: never add facts, names or "
+    "numbers that are not in it. Answer with the JSON object only."
+)
+
+STORY_REMINDER = (
+    "IMPORTANT: Your previous answer was discarded because {reason}. Answer again with only "
+    "the JSON object: 3 to 6 scenes, each with 1 to 3 emoji (no letters or digits) and a "
+    "caption of at most 12 words."
+)
+
+MOCK_STORY = [
+    {"emoji": "📖", "caption": "Mock story: you open your study material."},
+    {"emoji": "💡✨", "caption": "One clear idea lights up in your mind."},
+    {"emoji": "🧠🔁", "caption": "Picture each scene again to remember it."},
+]
+
+_EMOJI_MODIFIERS = {0x200D, 0xFE0E, 0xFE0F, 0x20E3}  # ZWJ, variation selectors, keycap
+
+
+class StoryInvalid(Exception):
+    """The model's visual story was still invalid after one retry."""
+
+
+def _emoji_count(text):
+    """Approximate number of emoji in text: joiners, variation selectors, skin tones and
+    tag characters are not counted, a ZWJ sequence counts once, a flag (two regional
+    indicators) counts once."""
+    count, after_zwj, flag_half = 0, False, False
+    for ch in text:
+        cp = ord(ch)
+        if ch.isspace():
+            continue
+        if cp == 0x200D:
+            after_zwj = True
+            continue
+        if cp in _EMOJI_MODIFIERS or 0x1F3FB <= cp <= 0x1F3FF or 0xE0020 <= cp <= 0xE007F:
+            continue
+        if 0x1F1E6 <= cp <= 0x1F1FF:
+            flag_half = not flag_half
+            if not flag_half:
+                continue
+        if after_zwj:
+            after_zwj = False
+            continue
+        count += 1
+    return count
+
+
+def _emoji_error(emoji):
+    if not isinstance(emoji, str) or not emoji.strip():
+        return "a scene has no emoji"
+    if len(emoji) > 40:
+        return "an emoji field is too long"
+    for ch in emoji:
+        if ch.isalnum():  # letters and digits of any script, including Urdu
+            return "an emoji field contains letters or digits"
+        cp = ord(ch)
+        if not (ch.isspace() or cp in _EMOJI_MODIFIERS or 0xE0020 <= cp <= 0xE007F
+                or unicodedata.category(ch).startswith("S")):
+            return "an emoji field contains something that is not an emoji"
+    if not 1 <= _emoji_count(emoji) <= STORY_MAX_EMOJI:
+        return f"a scene has more than {STORY_MAX_EMOJI} emoji"
+    return None
+
+
+def _caption_error(caption):
+    if not isinstance(caption, str) or not caption.strip():
+        return "a scene has no caption"
+    if len(caption.split()) > STORY_MAX_CAPTION_WORDS:
+        return f"a caption has more than {STORY_MAX_CAPTION_WORDS} words"
+    if len(caption) > 150:
+        return "a caption is too long"
+    if has_arabic_script(caption):
+        return "a caption uses Urdu or Arabic script"
+    return None
+
+
+def story_error(data):
+    """None if data is a valid visual story, else a short reason. Rules: a dict with
+    "scenes", a list of 3-6 dicts, each with "emoji" (1-3 emoji, no letters or digits)
+    and "caption" (1-12 words, no Urdu/Arabic script)."""
+    scenes = data.get("scenes") if isinstance(data, dict) else None
+    if not isinstance(scenes, list):
+        return "it was not a JSON object with a list of scenes"
+    if not STORY_MIN_SCENES <= len(scenes) <= STORY_MAX_SCENES:
+        return f"it had {len(scenes)} scenes instead of 3 to 6"
+    for scene in scenes:
+        if not isinstance(scene, dict):
+            return "a scene was not an object"
+        error = _emoji_error(scene.get("emoji")) or _caption_error(scene.get("caption"))
+        if error:
+            return error
+    return None
+
+
+def _parse_story(text):
+    """(scenes, None) for a valid story in the model's reply text, else (None, reason)."""
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return None, "it was not valid JSON"
+    error = story_error(data)
+    if error:
+        return None, error
+    scenes = [{"emoji": s["emoji"].strip(), "caption": " ".join(s["caption"].split())}
+              for s in data["scenes"]]
+    return scenes, None
+
+
+def visual_story(material: str, language=ENGLISH) -> list:
+    """3-6 {emoji, caption} scenes that picture the study material.
+
+    Asks the model for JSON (Ollama "format" = STORY_SCHEMA) and checks it with
+    story_error(). An invalid story is retried once with a reminder (plus SCRIPT_REMINDER if
+    a caption used Urdu/Arabic script); if the retry is invalid too, raises StoryInvalid.
+    """
+    system = f"{STORY_BASE}\n\nStudy material:\n{material}" + _language_rule(language)
+    if language == ROMAN_URDU:
+        system += "\nWrite every caption in Roman Urdu; the emoji field holds emoji only."
+    user = {"role": "user", "content": "Make the visual story for this material now."}
+
+    reply = call_model([{"role": "system", "content": system}, user],
+                       fmt=STORY_SCHEMA, num_predict=STORY_NUM_PREDICT)
+    scenes, reason = _parse_story(reply)
+    if scenes:
+        return scenes
+
+    reminders = [STORY_REMINDER.format(reason=reason)]
+    if has_arabic_script(reply):
+        reminders.append(SCRIPT_REMINDER.format(language=_language_name(language)))
+    retry_system = system + "\n\n" + "\n\n".join(reminders)
+    reply = call_model([{"role": "system", "content": retry_system}, user],
+                       fmt=STORY_SCHEMA, num_predict=STORY_NUM_PREDICT)
+    scenes, reason = _parse_story(reply)
+    if scenes:
+        return scenes
+    raise StoryInvalid(reason)

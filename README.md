@@ -10,6 +10,7 @@ A local, private AI tutor for school students that guides them to the answer wit
 
 - **Socratic Hints mode**: a four-stage hint ladder: Concept Check → Guided Question → Twin Example (a worked example with different numbers) → Final Verification.
 - **Understand & Memorize mode**: three steps: Plain-Language Breakdown with an everyday analogy → Chunking + Memory Hook → Active Recall with a fill-in-the-blank check.
+- **🎬 Visual Story** (Understand & Memorize mode): after step 1, a button turns the study material into a short animated slideshow of 3-6 scenes, each a big emoji with a caption of at most 12 words and an arrow to the next scene. It plays about 4 seconds per scene with Play / Pause / Replay, reads each caption aloud if read-aloud is on, and uses CSS-only fade/scale animation that is switched off for `prefers-reduced-motion`. No video files, no new dependencies, nothing loaded from external URLs. The model is asked for JSON with Ollama's `format` option (a JSON schema) and told to use only facts from the material; the app then checks every rule in code (3-6 scenes, captions of at most 12 words, no letters or digits in the emoji, no Urdu script in Roman Urdu captions), retries once, and otherwise shows a friendly error.
 - **Answer guard**: a tutor or parent can enter the answer privately. Every tutor reply is checked for that answer in digits, spaced or hyphenated digits, number words, spelled-out letters and reversed text, and blocked if it is found.
 - **Correctness checked by code**: a numeric answer is compared by value using the last number the student wrote ("so x = 7.250" matches "7.25"). With no secret answer, a one-variable equation such as "Solve 3x + 5 = 20" is checked by putting the student's value into both sides (a small AST-based evaluator, never `eval`). When the student is right, the session jumps to Final Verification and is marked solved. The model is told the code's verdict (CORRECT, INCORRECT or UNKNOWN) and never judges correctness itself.
 - **Roman Urdu option**: an "English | Roman Urdu" toggle in the setup panel. In Roman Urdu the tutor replies in simple Urdu written in English letters ("Pehle dono taraf se 5 minus karo"), with maths terms and digits kept in English and never in Urdu script. The stages and their rules stay the same. The answer guard also catches whole-number answers from 0 to 100 written as Roman Urdu number words, with common spelling variants ("paanch"/"panch", "das"/"dus", "bayalis"/"beyalis"), matched as whole words only so "do" (2) never matches inside "dono". Read-aloud uses an on-device Indian English (en-IN) voice for Roman Urdu if one is installed, otherwise the usual on-device voice.
@@ -89,6 +90,7 @@ All bodies are JSON. Errors are returned as `{"error": "..."}`.
 | GET | `/api/health` | none | `{ok, mock_mode, model, ollama: "up" \| "down" \| "skipped"}` |
 | POST | `/api/session` | `{mode: "socratic" \| "memorize", language?: "en" \| "roman_ur", problem, secret_answer?, material}` | `{session_id, mode, language, stage: 1, max_stage: 4 \| 3, stage_name, guard_active}` |
 | POST | `/api/chat` | `{session_id, message}` | `{reply, stage, stage_name, max_stage, blocked, solved}` (`stage` is the stage this reply was written for) |
+| POST | `/api/visualize` | `{session_id}` | `{scenes: [{emoji, caption}]}` (3-6 scenes; Memorize sessions only: Socratic → 400; still invalid after one retry → 502) |
 | POST | `/api/reveal` | `{session_id, pin}` | 200 `{secret_answer}`; 403 wrong PIN or `TUTOR_PIN` not set; 429 after 5 wrong PINs |
 
 Status codes: 400 for bad input (unknown mode, a `language` other than `en` (the default) or `roman_ur`, missing problem or material, empty message, message over 2000 characters); 404 for an unknown session; 503 when Ollama is unreachable (the message says "Start Ollama with: ollama serve" and the stage does not advance).
@@ -109,7 +111,7 @@ Status codes: 400 for bad input (unknown mode, a `language` other than `en` (the
 python -m unittest -v tests
 ```
 
-The suite uses only the standard library (`unittest`, `unittest.mock`), forces `MOCK_MODE=1`, and passes with Ollama stopped. **Last run: `Ran 80 tests` — `OK`**.
+The suite uses only the standard library (`unittest`, `unittest.mock`), forces `MOCK_MODE=1`, and passes with Ollama stopped. **Last run: `Ran 103 tests` — `OK`**.
 
 | Group | What it covers |
 |---|---|
@@ -121,6 +123,7 @@ The suite uses only the standard library (`unittest`, `unittest.mock`), forces `
 | Reveal | Wrong PIN 403, right PIN 200, 429 after 5 failures even with the right PIN, `TUTOR_PIN` unset → 403, unknown session 404 |
 | Validation | Unknown mode, missing problem/material, empty/blank/2001-char/non-string messages → 400; unknown session → 404; health and index page |
 | Roman Urdu | `language` validation and storage; the Roman Urdu instruction is in every stage/step prompt only when chosen; the guard blocks `jawab paanch hai` (secret 5) and `bayalis` (secret 42) and passes `Pehle dono taraf se saat minus karo` (secret 42) and `dono taraf dekho` (secret 2); the 0-100 table; the language toggle in the page |
+| Visual Story | `/api/visualize`: unknown session 404, Socratic session 400; mock mode returns the fixed 3-scene story with no network call; invalid JSON is retried once, then 502; scene rules (3-6 scenes, at most 12 caption words, 1-3 emoji with no letters or digits); Urdu-script captions are rejected and retried with the script reminder; the request sends the JSON schema as Ollama's `format`; the page has the player controls, reduced-motion CSS and no `innerHTML` |
 | Model client | Payload has `model: "llama3.2"`, `stream: false`, 60 s timeout; connection error, timeout and non-200 → `TutorUnavailable`; no network call in mock mode; only the last 10 history messages are sent |
 
 ## Limitations

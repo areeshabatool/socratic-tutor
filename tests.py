@@ -968,3 +968,186 @@ class UrduScriptTests(TutorTestCase):
                     self.assertIn(lock, prompt)
                     self.assertIn("another language", prompt)
                     self.assertIn("Never use Urdu or Arabic script", prompt)
+
+
+# ---------------------------------------------------------------- m) visual story
+
+def _story(*scenes):
+    return json.dumps({"scenes": [{"emoji": e, "caption": c} for e, c in scenes]},
+                      ensure_ascii=False)
+
+
+GOOD_STORY = _story(("☀️", "Sunlight shines on a green leaf."),
+                    ("🌿⚡", "The leaf turns light energy into chemical energy."),
+                    ("🍬", "That energy is stored in glucose."))
+
+
+class VisualStoryTests(TutorTestCase):
+    def visualize(self, sid):
+        return self.client.post("/api/visualize", json={"session_id": sid})
+
+    # endpoint validation
+    def test_unknown_or_missing_session_404(self):
+        for body in ({"session_id": "nope"}, {}, {"session_id": 5}):
+            with self.subTest(body=body):
+                res = self.client.post("/api/visualize", json=body)
+                self.assertEqual(res.status_code, 404)
+                self.assertIn("error", res.get_json())
+
+    def test_socratic_session_400(self):
+        with mock.patch("tutor_ai.call_model") as cm:
+            res = self.visualize(self.sid())
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("error", res.get_json())
+        cm.assert_not_called()
+
+    def test_mock_mode_returns_three_scenes_without_network(self):
+        sid = self.sid("memorize")
+        res = self.visualize(sid)
+        self.assertEqual(res.status_code, 200)
+        scenes = res.get_json()["scenes"]
+        self.assertEqual(len(scenes), 3)
+        self.assertEqual(scenes, tutor_ai.MOCK_STORY)
+        self.assertIsNone(tutor_ai.story_error({"scenes": scenes}))
+        # the story does not move the step on
+        self.assertEqual(self.chat(sid).get_json()["stage"], 1)
+
+    def test_valid_model_story_returned(self):
+        with mock.patch("tutor_ai.call_model", return_value=GOOD_STORY) as cm:
+            res = self.visualize(self.sid("memorize"))
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual([s["emoji"] for s in res.get_json()["scenes"]], ["☀️", "🌿⚡", "🍬"])
+        self.assertEqual(cm.call_count, 1)
+        self.assertEqual(cm.call_args.kwargs["fmt"], tutor_ai.STORY_SCHEMA)
+        prompt = cm.call_args.args[0][0]["content"]
+        self.assertIn(MATERIAL, prompt)
+        self.assertIn("ONLY facts from the study material", prompt)
+
+    # retry, then 502
+    def test_invalid_json_retried_then_502(self):
+        for bad in ("not json at all", '{"scenes": [', "[]", '{"story": []}'):
+            with self.subTest(bad=bad):
+                with mock.patch("tutor_ai.call_model", return_value=bad) as cm:
+                    res = self.visualize(self.sid("memorize"))
+                self.assertEqual(res.status_code, 502)
+                self.assertEqual(res.get_json()["error"], app.STORY_FAILED)
+                self.assertEqual(cm.call_count, 2)
+                retry_prompt = cm.call_args_list[1].args[0][0]["content"]
+                self.assertIn("previous answer was discarded", retry_prompt)
+                self.assertNotIn(bad, retry_prompt)
+
+    def test_invalid_then_valid_returns_story(self):
+        with mock.patch("tutor_ai.call_model", side_effect=["oops", GOOD_STORY]) as cm:
+            res = self.visualize(self.sid("memorize"))
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.get_json()["scenes"]), 3)
+        self.assertEqual(cm.call_count, 2)
+
+    def test_unavailable_returns_503(self):
+        with mock.patch("tutor_ai.call_model", side_effect=tutor_ai.TutorUnavailable("down")):
+            res = self.visualize(self.sid("memorize"))
+        self.assertEqual(res.status_code, 503)
+        self.assertIn("ollama serve", res.get_json()["error"])
+
+    # scene validation rules
+    def test_scene_validation_rules(self):
+        ok = ("🌱", "A seed needs water.")
+        twelve = " ".join(["word"] * 12)
+        thirteen = " ".join(["word"] * 13)
+        valid = [
+            [ok] * 3, [ok] * 6,
+            [("🌱", twelve), ok, ok],
+            [("👩‍🔬🧪🔥", "Three emoji with a joiner sequence."), ok, ok],
+            [("🇵🇰", "A flag counts as one emoji."), ok, ok],
+            [("👍🏽", "A skin tone counts with its emoji."), ok, ok],
+        ]
+        invalid = [
+            [ok] * 2, [ok] * 7, [],
+            [("🌱", thirteen), ok, ok],
+            [("🌱a", "Letters in the emoji field."), ok, ok],
+            [("Sun", "Only letters."), ok, ok],
+            [("🌱1", "A digit in the emoji field."), ok, ok],
+            [("۵", "An Urdu digit in the emoji field."), ok, ok],
+            [("", "No emoji."), ok, ok],
+            [("🌱🌿🍃🌳", "Four emoji is too many."), ok, ok],
+            [("!!", "Punctuation is not an emoji."), ok, ok],
+            [("🌱", ""), ok, ok],
+        ]
+        for scenes in valid:
+            with self.subTest(valid=scenes[0]):
+                self.assertIsNone(tutor_ai.story_error(json.loads(_story(*scenes))))
+        for scenes in invalid:
+            with self.subTest(invalid=scenes[:1]):
+                self.assertIsNotNone(tutor_ai.story_error(json.loads(_story(*scenes))))
+        for data in (None, [], "x", {"scenes": "x"}, {"scenes": [1, 2, 3]},
+                     {"scenes": [{"emoji": 5, "caption": "x"}] * 3},
+                     {"scenes": [{"emoji": "🌱"}] * 3}):
+            with self.subTest(data=data):
+                self.assertIsNotNone(tutor_ai.story_error(data))
+
+    # Roman Urdu and Urdu script
+    def test_urdu_script_caption_rejected(self):
+        urdu = _story(("🌞", URDU_REPLY), ("🌿", "Patta roshni leta hai."), ("🍬", "Glucose banta hai."))
+        self.assertIn("Urdu", tutor_ai.story_error(json.loads(urdu)))
+        for language in ("en", "roman_ur"):
+            with self.subTest(language=language):
+                with mock.patch("tutor_ai.call_model", return_value=urdu) as cm:
+                    with self.assertRaises(tutor_ai.StoryInvalid):
+                        tutor_ai.visual_story(MATERIAL, language)
+                self.assertEqual(cm.call_count, 2)
+                retry_prompt = cm.call_args_list[1].args[0][0]["content"]
+                self.assertIn(tutor_ai.SCRIPT_REMINDER.format(
+                    language=tutor_ai.LANGUAGE_NAMES[language]), retry_prompt)
+
+    def test_urdu_script_story_through_endpoint_502(self):
+        res = self.client.post("/api/session", json={"mode": "memorize", "language": "roman_ur",
+                                                     "material": MATERIAL})
+        sid = res.get_json()["session_id"]
+        urdu = _story(("🌞", URDU_REPLY), ("🌿", URDU_REPLY), ("🍬", URDU_REPLY))
+        with mock.patch("tutor_ai.call_model", return_value=urdu):
+            res = self.visualize(sid)
+        self.assertEqual(res.status_code, 502)
+        self.assertFalse(tutor_ai.has_arabic_script(res.get_data(as_text=True)))
+
+    def test_roman_urdu_prompt(self):
+        prompts = {}
+        for language in ("en", "roman_ur"):
+            with mock.patch("tutor_ai.call_model", return_value=GOOD_STORY) as cm:
+                tutor_ai.visual_story(MATERIAL, language)
+            prompts[language] = cm.call_args.args[0][0]["content"]
+        self.assertIn(tutor_ai.ROMAN_URDU_INSTRUCTION, prompts["roman_ur"])
+        self.assertIn("caption in Roman Urdu", prompts["roman_ur"])
+        self.assertNotIn(tutor_ai.ROMAN_URDU_INSTRUCTION, prompts["en"])
+        for prompt in prompts.values():
+            self.assertIn("Never use Urdu or Arabic script", prompt)
+
+    def test_story_request_uses_ollama_format_schema(self):
+        os.environ["MOCK_MODE"] = "0"
+        response = mock.Mock(status_code=200)
+        response.json.return_value = {"message": {"role": "assistant", "content": GOOD_STORY}}
+        with mock.patch("tutor_ai.requests.post", return_value=response) as post:
+            scenes = tutor_ai.visual_story(MATERIAL)
+        self.assertEqual(len(scenes), 3)
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["format"], tutor_ai.STORY_SCHEMA)
+        self.assertIs(payload["stream"], False)
+        item = payload["format"]["properties"]["scenes"]["items"]
+        self.assertEqual(item["required"], ["emoji", "caption"])
+
+    def test_chat_payload_has_no_format(self):
+        os.environ["MOCK_MODE"] = "0"
+        response = mock.Mock(status_code=200)
+        response.json.return_value = {"message": {"content": "hi"}}
+        with mock.patch("tutor_ai.requests.post", return_value=response) as post:
+            tutor_ai.call_model([{"role": "user", "content": "hi"}])
+        self.assertNotIn("format", post.call_args.kwargs["json"])
+
+    def test_frontend_story_player(self):
+        page = self.client.get("/").get_data(as_text=True)
+        for needle in ('id="story-btn"', "🎬 Visual Story", "/api/visualize", 'id="story-play"',
+                       'id="story-replay"', "SCENE_MS = 4000", "prefers-reduced-motion",
+                       "@keyframes story-in", "speak(scene.caption)"):
+            self.assertIn(needle, page)
+        self.assertNotIn("innerHTML", page)
+        self.assertNotRegex(page, r"(src|href)=\"https?:")
+        self.assertNotIn("<video", page)

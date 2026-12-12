@@ -169,8 +169,41 @@
   body:not(.tts-ready) .speak-btn { display: none; }
   .tts-note { font-size: .8rem; color: var(--muted); }
 
+  /* ---------- visual story */
+  #story-btn { margin-left: auto; }
+  #story-panel h2 { margin: 0; font-size: 1.05rem; flex: 1 1 auto; }
+  .story-stage {
+    display: flex; align-items: center; justify-content: center; gap: 16px;
+    min-height: 190px; padding: 12px 8px; margin: 10px 0;
+    background: var(--accent-soft); border-radius: var(--radius);
+  }
+  .story-scene { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: 520px; text-align: center; }
+  .story-emoji { font-size: clamp(3rem, 14vw, 5.5rem); line-height: 1.1; }
+  .story-caption { margin: 0; font-size: 1.15rem; font-weight: 600; overflow-wrap: anywhere; }
+  .story-next {
+    display: flex; flex-direction: column; align-items: center; gap: 2px;
+    border: 0; background: transparent; color: var(--muted); padding: 6px; font-size: 1.6rem;
+  }
+  .story-next .peek { font-size: 1.4rem; opacity: .6; }
+  .story-progress { color: var(--muted); font-size: .85rem; margin: 0; }
+  .story-enter { animation: story-in .7s ease-out both; }
+  .story-next.story-enter { animation-name: story-nudge; animation-duration: 1.2s; }
+  @keyframes story-in {
+    from { opacity: 0; transform: scale(.85); }
+    to { opacity: 1; transform: scale(1); }
+  }
+  @keyframes story-nudge {
+    0% { opacity: 0; transform: translateX(-8px); }
+    60% { opacity: 1; transform: translateX(4px); }
+    100% { opacity: 1; transform: translateX(0); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .story-enter, .story-next.story-enter { animation: none; }
+  }
+
   @media (max-width: 480px) {
     .wrap { padding: 8px; }
+    .story-stage { gap: 8px; }
     header h1 { font-size: 1.1rem; flex-basis: 100%; }
     .msg { max-width: 92%; }
     #chat-window { height: 48vh; }
@@ -232,8 +265,29 @@
       <span id="stage-text">Not started</span>
       <span id="stepper" class="stepper" aria-hidden="true"></span>
       <span id="guard-chip" class="chip guard" hidden>🔒 Answer guard on</span>
+      <button id="story-btn" type="button" hidden>🎬 Visual Story</button>
     </div>
     <p id="summary-line" class="summary-line"></p>
+  </section>
+
+  <section id="story-panel" class="card" aria-labelledby="story-title" hidden>
+    <div class="row">
+      <h2 id="story-title">🎬 Visual Story</h2>
+      <button id="story-play" type="button">⏸ Pause</button>
+      <button id="story-replay" type="button">↺ Replay</button>
+      <button id="story-close" type="button" aria-label="Close the visual story">✕</button>
+    </div>
+    <div class="story-stage">
+      <div id="story-scene" class="story-scene">
+        <div id="story-emoji" class="story-emoji" aria-hidden="true"></div>
+        <p id="story-caption" class="story-caption" aria-live="polite"></p>
+      </div>
+      <button id="story-next" class="story-next" type="button" aria-label="Next scene">
+        <span aria-hidden="true">➜</span>
+        <span id="story-peek" class="peek" aria-hidden="true"></span>
+      </button>
+    </div>
+    <p id="story-progress" class="story-progress"></p>
   </section>
 
   <div id="chat-window" aria-live="polite" aria-label="Conversation" role="log">
@@ -280,8 +334,8 @@
   var revealTimer = null;
 
   // ---------- read aloud (Web Speech API, on-device voices ONLY)
-  // Only tutor replies from /api/chat are ever spoken: they already passed the
-  // server's answer guard. The Tutor-only reveal panel is never spoken.
+  // Only tutor replies from /api/chat and Visual Story captions from /api/visualize are
+  // ever spoken: both were checked by the server. The Tutor-only reveal panel is never spoken.
   // If no voice has localService === true, nothing is spoken and the controls stay hidden.
   var synth = ("speechSynthesis" in window && typeof window.SpeechSynthesisUtterance === "function")
     ? window.speechSynthesis : null;
@@ -519,6 +573,8 @@
   }
 
   function resetSession(clearInputs) {
+    closeStory();
+    $("story-btn").hidden = true;
     stopSpeaking();
     state.sessionId = null;
     state.solved = false;
@@ -671,6 +727,8 @@
         speakable: true
       });
       renderBadge();
+      // Visual Story becomes available once step 1 (the plain-language breakdown) is done.
+      if (state.mode === "memorize") $("story-btn").hidden = false;
       if (tts.on) speak(reply);
     }).catch(function () {
       thinking.remove();
@@ -691,6 +749,103 @@
       evt.preventDefault();
       sendMessage();
     }
+  }
+
+  // ---------- visual story (Memorize mode)
+  // Scenes come from /api/visualize, already validated by the server. Everything is built
+  // with textContent; the animation is CSS only and is switched off for reduced motion.
+  var SCENE_MS = 4000;
+  var story = { scenes: [], index: 0, playing: false, timer: null, loading: false };
+
+  function restartAnimation(el) {
+    el.classList.remove("story-enter");
+    void el.offsetWidth;  // reflow, so the CSS animation runs again
+    el.classList.add("story-enter");
+  }
+
+  function setPlayLabel() {
+    var atEnd = !story.playing && story.index >= story.scenes.length - 1;
+    $("story-play").textContent = story.playing ? "⏸ Pause" : (atEnd ? "▶ Play again" : "▶ Play");
+  }
+
+  function clearStoryTimer() {
+    if (story.timer) { clearTimeout(story.timer); story.timer = null; }
+  }
+
+  function showScene(i) {
+    clearStoryTimer();
+    var n = story.scenes.length;
+    if (!n) return;
+    story.index = Math.max(0, Math.min(i, n - 1));
+    var scene = story.scenes[story.index];
+    var last = story.index === n - 1;
+    $("story-emoji").textContent = scene.emoji;
+    $("story-caption").textContent = scene.caption;
+    $("story-peek").textContent = last ? "🏁" : story.scenes[story.index + 1].emoji;
+    $("story-next").disabled = last;
+    $("story-progress").textContent = "Scene " + (story.index + 1) + " of " + n;
+    restartAnimation($("story-scene"));
+    restartAnimation($("story-next"));
+    if (tts.on) speak(scene.caption);
+    if (story.playing) {
+      story.timer = setTimeout(function () {
+        if (last) { story.playing = false; setPlayLabel(); }
+        else showScene(story.index + 1);
+      }, SCENE_MS);
+    }
+    setPlayLabel();
+  }
+
+  function playStory(fromStart) {
+    if (!story.scenes.length) return;
+    var atEnd = story.index >= story.scenes.length - 1 && !story.playing;
+    story.playing = true;
+    showScene(fromStart || atEnd ? 0 : story.index);
+  }
+
+  function pauseStory() {
+    story.playing = false;
+    clearStoryTimer();
+    stopSpeaking();
+    setPlayLabel();
+  }
+
+  function closeStory() {
+    pauseStory();
+    story.scenes = [];
+    $("story-panel").hidden = true;
+  }
+
+  function loadStory() {
+    if (!state.sessionId || story.loading) return;
+    var sid = state.sessionId;
+    var btn = $("story-btn");
+    story.loading = true;
+    btn.disabled = true;
+    btn.textContent = "🎬 Making your story…";
+    api("POST", "/api/visualize", { session_id: sid }).then(function (res) {
+      if (sid !== state.sessionId) return;
+      if (!res.ok) {
+        if (res.status === 404) showBanner("This session has expired. Press \"New session\" to start again.");
+        else showBanner(errorText(res, "Couldn't make a visual story. Please try again."));
+        return;
+      }
+      var scenes = (res.data.scenes || []).filter(function (s) {
+        return s && typeof s.emoji === "string" && typeof s.caption === "string";
+      });
+      if (!scenes.length) { showBanner("Couldn't make a visual story. Please try again."); return; }
+      hideBanner();
+      story.scenes = scenes;
+      $("story-panel").hidden = false;
+      playStory(true);
+      $("story-panel").scrollIntoView({ block: "nearest" });
+    }).catch(function () {
+      if (sid === state.sessionId) showBanner(MSG_NET);
+    }).then(function () {
+      story.loading = false;
+      btn.disabled = false;
+      btn.textContent = "🎬 Visual Story";
+    });
   }
 
   // ---------- reveal
@@ -755,6 +910,13 @@
   $("composer").addEventListener("submit", sendMessage);
   $("message").addEventListener("keydown", onKeyDown);
   $("reveal-btn").addEventListener("click", reveal);
+  $("story-btn").addEventListener("click", loadStory);
+  $("story-play").addEventListener("click", function () {
+    if (story.playing) pauseStory(); else playStory(false);
+  });
+  $("story-replay").addEventListener("click", function () { playStory(true); });
+  $("story-next").addEventListener("click", function () { showScene(story.index + 1); });
+  $("story-close").addEventListener("click", closeStory);
   $("pin").addEventListener("keydown", function (evt) {
     if (evt.key === "Enter") { evt.preventDefault(); reveal(); }
   });
