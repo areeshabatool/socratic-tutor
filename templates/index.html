@@ -47,6 +47,8 @@
         </label>
       </span>
       <button id="new-session" class="btn btn-secondary" type="button" hidden>New session</button>
+      <button id="timer-pill" class="timer-pill" type="button" data-stage="focus" aria-controls="focus-timer" hidden>25:00</button>
+      <button id="focus-btn" class="btn btn-ghost" type="button" aria-expanded="false" aria-controls="focus-timer"><span aria-hidden="true">⏱</span> Focus</button>
       <div class="settings">
         <button id="settings-btn" class="btn btn-ghost" type="button" aria-expanded="false" aria-controls="settings-panel"><span aria-hidden="true">⚙</span> Settings</button>
         <div id="settings-panel" class="settings-panel" role="dialog" aria-labelledby="settings-title" hidden>
@@ -206,6 +208,57 @@
     </section>
   </div>
 </main>
+
+<!-- ---------- focus timer: a side panel on wide screens, a bottom sheet under 700px -->
+<section id="focus-timer" class="focus-timer" data-stage="focus" aria-labelledby="timer-title" hidden>
+  <div class="timer-head">
+    <h2 id="timer-title" class="card-title"><span aria-hidden="true">⏱</span> Focus timer</h2>
+    <button id="timer-close" class="btn btn-ghost btn-icon" type="button" aria-label="Close the focus timer">✕</button>
+  </div>
+
+  <div id="timer-ring" class="timer-ring" role="progressbar" aria-label="Time used in this stage"
+       aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="25:00 left in Focus">
+    <svg class="ring-svg" viewBox="0 0 120 120" aria-hidden="true" focusable="false">
+      <circle class="ring-track" cx="60" cy="60" r="52"></circle>
+      <circle id="ring-bar" class="ring-bar" cx="60" cy="60" r="52"></circle>
+    </svg>
+    <div class="ring-center" aria-hidden="true">
+      <span id="timer-time" class="timer-time">25:00</span>
+      <span id="timer-stage" class="timer-stage">Focus</span>
+    </div>
+  </div>
+
+  <div class="timer-session">
+    <span id="timer-dots" class="timer-dots" aria-hidden="true"></span>
+    <span id="timer-count" class="timer-count">Session 1 of 4</span>
+  </div>
+
+  <div class="timer-controls">
+    <button id="timer-reset" class="btn btn-secondary" type="button" aria-label="Reset this stage (R)">↺ Reset</button>
+    <button id="timer-start" class="btn btn-primary timer-main" type="button" aria-label="Start the timer (Space)">Start</button>
+    <button id="timer-skip" class="btn btn-secondary" type="button" aria-label="Skip to the next stage">Skip</button>
+  </div>
+
+  <p id="timer-tip" class="timer-tip" hidden></p>
+
+  <span class="field-label" id="timer-length-label">Focus length (minutes)</span>
+  <div id="timer-presets" class="segmented compact" role="group" aria-labelledby="timer-length-label"></div>
+  <div id="timer-custom-row" class="timer-custom" hidden>
+    <label for="timer-custom">Custom minutes (1-120)</label>
+    <input id="timer-custom" type="number" min="1" max="120" step="1" inputmode="numeric">
+  </div>
+
+  <div class="timer-options">
+    <label><input id="timer-sound" type="checkbox" role="switch" checked> Sound at the end of a stage</label>
+  </div>
+
+  <p id="timer-stars" class="timer-stars" hidden></p>
+  <p id="timer-today" class="timer-today"></p>
+  <p class="hint">Shortcuts: Space starts or pauses, R resets (not while typing).</p>
+</section>
+
+<div id="timer-toast" class="toast" aria-hidden="true" hidden></div>
+<p id="timer-live" class="sr-only" aria-live="polite"></p>
 
 <script src="{{ url_for('static', filename='js/app.js') }}"></script>
 </body>

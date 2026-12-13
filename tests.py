@@ -1373,7 +1373,8 @@ class AudienceTests(TutorTestCase):
         # Browser storage only for the three UI preferences, with literal keys (see ThemeTests).
         calls = re.findall(r"localStorage\.\w+Item\(\s*([\x27\x22])([^\x27\x22]*)\1", page)
         self.assertEqual(page.count("localStorage"), len(calls))
-        self.assertLessEqual({k for _, k in calls}, {"tutor.theme", "tutor.accent", "tutor.textSize"})
+        self.assertLessEqual({k for _, k in calls},
+                             {"tutor.theme", "tutor.accent", "tutor.textSize", "tutor.timer"})
         self.assertNotRegex(page, r"(src=|href=|url\()\W?(https?:)?//")
 
 
@@ -1607,7 +1608,9 @@ class ThemeTests(TutorTestCase):
              ("accent-ink", "accent-soft"), ("accent-ink", "surface"), ("accent-ink", "bg"),
              ("text", "accent-soft"), ("ok", "ok-bg"), ("ok", "surface"), ("warn", "warn-bg"),
              ("bad", "bad-bg"), ("bad", "surface"), ("on-butter", "butter"),
-             ("on-butter-soft", "butter-soft"), ("text", "butter-soft"), ("muted", "butter-soft")]
+             ("on-butter-soft", "butter-soft"), ("text", "butter-soft"), ("muted", "butter-soft"),
+             ("on-stage-focus", "stage-focus"), ("on-stage-short", "stage-short"),
+             ("on-stage-long", "stage-long")]
     ACCENT_COLOURS = {"lavender": ("#B8A9E8", "#3B2F63"), "mint": ("#A8E6CF", "#0F5A43"),
                       "peach": ("#FFD1B8", "#7A3B1C"), "sky": ("#A7D8F5", "#0C447C")}
 
@@ -1754,9 +1757,108 @@ class ThemeTests(TutorTestCase):
         page = self.frontend()
         calls = re.findall(r"localStorage\.(\w+)Item\(\s*([\x27\x22])([^\x27\x22]*)\2", page)
         self.assertEqual(page.count("localStorage"), len(calls))
-        self.assertEqual({k for _, _, k in calls}, {"tutor.theme", "tutor.accent", "tutor.textSize"})
+        self.assertEqual({k for _, _, k in calls},
+                         {"tutor.theme", "tutor.accent", "tutor.textSize", "tutor.timer"})
         self.assertEqual({m for m, _, _ in calls}, {"get", "set"})
         self.assertNotIn("sessionStorage", page)
         # every call sits inside a try block
         for m in re.finditer(r"localStorage", page):
             self.assertIn("try {", page[max(0, m.start() - 400):m.start()])
+
+
+# ---------------------------------------------------------------- focus timer
+
+class FocusTimerTests(TutorTestCase):
+    def page(self):
+        return self.frontend()
+
+    def test_timer_markup(self):
+        page = self.page()
+        for needle in ('id="focus-timer"', 'id="focus-btn"', "⏱</span> Focus",
+                       'aria-controls="focus-timer"', 'id="timer-pill"', 'id="timer-start"',
+                       'id="timer-reset"', 'id="timer-skip"', 'id="timer-dots"', 'id="timer-count"',
+                       'id="timer-tip"', 'id="timer-sound"', 'id="timer-presets"',
+                       '<input id="timer-custom" type="number" min="1" max="120"'):
+            self.assertIn(needle, page)
+
+    def test_ring_is_an_accessible_progressbar(self):
+        page = self.page()
+        ring = re.search(r'<div id="timer-ring"[^>]*>', page).group(0)
+        for attr in ('role="progressbar"', 'aria-valuemin="0"', 'aria-valuemax="100"',
+                     'aria-valuenow="0"', "aria-valuetext=", "aria-label="):
+            self.assertIn(attr, ring)
+        self.assertIn('ring.setAttribute("aria-valuenow"', page)
+        self.assertIn('ring.setAttribute("aria-valuetext"', page)
+        self.assertRegex(page, r'<svg class="ring-svg"[^>]*aria-hidden="true"')
+
+    def test_every_timer_button_has_a_label(self):
+        res = self.client.get("/")
+        html = res.get_data(as_text=True)
+        res.close()
+        card = html[html.index('<section id="focus-timer"'):html.index("</section>", html.index('<section id="focus-timer"'))]
+        for button in re.findall(r"<button[^>]*>(.*?)</button>", card, re.S):
+            self.assertTrue(re.sub(r"<[^>]+>", "", button).strip(), button)
+        for tag in re.findall(r"<button[^>]*>", card):
+            if 'id="timer-close"' in tag:
+                self.assertIn("aria-label=", tag)
+        self.assertIn('b.setAttribute("aria-label", minutes + " minutes")', self.page())
+
+    def test_stage_end_is_announced(self):
+        page = self.page()
+        self.assertIn('<p id="timer-live" class="sr-only" aria-live="polite"></p>', page)
+        self.assertIn("live.textContent = shown", page)
+        self.assertIn("if (tts.on) speak(spoken)", page)
+        self.assertIn('"Great focus! Time for a " + breakText + "."', page)
+
+    def test_accurate_timing_from_stored_end_time(self):
+        page = self.page()
+        self.assertIn("timer.endAt = Date.now() + timer.remainingMs", page)
+        self.assertIn("Math.max(0, timer.endAt - Date.now())", page)
+        self.assertIn("setInterval(tickTimer, 1000)", page)
+        self.assertIn('"visibilitychange"', page)
+        self.assertIn('document.title = timer.running ? text + " · " + name : BASE_TITLE', page)
+
+    def test_presets_and_long_break(self):
+        page = self.page()
+        self.assertIn("senior: { choices: [15, 25, 45, 60], custom: true, short: 5, long: 15 }", page)
+        self.assertIn("junior: { choices: [10, 15, 20], custom: false, short: 5, long: 10 }", page)
+        self.assertIn("seniorFocus: 25, juniorFocus: 15", page)
+        self.assertIn("var TIMER_CYCLE = 4;", page)
+        self.assertIn('timer.done >= TIMER_CYCLE ? "long" : "short"', page)
+        self.assertIn("Math.min(120, Math.max(1, n))", page)
+        self.assertIn('{ focus: "Focus", short: "Short break", long: "Long break" }', page)
+
+    def test_chime_tips_and_junior_star(self):
+        page = self.page()
+        for needle in ("window.AudioContext || window.webkitAudioContext", "createOscillator()",
+                       "exponentialRampToValueAtTime", "if (!timer.data.sound) return;",
+                       "Stand up and stretch", "Drink a glass of water",
+                       "20 feet (6 metres) away for 20 seconds", "You earned a ⭐!", "cheerOwl()"):
+            self.assertIn(needle, page)
+
+    def test_keyboard_shortcuts_skip_text_boxes(self):
+        page = self.page()
+        self.assertIn('document.addEventListener("keydown", onTimerKey)', page)
+        self.assertIn("if (isTextBox(evt.target)) return;", page)
+        self.assertIn('el.tagName === "TEXTAREA"', page)
+        self.assertIn('evt.key === " "', page)
+        self.assertIn('evt.key === "r" || evt.key === "R"', page)
+
+    def test_stats_and_settings_saved_under_one_key_per_day(self):
+        page = self.page()
+        self.assertEqual(len(re.findall(r'localStorage\.\w+Item\("tutor\.timer"', page)), 2)
+        self.assertIn("if (saved.day === todayKey())", page)
+        self.assertIn("rollDay();", page)
+        for field in ("seniorFocus", "juniorFocus", "sound", "day", "sessions", "minutes"):
+            self.assertIn(field + ":", page)
+
+    def test_layout_reduced_motion_and_colours(self):
+        css = self.client.get("/static/css/app.css")
+        text = css.get_data(as_text=True)
+        css.close()
+        self.assertIn("@media (max-width: 699px)", text)
+        self.assertIn("animation-name: sheet-in", text)
+        self.assertIn(".focus-timer, .toast, .brand-mark.cheer { animation: none; }", text)
+        self.assertIn(".ring-bar { transition: none; }", text)
+        self.assertIn("--stage-focus: var(--accent);", text)
+        self.assertNotRegex(text, r"\.(timer|ring|toast)[^{]*\{[^}]*#[0-9A-Fa-f]{3,6}")  # theme tokens only

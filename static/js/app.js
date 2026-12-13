@@ -1,5 +1,6 @@
 // Socratic Tutor frontend. No libraries, nothing loaded from outside the app. The only things
-// kept between visits are the three display preferences in Settings (theme, accent, text size).
+// kept between visits are the display preferences in Settings (theme, accent, text size) and
+// the focus timer's settings and today's stats.
 // Model text is only ever rendered with textContent.
 (function () {
   "use strict";
@@ -351,6 +352,7 @@
         buttons[i].getAttribute("data-audience-choice") === state.audience ? "true" : "false");
     }
     applyLabels();
+    timerAudienceChanged();
   }
 
   function focusSetup() {
@@ -817,6 +819,425 @@
     }
   }
 
+  // ---------- focus timer (Pomodoro style)
+  // Accurate in background tabs: the end time is stored and the time left is worked out from
+  // Date.now() on every tick, so a throttled or late interval never makes the timer drift.
+  var TIMER_PRESETS = {
+    senior: { choices: [15, 25, 45, 60], custom: true, short: 5, long: 15 },
+    junior: { choices: [10, 15, 20], custom: false, short: 5, long: 10 }
+  };
+  var TIMER_STAGES = { focus: "Focus", short: "Short break", long: "Long break" };
+  var TIMER_CYCLE = 4;            // a long break after every 4 focus sessions
+  var RING_LENGTH = 326.73;       // circumference of the ring (r = 52), also in app.css
+  var BREAK_TIPS = [
+    "Stand up and stretch your arms, neck and back.",
+    "Drink a glass of water.",
+    "Look at something 20 feet (6 metres) away for 20 seconds."
+  ];
+  var BASE_TITLE = document.title;
+  var timer = {
+    ready: false,
+    stage: "focus",
+    running: false,
+    endAt: 0,          // Date.now() value at which the running stage ends
+    remainingMs: 0,    // time left while paused
+    totalMs: 0,        // length of the current stage
+    done: 0,           // focus sessions finished in this cycle of 4
+    interval: null,
+    tipIndex: -1,
+    customOpen: false,
+    toastTimer: null,
+    audio: null,
+    // settings and today's stats, saved together under one key
+    data: { seniorFocus: 25, juniorFocus: 15, sound: true, day: "", sessions: 0, minutes: 0 }
+  };
+
+  function todayKey() {
+    var d = new Date();
+    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-"
+      + String(d.getDate()).padStart(2, "0");
+  }
+
+  function clampMinutes(value) {
+    var n = Math.round(Number(value));
+    return isFinite(n) ? Math.min(120, Math.max(1, n)) : null;
+  }
+
+  function loadTimerData() {
+    var saved = null;
+    try {
+      saved = JSON.parse(localStorage.getItem("tutor.timer") || "null");
+    } catch (e) { saved = null; /* unreadable or blocked: use the defaults */ }
+    var d = timer.data;
+    if (saved && typeof saved === "object") {
+      d.seniorFocus = clampMinutes(saved.seniorFocus) || d.seniorFocus;
+      if (TIMER_PRESETS.junior.choices.indexOf(saved.juniorFocus) >= 0) d.juniorFocus = saved.juniorFocus;
+      d.sound = saved.sound !== false;
+      if (saved.day === todayKey()) {  // stats start again each new day
+        d.sessions = Math.max(0, Math.floor(Number(saved.sessions) || 0));
+        d.minutes = Math.max(0, Math.floor(Number(saved.minutes) || 0));
+      }
+    }
+    d.day = todayKey();
+  }
+
+  function saveTimerData() {
+    try {
+      localStorage.setItem("tutor.timer", JSON.stringify(timer.data));
+    } catch (e) { /* saving is blocked: settings and stats last until the page is closed */ }
+  }
+
+  function rollDay() {
+    if (timer.data.day === todayKey()) return;
+    timer.data.day = todayKey();
+    timer.data.sessions = 0;
+    timer.data.minutes = 0;
+  }
+
+  function timerPreset() { return TIMER_PRESETS[state.audience] || TIMER_PRESETS.senior; }
+  function focusMinutes() {
+    return state.audience === "junior" ? timer.data.juniorFocus : timer.data.seniorFocus;
+  }
+  function stageMinutes(stage) { return stage === "focus" ? focusMinutes() : timerPreset()[stage]; }
+
+  function formatTime(ms) {
+    var secs = Math.max(0, Math.ceil(ms / 1000));
+    return String(Math.floor(secs / 60)).padStart(2, "0") + ":" + String(secs % 60).padStart(2, "0");
+  }
+
+  function timeLeft() {
+    return timer.running ? Math.max(0, timer.endAt - Date.now()) : timer.remainingMs;
+  }
+
+  function stageStarted() { return timer.running || timer.remainingMs < timer.totalMs; }
+
+  function stopInterval() {
+    if (timer.interval) clearInterval(timer.interval);
+    timer.interval = null;
+  }
+
+  function loadStage(stage) {
+    stopInterval();
+    timer.running = false;
+    timer.stage = stage;
+    timer.totalMs = stageMinutes(stage) * 60000;
+    timer.remainingMs = timer.totalMs;
+    if (stage !== "focus") timer.tipIndex = (timer.tipIndex + 1) % BREAK_TIPS.length;
+    renderTimer();
+  }
+
+  // The side panel and toast sit just below the header, which can wrap to two rows.
+  function placeTimer() {
+    var bottom = document.querySelector(".topbar").getBoundingClientRect().bottom;
+    document.documentElement.style.setProperty("--timer-top", Math.max(0, Math.round(bottom)) + 12 + "px");
+  }
+
+  function renderTimer() {
+    var left = timeLeft();
+    placeTimer();
+    var name = TIMER_STAGES[timer.stage];
+    var text = formatTime(left);
+    var fraction = timer.totalMs ? Math.min(1, Math.max(0, left / timer.totalMs)) : 1;
+    var junior = state.audience === "junior";
+
+    $("focus-timer").setAttribute("data-stage", timer.stage);
+    $("timer-time").textContent = text;
+    $("timer-stage").textContent = name;
+    var ring = $("timer-ring");
+    ring.setAttribute("aria-valuenow", String(Math.round((1 - fraction) * 100)));
+    ring.setAttribute("aria-valuetext", text + " left in " + name);
+    $("ring-bar").style.strokeDashoffset = String(RING_LENGTH * (1 - fraction));
+
+    var start = $("timer-start");
+    start.textContent = timer.running ? "Pause" : (stageStarted() ? "Resume" : "Start");
+    start.setAttribute("aria-label", (timer.running ? "Pause" : stageStarted() ? "Resume" : "Start")
+      + " the timer (Space)");
+
+    var pill = $("timer-pill");
+    pill.hidden = !timer.running;
+    pill.textContent = text;
+    pill.setAttribute("data-stage", timer.stage);
+    pill.setAttribute("aria-label", name + ": " + text + " left. Open the focus timer.");
+    document.title = timer.running ? text + " · " + name : BASE_TITLE;
+
+    var dots = $("timer-dots").children;
+    for (var i = 0; i < dots.length; i++) {
+      dots[i].className = "timer-dot" + (i < timer.done ? " done" : "")
+        + (timer.stage === "focus" && i === timer.done ? " current" : "");
+    }
+    $("timer-count").textContent = timer.stage === "focus"
+      ? "Session " + Math.min(timer.done + 1, TIMER_CYCLE) + " of " + TIMER_CYCLE
+      : timer.done + " of " + TIMER_CYCLE + " sessions done";
+
+    var tip = $("timer-tip");
+    tip.hidden = timer.stage === "focus";
+    tip.textContent = timer.stage === "focus" ? "" : "Break tip: " + BREAK_TIPS[Math.max(0, timer.tipIndex)];
+
+    var n = timer.data.sessions;
+    var stars = $("timer-stars");
+    stars.hidden = !junior;
+    stars.textContent = n ? "Stars today: " + "⭐".repeat(Math.min(n, 12)) + (n > 12 ? " +" + (n - 12) : "")
+      : "Finish a focus session to earn a ⭐!";
+    $("timer-today").textContent = "Today: " + n + " focus session" + (n === 1 ? "" : "s")
+      + " · " + timer.data.minutes + " min";
+  }
+
+  function startTimer() {
+    if (timer.running) return;
+    unlockAudio();  // browsers only allow sound after a click or key press
+    timer.endAt = Date.now() + timer.remainingMs;
+    timer.running = true;
+    stopInterval();
+    timer.interval = setInterval(tickTimer, 1000);
+    renderTimer();
+  }
+
+  function pauseTimer() {
+    if (!timer.running) return;
+    timer.remainingMs = Math.max(0, timer.endAt - Date.now());
+    timer.running = false;
+    stopInterval();
+    renderTimer();
+  }
+
+  function toggleTimer() {
+    if (timer.running) pauseTimer(); else startTimer();
+  }
+
+  function resetTimer() {
+    stopInterval();
+    timer.running = false;
+    timer.remainingMs = timer.totalMs;
+    renderTimer();
+  }
+
+  function tickTimer() {
+    if (timer.running && timer.endAt - Date.now() <= 0) finishStage();
+    else renderTimer();
+  }
+
+  // Skip: go to the next stage at once, without a chime and without counting a focus session.
+  function skipStage() {
+    if (timer.stage === "focus") {
+      loadStage("short");
+    } else {
+      if (timer.stage === "long") timer.done = 0;
+      loadStage("focus");
+    }
+  }
+
+  function finishStage() {
+    var ended = timer.stage;
+    var junior = state.audience === "junior";
+    var shown, spoken;
+    stopInterval();
+    timer.running = false;
+    if (ended === "focus") {
+      rollDay();
+      timer.data.sessions += 1;
+      timer.data.minutes += Math.round(timer.totalMs / 60000);
+      saveTimerData();
+      timer.done += 1;
+      var next = timer.done >= TIMER_CYCLE ? "long" : "short";
+      var breakText = stageMinutes(next) + " minute " + (next === "long" ? "long break" : "break");
+      spoken = junior ? "Hoot hoot! You earned a star! Time for a " + breakText + "."
+        : "Great focus! Time for a " + breakText + ".";
+      shown = junior ? "🦉 Hoot hoot! You earned a ⭐! Time for a " + breakText + "." : spoken;
+      loadStage(next);
+      if (junior) cheerOwl();
+    } else {
+      if (ended === "long") timer.done = 0;
+      spoken = junior ? "Break's over! Ready for " + focusMinutes() + " more minutes of focus?"
+        : "Break over. Ready for " + focusMinutes() + " minutes of focus?";
+      shown = junior ? "🦉 " + spoken : spoken;
+      loadStage("focus");
+    }
+    chime();
+    announce(shown, spoken);
+  }
+
+  // ---------- timer feedback: chime, toast, aria-live, read-aloud, owl
+  function unlockAudio() {
+    var Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx || !timer.data.sound) return null;
+    try {
+      if (!timer.audio) timer.audio = new Ctx();
+      if (timer.audio.state === "suspended") timer.audio.resume();
+    } catch (e) {
+      timer.audio = null;
+    }
+    return timer.audio;
+  }
+
+  // A short, soft two-note chime (E5 then A5), made on the device with the Web Audio API.
+  function chime() {
+    if (!timer.data.sound) return;
+    var ctx = unlockAudio();
+    if (!ctx) return;
+    try {
+      var now = ctx.currentTime;
+      [[659.25, 0], [880, 0.3]].forEach(function (note) {
+        var osc = ctx.createOscillator();
+        var gain = ctx.createGain();
+        var t = now + note[1];
+        osc.type = "sine";
+        osc.frequency.value = note[0];
+        gain.gain.setValueAtTime(0.0001, t);
+        gain.gain.exponentialRampToValueAtTime(0.12, t + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.9);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 1);
+      });
+    } catch (e) { /* no sound available: the toast and announcement still show */ }
+  }
+
+  function announce(shown, spoken) {
+    var live = $("timer-live");
+    live.textContent = "";
+    setTimeout(function () { live.textContent = shown; }, 50);  // announced even if repeated
+    var toast = $("timer-toast");
+    toast.textContent = shown;
+    toast.hidden = true;
+    void toast.offsetWidth;  // reflow, so the slide-in animation runs again
+    toast.hidden = false;
+    clearTimeout(timer.toastTimer);
+    timer.toastTimer = setTimeout(function () { toast.hidden = true; }, 7000);
+    if (tts.on) speak(spoken);
+  }
+
+  function cheerOwl() {
+    var owl = document.querySelector(".brand-mark");
+    owl.classList.remove("cheer");
+    void owl.offsetWidth;
+    owl.classList.add("cheer");
+    setTimeout(function () { owl.classList.remove("cheer"); }, 2000);
+  }
+
+  // ---------- timer settings and panel
+  function setFocusMinutes(minutes) {
+    if (state.audience === "junior") timer.data.juniorFocus = minutes;
+    else timer.data.seniorFocus = minutes;
+    saveTimerData();
+    if (timer.stage === "focus" && !stageStarted()) loadStage("focus");  // otherwise from the next focus
+    renderPresets();
+  }
+
+  function renderPresets() {
+    var box = $("timer-presets");
+    var preset = timerPreset();
+    var current = focusMinutes();
+    var custom = preset.custom && (timer.customOpen || preset.choices.indexOf(current) < 0);
+    clearChildren(box);
+    preset.choices.forEach(function (minutes) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.textContent = String(minutes);
+      b.setAttribute("aria-label", minutes + " minutes");
+      b.setAttribute("aria-pressed", String(!custom && minutes === current));
+      b.addEventListener("click", function () {
+        timer.customOpen = false;
+        setFocusMinutes(minutes);
+      });
+      box.appendChild(b);
+    });
+    if (preset.custom) {
+      var c = document.createElement("button");
+      c.type = "button";
+      c.textContent = "Custom";
+      c.setAttribute("aria-label", "Custom length");
+      c.setAttribute("aria-pressed", String(custom));
+      c.addEventListener("click", function () {
+        timer.customOpen = true;
+        renderPresets();
+        $("timer-custom").focus();
+      });
+      box.appendChild(c);
+    }
+    $("timer-custom-row").hidden = !custom;
+    $("timer-custom").value = String(current);
+  }
+
+  function timerOpen() { return !$("focus-timer").hidden; }
+
+  function setTimerOpen(open, returnFocus) {
+    $("focus-timer").hidden = !open;
+    $("focus-btn").setAttribute("aria-expanded", String(open));
+    if (open) placeTimer();
+    if (open) $("timer-start").focus();
+    else if (returnFocus) $("focus-btn").focus();
+  }
+
+  function isTextBox(el) {
+    if (!el || !el.tagName) return false;
+    if (el.isContentEditable || el.tagName === "TEXTAREA" || el.tagName === "SELECT") return true;
+    return el.tagName === "INPUT"
+      && !/^(button|checkbox|radio|range|submit|reset|color)$/i.test(el.type || "");
+  }
+
+  // Space already presses a focused button, checkbox or summary, so it is left to them.
+  function usesSpace(el) {
+    return !!el && !!el.closest && !!el.closest("button, a, summary, input, select, [role=switch]");
+  }
+
+  function onTimerKey(evt) {
+    if (evt.ctrlKey || evt.metaKey || evt.altKey || evt.defaultPrevented || evt.repeat) return;
+    if (isTextBox(evt.target)) return;
+    if (!timerOpen() && !stageStarted()) return;  // only once the timer is open or in use
+    if (evt.key === " " || evt.key === "Spacebar") {
+      if (usesSpace(evt.target)) return;
+      evt.preventDefault();
+      toggleTimer();
+    } else if (evt.key === "r" || evt.key === "R") {
+      evt.preventDefault();
+      resetTimer();
+    }
+  }
+
+  // Called by setAudience: the presets differ for junior and senior.
+  function timerAudienceChanged() {
+    if (!timer.ready) return;
+    timer.customOpen = false;
+    renderPresets();
+    if (!stageStarted()) loadStage(timer.stage);
+    else renderTimer();
+  }
+
+  function initTimer() {
+    loadTimerData();
+    for (var i = 0; i < TIMER_CYCLE; i++) {
+      var dot = document.createElement("span");
+      dot.className = "timer-dot";
+      $("timer-dots").appendChild(dot);
+    }
+    $("timer-sound").checked = timer.data.sound;
+    $("timer-sound").addEventListener("change", function () {
+      timer.data.sound = this.checked;
+      saveTimerData();
+    });
+    $("timer-custom").addEventListener("change", function () {
+      var minutes = clampMinutes(this.value);
+      if (minutes === null) { this.value = String(focusMinutes()); return; }
+      timer.customOpen = true;
+      setFocusMinutes(minutes);
+    });
+    $("focus-btn").addEventListener("click", function () { setTimerOpen(!timerOpen(), false); });
+    $("timer-pill").addEventListener("click", function () { setTimerOpen(true, false); });
+    $("timer-close").addEventListener("click", function () { setTimerOpen(false, true); });
+    $("timer-start").addEventListener("click", toggleTimer);
+    $("timer-reset").addEventListener("click", resetTimer);
+    $("timer-skip").addEventListener("click", skipStage);
+    document.addEventListener("keydown", onTimerKey);
+    window.addEventListener("resize", placeTimer);
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden && timer.running) tickTimer();  // catch up at once when back
+    });
+    timer.ready = true;
+    renderPresets();
+    loadStage("focus");
+  }
+
   // ---------- wiring
   function onEach(selector, handler) {
     var els = document.querySelectorAll(selector);
@@ -855,13 +1276,16 @@
   $("settings-btn").addEventListener("click", function () { setSettingsOpen(!settingsOpen(), false); });
   $("settings-close").addEventListener("click", function () { setSettingsOpen(false, true); });
   document.addEventListener("keydown", function (evt) {
-    if (evt.key === "Escape" && settingsOpen()) setSettingsOpen(false, true);
+    if (evt.key !== "Escape") return;
+    if (settingsOpen()) setSettingsOpen(false, true);
+    else if (timerOpen()) setTimerOpen(false, true);
   });
   document.addEventListener("click", function (evt) {
     if (settingsOpen() && !evt.target.closest(".settings")) setSettingsOpen(false, false);
   });
 
   initSettings();
+  initTimer();
   initTts();
   setAudience(document.body.getAttribute("data-audience"));
   setMode("socratic");

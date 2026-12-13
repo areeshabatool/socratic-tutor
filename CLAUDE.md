@@ -7,7 +7,7 @@ Local Flask app that coaches school students with hints and active recall and ne
 - `tutor_ai.py`: env config, `call_model()`, stage prompts, `leaks_answer()`, `check_answer()`, `answer_verdict()`, `safe_eval()`, `ask_tutor()`, `memorize_coach()`
 - `templates/index.html`: single-page frontend markup
 - `static/css/app.css`: pastel design system: neutral light/dark tokens, one accent (`html[data-accent]`: lavender/mint/peach/sky, dark text on it), audience via `body[data-audience]`, `html[data-theme]` light/dark/system, `html[data-text-size]`. Dark values appear twice (`html[data-theme="dark"]` and the `prefers-color-scheme` copy) and must match
-- `static/js/app.js`: frontend logic (audience labels, chat, stage badge, read-aloud, Visual Story, reveal)
+- `static/js/app.js`: frontend logic (audience labels, chat, stage badge, read-aloud, Visual Story, reveal, settings, focus timer)
 - `tests.py`: unittest suite
 - `requirements.txt`: flask, requests (the only allowed third-party deps; everything else is stdlib)
 
@@ -48,7 +48,7 @@ Local Flask app that coaches school students with hints and active recall and ne
 - ONLY `call_model()` makes network calls (sole exception: `ollama_status()` for `/api/health`). `MOCK_MODE=1` means zero network access.
 - MUST read `MOCK_MODE` and `TUTOR_PIN` at call time, NEVER at import time.
 - The frontend MUST render model text with `textContent` only (NEVER `innerHTML`), NEVER use sessionStorage, libraries or web fonts, and NEVER load anything from external URLs. Frontend tests read page + CSS + JS via `TutorTestCase.frontend()`.
-- localStorage is allowed ONLY for UI preferences, with keys starting with 'tutor.' (now `tutor.theme`, `tutor.accent`, `tutor.textSize`), written as string literals in `localStorage.getItem/setItem` calls inside try/catch, and the word appears nowhere else in the frontend (not even comments). NEVER store answers, PINs, problems or chats. The `<head>` inline script applies saved settings before first paint.
+- localStorage is allowed ONLY for UI preferences, with keys starting with 'tutor.' (now `tutor.theme`, `tutor.accent`, `tutor.textSize`, and `tutor.timer` = focus-timer settings + today's stats as one JSON value), written as string literals in `localStorage.getItem/setItem` calls inside try/catch, and the word appears nowhere else in the frontend (not even comments). NEVER store answers, PINs, problems or chats. The `<head>` inline script applies saved settings before first paint.
 - Every text/background colour pair must keep WCAG AA (4.5:1) in light and dark, all accents, both audiences (`ThemeTests`); add new pairs to `ThemeTests.PAIRS`.
 - Done = `python -m unittest -v tests` ends in OK with Ollama stopped.
 - NEVER weaken the guard or a test to get a pass.
