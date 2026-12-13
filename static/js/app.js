@@ -1,4 +1,5 @@
-// Socratic Tutor frontend. No libraries, no storage, nothing loaded from outside the app.
+// Socratic Tutor frontend. No libraries, nothing loaded from outside the app. The only things
+// kept between visits are the three display preferences in Settings (theme, accent, text size).
 // Model text is only ever rendered with textContent.
 (function () {
   "use strict";
@@ -764,6 +765,58 @@
     });
   }
 
+  // ---------- display settings (UI preferences only: never answers, PINs, problems or chats)
+  // The script in <head> applies the saved values before the first paint; this keeps the
+  // buttons in step and saves new choices.
+  var SETTINGS = {
+    theme: { attr: "data-theme", choice: "data-theme-choice", group: "#theme-select button",
+             values: ["light", "dark", "system"], fallback: "system" },
+    accent: { attr: "data-accent", choice: "data-accent-choice", group: "#accent-select button",
+              values: ["lavender", "mint", "peach", "sky"], fallback: "lavender" },
+    size: { attr: "data-text-size", choice: "data-size-choice", group: "#size-select button",
+            values: ["normal", "large"], fallback: "normal" }
+  };
+
+  function savePreference(kind, value) {
+    try {
+      if (kind === "theme") localStorage.setItem("tutor.theme", value);
+      else if (kind === "accent") localStorage.setItem("tutor.accent", value);
+      else if (kind === "size") localStorage.setItem("tutor.textSize", value);
+    } catch (e) { /* saving is blocked: the choice still applies until the page is closed */ }
+  }
+
+  function applySetting(kind, value, save) {
+    var s = SETTINGS[kind];
+    if (s.values.indexOf(value) < 0) value = s.fallback;
+    document.documentElement.setAttribute(s.attr, value);
+    var buttons = document.querySelectorAll(s.group);
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].setAttribute("aria-pressed", String(buttons[i].getAttribute(s.choice) === value));
+    }
+    if (save) savePreference(kind, value);
+  }
+
+  function initSettings() {
+    Object.keys(SETTINGS).forEach(function (kind) {
+      var s = SETTINGS[kind];
+      applySetting(kind, document.documentElement.getAttribute(s.attr), false);
+      onEach(s.group, function () { applySetting(kind, this.getAttribute(s.choice), true); });
+    });
+  }
+
+  function settingsOpen() { return !$("settings-panel").hidden; }
+
+  function setSettingsOpen(open, returnFocus) {
+    $("settings-panel").hidden = !open;
+    $("settings-btn").setAttribute("aria-expanded", String(open));
+    if (open) {
+      var pressed = $("settings-panel").querySelector('[aria-pressed="true"]');
+      if (pressed) pressed.focus();
+    } else if (returnFocus) {
+      $("settings-btn").focus();
+    }
+  }
+
   // ---------- wiring
   function onEach(selector, handler) {
     var els = document.querySelectorAll(selector);
@@ -799,6 +852,16 @@
     focusSetup();
   });
 
+  $("settings-btn").addEventListener("click", function () { setSettingsOpen(!settingsOpen(), false); });
+  $("settings-close").addEventListener("click", function () { setSettingsOpen(false, true); });
+  document.addEventListener("keydown", function (evt) {
+    if (evt.key === "Escape" && settingsOpen()) setSettingsOpen(false, true);
+  });
+  document.addEventListener("click", function (evt) {
+    if (settingsOpen() && !evt.target.closest(".settings")) setSettingsOpen(false, false);
+  });
+
+  initSettings();
   initTts();
   setAudience(document.body.getAttribute("data-audience"));
   setMode("socratic");

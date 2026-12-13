@@ -1366,10 +1366,14 @@ class AudienceTests(TutorTestCase):
                        "prefers-color-scheme: dark", 'unit: { socratic: "Level", memorize: "Level" }',
                        '"⭐"', 'avatar.textContent = "🦉"', '"Need a hint?"',
                        '"You\'re close, try again!"', ">beta<", "--fs-base: 16px", "--fs-base: 18px",
-                       "--radius: 12px", "--radius: 20px", "--control-h: 48px"):
+                       "--radius: 16px", "--radius: 20px", "--control-h: 48px"):
             self.assertIn(needle, page)
-        for banned in ("innerHTML", "localStorage", "sessionStorage", "@import", "@font-face"):
+        for banned in ("innerHTML", "sessionStorage", "@import", "@font-face"):
             self.assertNotIn(banned, page)
+        # Browser storage only for the three UI preferences, with literal keys (see ThemeTests).
+        calls = re.findall(r"localStorage\.\w+Item\(\s*([\x27\x22])([^\x27\x22]*)\1", page)
+        self.assertEqual(page.count("localStorage"), len(calls))
+        self.assertLessEqual({k for _, k in calls}, {"tutor.theme", "tutor.accent", "tutor.textSize"})
         self.assertNotRegex(page, r"(src=|href=|url\()\W?(https?:)?//")
 
 
@@ -1572,3 +1576,187 @@ class MemorizeGroundingTests(TutorTestCase):
         self.assertTrue(tutor_ai.blank_in_material("GLUCOSE", MATERIAL))
         self.assertFalse(tutor_ai.blank_in_material("gluco", MATERIAL))
         self.assertFalse(tutor_ai.blank_in_material("", MATERIAL))
+
+
+# ---------------------------------------------------------------- theme, accents and contrast
+
+def _hex_luminance(color):
+    color = color.lstrip("#")
+    if len(color) == 3:
+        color = "".join(c * 2 for c in color)
+    channels = [int(color[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+
+def contrast_ratio(fg, bg):
+    hi, lo = sorted((_hex_luminance(fg), _hex_luminance(bg)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+class ThemeTests(TutorTestCase):
+    """Reads the colour variables from app.css and resolves them the way the browser would."""
+
+    THEMES = ("light", "dark", "system")
+    ACCENTS = ("lavender", "mint", "peach", "sky")
+    AUDIENCES = ("senior", "junior")
+    # (text, background) pairs used together in the stylesheet
+    PAIRS = [("text", "bg"), ("text", "surface"), ("text", "surface-2"), ("muted", "bg"),
+             ("muted", "surface"), ("muted", "surface-2"), ("on-accent", "accent"),
+             ("on-accent", "accent-hover"), ("on-student", "student"), ("on-tutor", "tutor"),
+             ("accent-ink", "accent-soft"), ("accent-ink", "surface"), ("accent-ink", "bg"),
+             ("text", "accent-soft"), ("ok", "ok-bg"), ("ok", "surface"), ("warn", "warn-bg"),
+             ("bad", "bad-bg"), ("bad", "surface"), ("on-butter", "butter"),
+             ("on-butter-soft", "butter-soft"), ("text", "butter-soft"), ("muted", "butter-soft")]
+    ACCENT_COLOURS = {"lavender": ("#B8A9E8", "#3B2F63"), "mint": ("#A8E6CF", "#0F5A43"),
+                      "peach": ("#FFD1B8", "#7A3B1C"), "sky": ("#A7D8F5", "#0C447C")}
+
+    def css(self):
+        res = self.client.get("/static/css/app.css")
+        text = res.get_data(as_text=True)
+        res.close()
+        return re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+
+    def rules(self):
+        """[(selector, dark_media_only, {var: value})] for every rule that sets variables."""
+        css = self.css()
+        out = []
+        for m in re.finditer(r"@media\s*\(prefers-color-scheme:\s*dark\)\s*\{", css):
+            depth, i = 1, m.end()
+            while depth:
+                depth += {"{": 1, "}": -1}.get(css[i], 0)
+                i += 1
+            out += [(sel, True, decls) for sel, _, decls in self._parse(css[m.end():i - 1])]
+        top = re.sub(r"@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}", "", css)
+        out += [(sel, False, decls) for sel, _, decls in self._parse(top)]
+        return out
+
+    @staticmethod
+    def _parse(css):
+        for m in re.finditer(r"([^{}]+)\{([^{}]*)\}", css):
+            decls = dict(re.findall(r"(--[\w-]+)\s*:\s*([^;]+);", m.group(2)))
+            if decls:
+                yield m.group(1).strip(), False, {k: v.strip() for k, v in decls.items()}
+
+    @staticmethod
+    def _match(selector, ctx):
+        """(matches, specificity) for one simple selector like
+        'html:not([data-theme="light"]) body[data-audience="junior"]'."""
+        m = re.fullmatch(r"(?:html((?:\[[^\]]+\]|:not\(\[[^\]]+\]\))*)\s+)?body((?:\[[^\]]+\])*)",
+                         selector.strip())
+        if not m:
+            return False, 0
+        html_part, body_part = m.group(1) or "", m.group(2) or ""
+        spec = 1 + (1 if m.group(1) is not None else 0)
+        for neg, name, value in re.findall(r"(:not\()?\[([\w-]+)=\"([^\"]*)\"\]", html_part):
+            spec += 10
+            if (ctx["html"].get(name) == value) == bool(neg):
+                return False, 0
+        for name, value in re.findall(r"\[([\w-]+)=\"([^\"]*)\"\]", body_part):
+            spec += 10
+            if ctx["body"].get(name) != value:
+                return False, 0
+        return True, spec
+
+    def resolve(self, theme, accent, audience, os_dark):
+        ctx = {"html": {"data-theme": theme, "data-accent": accent, "data-text-size": "normal"},
+               "body": {"data-audience": audience}}
+        applied = []
+        for order, (selectors, dark_only, decls) in enumerate(self.rules()):
+            if dark_only and not os_dark:
+                continue
+            best = max((self._match(sel, ctx) for sel in selectors.split(",")),
+                       key=lambda r: r[1])
+            if best[0]:
+                applied.append((best[1], order, decls))
+        values = {}
+        for _, _, decls in sorted(applied, key=lambda a: (a[0], a[1])):
+            values.update(decls)
+
+        def get(name, depth=0):
+            value = values[name]
+            ref = re.fullmatch(r"var\((--[\w-]+)\)", value)
+            self.assertLess(depth, 10, name)
+            return get(ref.group(1), depth + 1) if ref else value
+        return {k[2:]: get(k) for k in values}
+
+    def test_every_text_background_pair_meets_wcag_aa(self):
+        checked = 0
+        for theme in self.THEMES:
+            for os_dark in (False, True):
+                for accent in self.ACCENTS:
+                    for audience in self.AUDIENCES:
+                        tokens = self.resolve(theme, accent, audience, os_dark)
+                        for fg, bg in self.PAIRS:
+                            with self.subTest(theme=theme, os_dark=os_dark, accent=accent,
+                                              audience=audience, pair=(fg, bg)):
+                                self.assertRegex(tokens[fg], r"^#[0-9A-Fa-f]{6}$")
+                                self.assertRegex(tokens[bg], r"^#[0-9A-Fa-f]{6}$")
+                                self.assertGreaterEqual(contrast_ratio(tokens[fg], tokens[bg]), 4.5)
+                                checked += 1
+        self.assertEqual(checked, 3 * 2 * 4 * 2 * len(self.PAIRS))
+
+    def test_theme_choice_and_system_preference(self):
+        light = self.resolve("light", "lavender", "senior", os_dark=True)
+        dark = self.resolve("dark", "lavender", "senior", os_dark=False)
+        self.assertEqual((light["bg"], light["surface"], light["border"]), ("#FAF9FC", "#FFFFFF", "#ECE7F3"))
+        self.assertEqual((light["text"], light["muted"]), ("#2E2A3A", "#6E6880"))
+        self.assertEqual((dark["bg"], dark["surface"], dark["border"]), ("#1C1A26", "#262335", "#34304A"))
+        self.assertEqual((dark["text"], dark["muted"]), ("#EDE9F7", "#A9A3BD"))
+        for audience in self.AUDIENCES:
+            for accent in self.ACCENTS:
+                with self.subTest(audience=audience, accent=accent):
+                    # "system" follows the device; the dark copy in the media query matches
+                    self.assertEqual(self.resolve("system", accent, audience, True),
+                                     self.resolve("dark", accent, audience, False))
+                    self.assertEqual(self.resolve("system", accent, audience, False),
+                                     self.resolve("light", accent, audience, True))
+
+    def test_accent_colours_with_dark_text(self):
+        for accent, (colour, ink) in self.ACCENT_COLOURS.items():
+            for theme in ("light", "dark"):
+                with self.subTest(accent=accent, theme=theme):
+                    t = self.resolve(theme, accent, "senior", False)
+                    self.assertEqual((t["accent"], t["on-accent"]), (colour, ink))
+                    self.assertEqual((t["student"], t["on-student"]), (colour, ink))
+                    self.assertLess(_hex_luminance(t["on-accent"]), 0.2)  # never white on pastel
+
+    def test_junior_candy_palette(self):
+        t = self.resolve("light", "lavender", "junior", False)
+        self.assertEqual((t["butter"], t["pink"], t["tutor"]), ("#FFE9A8", "#FFC9DE", "#FFC9DE"))
+        self.assertLess(_hex_luminance(t["on-tutor"]), 0.2)
+
+    def test_settings_panel_markup_and_defaults(self):
+        page = self.frontend()
+        for needle in ('id="settings-btn"', "⚙</span> Settings", 'aria-controls="settings-panel"',
+                       'data-theme-choice="light"', 'data-theme-choice="dark"',
+                       'data-theme-choice="system"', 'data-accent-choice="lavender"',
+                       'data-accent-choice="mint"', 'data-accent-choice="peach"',
+                       'data-accent-choice="sky"', 'data-size-choice="normal"',
+                       'data-size-choice="large"',
+                       '<html lang="en" data-theme="system" data-accent="lavender" data-text-size="normal">',
+                       'html[data-text-size="large"] body', "--chat-max: 760px"):
+            self.assertIn(needle, page)
+
+    def test_saved_theme_applied_in_head_before_paint(self):
+        res = self.client.get("/")
+        html = res.get_data(as_text=True)
+        res.close()
+        head = html[:html.index("</head>")]
+        script = head.index("<script>")
+        self.assertLess(script, head.index('rel="stylesheet"'))
+        for key in ("tutor.theme", "tutor.accent", "tutor.textSize"):
+            self.assertIn(f'localStorage.getItem("{key}")', head)
+        self.assertIn('root.setAttribute("data-theme"', head)
+        self.assertIn("try {", head)
+
+    def test_browser_storage_only_for_ui_preferences(self):
+        page = self.frontend()
+        calls = re.findall(r"localStorage\.(\w+)Item\(\s*([\x27\x22])([^\x27\x22]*)\2", page)
+        self.assertEqual(page.count("localStorage"), len(calls))
+        self.assertEqual({k for _, _, k in calls}, {"tutor.theme", "tutor.accent", "tutor.textSize"})
+        self.assertEqual({m for m, _, _ in calls}, {"get", "set"})
+        self.assertNotIn("sessionStorage", page)
+        # every call sits inside a try block
+        for m in re.finditer(r"localStorage", page):
+            self.assertIn("try {", page[max(0, m.start() - 400):m.start()])

@@ -1,10 +1,26 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="system" data-accent="lavender" data-text-size="normal">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>Socratic Tutor</title>
+<script>
+  // Apply the saved display settings before the first paint, so the page never flashes the
+  // wrong theme. Only these three UI preferences are ever saved.
+  (function () {
+    var root = document.documentElement;
+    var theme = "", accent = "", size = "";
+    try {
+      theme = localStorage.getItem("tutor.theme") || "";
+      accent = localStorage.getItem("tutor.accent") || "";
+      size = localStorage.getItem("tutor.textSize") || "";
+    } catch (e) { /* saving is blocked: keep the defaults */ }
+    root.setAttribute("data-theme", /^(light|dark|system)$/.test(theme) ? theme : "system");
+    root.setAttribute("data-accent", /^(lavender|mint|peach|sky)$/.test(accent) ? accent : "lavender");
+    root.setAttribute("data-text-size", size === "large" ? "large" : "normal");
+  })();
+</script>
 <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
 </head>
 <body data-audience="senior">
@@ -31,6 +47,33 @@
         </label>
       </span>
       <button id="new-session" class="btn btn-secondary" type="button" hidden>New session</button>
+      <div class="settings">
+        <button id="settings-btn" class="btn btn-ghost" type="button" aria-expanded="false" aria-controls="settings-panel"><span aria-hidden="true">⚙</span> Settings</button>
+        <div id="settings-panel" class="settings-panel" role="dialog" aria-labelledby="settings-title" hidden>
+          <div class="settings-head">
+            <h2 id="settings-title" class="card-title">Settings</h2>
+            <button id="settings-close" class="btn btn-ghost btn-icon" type="button" aria-label="Close settings">✕</button>
+          </div>
+          <span class="field-label" id="theme-label">Theme</span>
+          <div id="theme-select" class="segmented compact" role="group" aria-labelledby="theme-label">
+            <button type="button" data-theme-choice="light" aria-pressed="false">Light</button>
+            <button type="button" data-theme-choice="dark" aria-pressed="false">Dark</button>
+            <button type="button" data-theme-choice="system" aria-pressed="true">System</button>
+          </div>
+          <span class="field-label" id="accent-label">Accent colour</span>
+          <div id="accent-select" class="accent-dots" role="group" aria-labelledby="accent-label">
+            <button type="button" class="accent-dot" data-accent-choice="lavender" aria-pressed="true" aria-label="Lavender" title="Lavender"></button>
+            <button type="button" class="accent-dot" data-accent-choice="mint" aria-pressed="false" aria-label="Mint" title="Mint"></button>
+            <button type="button" class="accent-dot" data-accent-choice="peach" aria-pressed="false" aria-label="Peach" title="Peach"></button>
+            <button type="button" class="accent-dot" data-accent-choice="sky" aria-pressed="false" aria-label="Sky" title="Sky"></button>
+          </div>
+          <span class="field-label" id="size-label">Text size</span>
+          <div id="size-select" class="segmented compact" role="group" aria-labelledby="size-label">
+            <button type="button" data-size-choice="normal" aria-pressed="true">Normal</button>
+            <button type="button" data-size-choice="large" aria-pressed="false">Large</button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 </header>
