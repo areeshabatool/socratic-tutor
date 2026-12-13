@@ -5,9 +5,11 @@ Configuration is read from the environment at call time, never at import time.
 """
 import ast
 import json
+import logging
 import os
 import re
 import unicodedata
+from decimal import Decimal
 from fractions import Fraction
 from urllib.parse import urlsplit
 
@@ -19,6 +21,9 @@ HISTORY_LIMIT = 10
 KEEP_ALIVE = "30m"   # keep the model loaded between messages (slow CPU-only laptops)
 NUM_PREDICT = 300    # cap reply length in tokens
 REPLY_LENGTH = " Reply in at most 4 short sentences."
+TEMPERATURE = 0.2   # low: llama3.2 makes fewer arithmetic and fact slips
+
+log = logging.getLogger("tutor_ai")
 
 
 MODEL_TIMEOUT = (5, 180)  # (connect, read) seconds: the first reply may wait for the model to load
@@ -117,7 +122,10 @@ MEMORIZE_STEPS = {
         + REPLY_LENGTH),
     3: ("Active Recall",
         "Compare the student's restatement with the material: say what they got right and "
-        "what they missed. Then give exactly one fill-in-the-blank sentence to practise."
+        "what they missed. Then give exactly one fill-in-the-blank sentence to practise, "
+        "written with ____ for the blank. The missing word or phrase must be copied exactly "
+        "from the study material. On the very last line write \"Blank answer: <the missing "
+        "word>\"; the app hides that line from the student."
         + REPLY_LENGTH),
 }
 
@@ -208,7 +216,10 @@ VERDICT_INSTRUCTIONS = {
 
 MEMORIZE_BASE = (
     "You are a friendly study coach who helps school students understand and memorize "
-    "material using active recall. Keep replies short, clear and encouraging."
+    "material using active recall. Keep replies short, clear and encouraging.\n"
+    + "Use ONLY facts that are in the student's study material: never add facts, names, dates "
+    "or numbers that are not in it. If the student asks about something the material does "
+    "not cover, say that the material doesn't cover it instead of guessing."
 )
 
 STRICT_REMINDER = (
@@ -222,6 +233,17 @@ SCRIPT_REMINDER = (
     "IMPORTANT: Your previous draft used Urdu or Arabic script and was discarded. "
     "Write a new reply in {language}, the language chosen in setup, using only English "
     "letters and digits 0-9, even if the student asked for another language."
+)
+
+ARITHMETIC_REMINDER = (
+    "IMPORTANT: Your previous draft was discarded because {what}. Work out every "
+    "calculation again carefully before you write it, or leave the calculation out."
+)
+
+BLANK_REMINDER = (
+    "IMPORTANT: Your previous draft was discarded because {what}. Write a new "
+    "fill-in-the-blank sentence whose missing word or phrase is copied exactly from the "
+    "study material, and end with the line \"Blank answer: <the missing word>\"."
 )
 
 SAFE_HINT = (
@@ -264,7 +286,7 @@ def call_model(messages, fmt=None, num_predict=NUM_PREDICT) -> str:
         "messages": messages,
         "stream": False,
         "keep_alive": KEEP_ALIVE,
-        "options": {"temperature": 0.3, "num_predict": num_predict},
+        "options": {"temperature": TEMPERATURE, "num_predict": num_predict},
     }
     if fmt is not None:
         payload["format"] = fmt
@@ -867,6 +889,186 @@ def answer_verdict(problem, student_text, secret=None) -> str:
     return INCORRECT
 
 
+# ---------------------------------------------------------------- auto secret (linear equations)
+
+def _degree(node, var):
+    """Degree of node in var if it is at most 1 (a linear expression), else None.
+    Division by an expression with var, var in an exponent and var^n (n != 1) are not linear."""
+    if isinstance(node, ast.Expression):
+        return _degree(node.body, var)
+    if isinstance(node, ast.Constant):
+        return 0
+    if isinstance(node, ast.Name):
+        return 1 if node.id == var else None
+    if isinstance(node, ast.UnaryOp):
+        return _degree(node.operand, var)
+    if not isinstance(node, ast.BinOp):
+        return None
+    left, right = _degree(node.left, var), _degree(node.right, var)
+    if left is None or right is None:
+        return None
+    if isinstance(node.op, (ast.Add, ast.Sub)):
+        return max(left, right)
+    if isinstance(node.op, ast.Mult):
+        return left + right if left + right <= 1 else None
+    if isinstance(node.op, ast.Div):
+        return left if right == 0 else None
+    if isinstance(node.op, ast.Pow):
+        if right != 0:
+            return None
+        if left == 0:
+            return 0
+        try:
+            return 1 if _eval_node(node.right, {}) == 1 else None
+        except (ValueError, RecursionError):
+            return None
+    return None
+
+
+def solve_linear(problem):
+    """The solution (a Fraction) of a linear equation in one variable such as
+    "Solve 3x + 5 = 20", or None if the problem is not clearly such an equation.
+
+    Evaluates lhs - rhs at x = 0 and x = 1, solves a*x + b = 0, then confirms the value by
+    substituting it into both sides. Non-linear equations ("x^2 = 9") give None."""
+    equation = _equation(problem)
+    if equation is None:
+        return None
+    lhs, rhs, var = equation
+    if _degree(lhs, var) is None or _degree(rhs, var) is None:
+        return None
+
+    def diff(value):
+        return _eval_node(lhs, {var: value}) - _eval_node(rhs, {var: value})
+
+    try:
+        b = diff(Fraction(0))
+        a = diff(Fraction(1)) - b
+        if a == 0:
+            return None  # no solution, or every value works
+        x = -b / a
+        if _eval_node(lhs, {var: x}) != _eval_node(rhs, {var: x}):
+            return None
+    except (ValueError, RecursionError, ZeroDivisionError):
+        return None
+    return x
+
+
+def _format_number(value):
+    """A Fraction as "5", "-2.5" or "1/3" (decimal only when it terminates)."""
+    if value.denominator == 1:
+        return str(value.numerator)
+    den = value.denominator
+    for p in (2, 5):
+        while den % p == 0:
+            den //= p
+    if den == 1:
+        text = format(Decimal(value.numerator) / Decimal(value.denominator), "f")
+        return text.rstrip("0").rstrip(".") if "." in text else text
+    return f"{value.numerator}/{value.denominator}"
+
+
+def auto_secret(problem):
+    """A hidden secret answer worked out in code for a linear one-variable equation, or None.
+    Used exactly like a tutor-set secret by the guard and the answer check."""
+    value = solve_linear(problem)
+    return _format_number(value) if value is not None else None
+
+
+# ---------------------------------------------------------------- arithmetic checker
+
+# A run of numbers, operators, brackets and "=" that starts and ends with a digit or bracket.
+_CALC_RE = re.compile(r"(?<![\w.])-?[\d(][0-9 \t.+\-−*/×÷xX()^=]*[\d)](?!\w)")
+_DATE_RE = re.compile(r"\d{4}([-/.])\d{1,2}\1\d{1,2}|\d{1,2}([-/.])\d{1,2}\2\d{2,4}")
+_TIMES_X_RE = re.compile(r"(?<=[\d)])\s*[xX]\s*(?=[\d(])")
+_CALC_OPERATORS = "+-−*/×÷^="
+_OPERATOR_RE = re.compile(r"[+\-−*/×÷^(]")
+_DECIMAL_RE = re.compile(r"-?\d+\.(\d+)")
+
+
+def _same_value(left_text, left, right_text, right):
+    """Equal values, or a decimal side that is the other side correctly rounded
+    ("10 ÷ 3 = 3.33")."""
+    if left == right:
+        return True
+    for text, other in ((left_text, right), (right_text, left)):
+        m = _DECIMAL_RE.fullmatch(text.replace(" ", ""))
+        if m:
+            places = len(m.group(1))
+            if abs(other - Fraction(m.group(0))) <= Fraction(1, 2 * 10 ** places):
+                return True
+    return False
+
+
+def wrong_calculations(text):
+    """Pure-number calculations with "=" in text that are wrong, e.g. ["3 × 5 = 16"].
+
+    Supports + - * / × ÷ ^, "x" between numbers ("3 x 5"), brackets and implicit
+    multiplication ("3(5)+5=20"), evaluated by safe_eval (never eval). Skipped: anything with
+    a variable ("3x + 5 = 20"), dates (2026-12-13), runs that continue an expression with a
+    variable ("x + 3 + 2 = 8"), plain "1 = 2" without any operator, and anything safe_eval
+    rejects."""
+    text = _THOUSANDS_RE.sub("", normalize_digits(text or ""))
+    wrong = []
+    for m in _CALC_RE.finditer(text):
+        run = m.group(0)
+        if "=" not in run or _DATE_RE.search(run):
+            continue
+        before = text[:m.start()].rstrip()[-1:]
+        after = text[m.end():].lstrip()[:1]
+        if (before and before in _CALC_OPERATORS) or (after and after in _CALC_OPERATORS):
+            continue  # part of a longer expression, e.g. with a variable
+        expr = _TIMES_X_RE.sub("*", run)
+        if re.search(r"[A-Za-z]", expr):
+            continue  # a variable
+        sides = [side.strip() for side in expr.split("=")]
+        if any(not side for side in sides):
+            continue
+        if not any(_OPERATOR_RE.search(side.lstrip("-−")) for side in sides):
+            continue
+        try:
+            values = [safe_eval(side) for side in sides]
+        except ValueError:
+            continue
+        if not all(_same_value(a_text, a, b_text, b) for a_text, a, b_text, b
+                   in zip(sides, values, sides[1:], values[1:])):
+            wrong.append(" ".join(run.split()))
+    return wrong
+
+
+# ---------------------------------------------------------------- fill-in-the-blank check
+
+_BLANK_RE = re.compile(r"_{3,}")
+_BLANK_ANSWER_RE = re.compile(r"^[ \t*_>\-\[(]*blank answer\s*[:=-]\s*(.*?)[ \t*_\])]*$",
+                              re.IGNORECASE | re.MULTILINE)
+
+
+def split_blank_answer(reply):
+    """(visible reply, blank answer or None): removes every "Blank answer: ..." line."""
+    answers = [a.strip().strip("\"'“”‘’.").strip() for a in _BLANK_ANSWER_RE.findall(reply or "")]
+    visible = _BLANK_ANSWER_RE.sub("", reply or "")
+    visible = re.sub(r"\n{3,}", "\n\n", visible).strip()
+    answers = [a for a in answers if a]
+    return visible, (answers[-1] if answers else None)
+
+
+def blank_in_material(answer, material) -> bool:
+    """True if the blank answer appears in the material as whole words (case and punctuation
+    ignored)."""
+    target = _normalize_answer(answer or "")
+    return bool(target) and f" {target} " in f" {_normalize_answer(material or '')} "
+
+
+def _blank_problem(visible, answer, material):
+    """BLANK_REMINDER text if the reply's fill-in-the-blank is not grounded in the material."""
+    if answer is not None and not blank_in_material(answer, material):
+        return BLANK_REMINDER.format(
+            what=f'the blank answer "{answer[:80]}" is not a word or phrase from the material')
+    if answer is None and _BLANK_RE.search(visible):
+        return BLANK_REMINDER.format(what="it had a blank but no \"Blank answer:\" line")
+    return None
+
+
 # ---------------------------------------------------------------- tutors
 
 def _recent(history):
@@ -896,32 +1098,60 @@ def ask_tutor(problem: str, student_message: str, stage: int, history=None,
                 + [{"role": "user", "content": student_message}])
 
     guard_secret = None if correct else secret_answer  # a correct answer may be repeated
-    return _checked_reply(messages, language, guard_secret, SAFE_HINT)
+    return _checked_reply(messages, language, guard_secret, SAFE_HINT, redact=secret_answer)
 
 
-def _reply_problems(reply, language, secret):
-    """Reminders needed for a draft reply: Urdu/Arabic script (always checked) and, when a
-    secret is given, a leak of it. An empty list means the reply may be shown."""
+def _arithmetic_problem(reply, redact, language):
+    """ARITHMETIC_REMINDER naming the wrong calculations in reply, or None if all are right.
+    A calculation that contains the secret is not quoted, so the secret never enters a prompt."""
+    wrong = wrong_calculations(reply)
+    if not wrong:
+        return None
+    quoted = [c for c in wrong if not (redact and leaks_answer(c, redact, ROMAN_URDU))]
+    if len(quoted) == len(wrong):
+        what = "these calculations are wrong: " + "; ".join(f'"{c}"' for c in quoted)
+    else:
+        what = "one or more of its calculations were wrong"
+    return ARITHMETIC_REMINDER.format(what=what)
+
+
+def _reply_problems(reply, language, secret, redact=None, material=None):
+    """(visible reply, [(kind, reminder)]) for a draft. Always checked: Urdu/Arabic script and
+    pure-number calculations; with a secret, a leak of it; with material (memorize), that the
+    fill-in-the-blank answer is in the material. No reminders means the reply may be shown."""
+    visible, blank_answer = (split_blank_answer(reply) if material is not None
+                             else (reply, None))
     problems = []
-    if secret and leaks_answer(reply, secret, language):
-        problems.append(STRICT_REMINDER)
-    if has_arabic_script(reply):
-        problems.append(SCRIPT_REMINDER.format(language=_language_name(language)))
-    return problems
+    if secret and leaks_answer(visible, secret, language):
+        problems.append(("leak", STRICT_REMINDER))
+    if has_arabic_script(visible):
+        problems.append(("script", SCRIPT_REMINDER.format(language=_language_name(language))))
+    arithmetic = _arithmetic_problem(visible, redact or secret, language)
+    if arithmetic:
+        problems.append(("arithmetic", arithmetic))
+    if material is not None:
+        blank = _blank_problem(visible, blank_answer, material)
+        if blank:
+            problems.append(("blank", blank))
+    return visible, problems
 
 
-def _checked_reply(messages, language, secret, fallback):
-    """Ask the model; on a leak or Urdu/Arabic script retry once with reminders, and if the
-    retry fails too return the fallback with blocked=True."""
-    reply = call_model(messages)
-    problems = _reply_problems(reply, language, secret)
+def _checked_reply(messages, language, secret, fallback, redact=None, material=None):
+    """Ask the model and check the reply (_reply_problems); on any problem retry once with
+    the reminders (the bad draft is not sent back), and if the retry fails too return the
+    fallback with blocked=True and log which checks failed (never the reply or the secret)."""
+    reply, problems = _reply_problems(call_model(messages), language, secret, redact, material)
     if not problems:
         return {"reply": reply, "blocked": False}
 
-    system = messages[0]["content"] + "\n\n" + "\n\n".join(problems)
-    reply = call_model([{"role": "system", "content": system}] + messages[1:])
-    if not _reply_problems(reply, language, secret):
+    system = messages[0]["content"] + "\n\n" + "\n\n".join(text for _, text in problems)
+    reply, retry_problems = _reply_problems(
+        call_model([{"role": "system", "content": system}] + messages[1:]),
+        language, secret, redact, material)
+    if not retry_problems:
         return {"reply": reply, "blocked": False}
+    log.warning("Reply replaced by the safe hint after a retry; failed checks: %s",
+                ", ".join(kind for kind, _ in retry_problems))
     return {"reply": fallback, "blocked": True}
 
 
@@ -935,7 +1165,7 @@ def memorize_coach(material: str, student_message: str, step: int, history=None,
     system += _language_rule(language)
     messages = ([{"role": "system", "content": system}] + _recent(history)
                 + [{"role": "user", "content": student_message}])
-    return _checked_reply(messages, language, None, SAFE_MEMORIZE_HINT)
+    return _checked_reply(messages, language, None, SAFE_MEMORIZE_HINT, material=material)
 
 
 # ---------------------------------------------------------------- visual story

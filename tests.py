@@ -5,6 +5,7 @@ os.environ["MOCK_MODE"] = "1"
 os.environ["TUTOR_PIN"] = "2468"
 
 import json
+import logging
 import re
 import unittest
 from unittest import mock
@@ -13,6 +14,10 @@ import requests
 
 import app
 import tutor_ai
+
+# The "reply replaced by the safe hint" warnings are expected in many tests; keep the output
+# clean (assertLogs still sees them).
+logging.getLogger("tutor_ai").addHandler(logging.NullHandler())
 
 SECRET = "7.25"
 PIN = "2468"
@@ -225,7 +230,9 @@ class SecretHandlingTests(TutorTestCase):
 
     def test_guard_active_flag(self):
         self.assertTrue(self.start().get_json()["guard_active"])
-        self.assertFalse(self.start(secret=None).get_json()["guard_active"])
+        self.assertFalse(self.start(problem="What is the capital of France?",
+                                    secret=None).get_json()["guard_active"])
+        self.assertTrue(self.start(secret=None).get_json()["guard_active"])  # auto secret
         self.assertFalse(self.start("memorize").get_json()["guard_active"])
 
 
@@ -385,7 +392,7 @@ class ModelClientTests(TutorTestCase):
         self.assertEqual(post.call_args.kwargs["timeout"], (5, 180))
         self.assertEqual(payload["keep_alive"], "30m")
         self.assertEqual(payload["options"]["num_predict"], 300)
-        self.assertEqual(payload["options"]["temperature"], 0.3)
+        self.assertEqual(payload["options"]["temperature"], 0.2)
 
     def test_connection_errors_become_unavailable(self):
         for exc in (requests.ConnectionError("refused"), requests.Timeout("slow")):
@@ -1364,3 +1371,204 @@ class AudienceTests(TutorTestCase):
         for banned in ("innerHTML", "localStorage", "sessionStorage", "@import", "@font-face"):
             self.assertNotIn(banned, page)
         self.assertNotRegex(page, r"(src=|href=|url\()\W?(https?:)?//")
+
+
+# ---------------------------------------------------------------- accuracy checks
+
+class ArithmeticCheckTests(TutorTestCase):
+    def test_wrong_and_right_calculations(self):
+        wrong = ["3 × 5 = 16", "20 - 5 = 14", "3 x 5 = 16", "3*5 = 16", "2^3 = 9",
+                 "15 ÷ 3 = 6", "3(5)+5=21", "(2+3)(4) = 21", "10 ÷ 3 = 3.4"]
+        right = ["3 × 5 = 15", "20 - 5 = 15", "15 ÷ 3 = 5", "3(5)+5=20", "3 x 5 = 15",
+                 "-3 + 5 = 2", "1/3 + 1/6 = 1/2", "1,000 + 1 = 1,001", "10 ÷ 3 = 3.33",
+                 "7.5 / 2.5 = 3"]
+        for text in wrong:
+            with self.subTest(wrong=text):
+                self.assertEqual(tutor_ai.wrong_calculations(f"So {text}."), [text])
+        for text in right:
+            with self.subTest(right=text):
+                self.assertEqual(tutor_ai.wrong_calculations(f"So {text}."), [])
+
+    def test_variables_dates_and_non_calculations_are_skipped(self):
+        skipped = ["The test is on 2026-12-13.", "Due 2026-12-13 = 2026-12-14",
+                   "On 13/12/2026 = 1 day left", "3x + 5 = 20", "x = 5", "2x = 16",
+                   "x + 3 + 2 = 8", "3 + 2 = 8 - x", "50% of 20 = 10", "Step 1 = 5",
+                   "Solve 3y - 1 = 20 next", "y^2 = 10"]
+        for text in skipped:
+            with self.subTest(text=text):
+                self.assertEqual(tutor_ai.wrong_calculations(text), [])
+
+    def test_wrong_calculation_retries_with_exact_calculation(self):
+        for mode in ("socratic", "memorize"):
+            with self.subTest(mode=mode):
+                with mock.patch("tutor_ai.call_model",
+                                side_effect=["Look: 3 × 5 = 16.", "Look: 3 × 5 = 15."]) as cm:
+                    out = (tutor_ai.ask_tutor("Solve 2y + 1 = 9", "help", 3, [], "4")
+                           if mode == "socratic" else
+                           tutor_ai.memorize_coach(MATERIAL, "help", 1, []))
+                self.assertEqual(out, {"reply": "Look: 3 × 5 = 15.", "blocked": False})
+                self.assertEqual(cm.call_count, 2)
+                retry_system = cm.call_args_list[1].args[0][0]["content"]
+                self.assertIn('"3 × 5 = 16"', retry_system)
+                self.assertIn("calculation", retry_system)
+
+    def test_correct_calculations_need_one_call(self):
+        for reply in ["15 ÷ 3 = 5, so check that.", "Twin: 3(5)+5=20 works.",
+                      "Your exam is on 2026-12-13."]:
+            with self.subTest(reply=reply):
+                with mock.patch("tutor_ai.call_model", return_value=reply) as cm:
+                    out = tutor_ai.ask_tutor("Solve 2y + 1 = 9", "help", 3, [], "4")
+                self.assertEqual(out, {"reply": reply, "blocked": False})
+                self.assertEqual(cm.call_count, 1)
+
+    def test_still_wrong_after_retry_gives_safe_hint_and_logs(self):
+        with mock.patch("tutor_ai.call_model", side_effect=["3 × 5 = 16", "3 × 5 = 17"]):
+            with self.assertLogs("tutor_ai", "WARNING") as logs:
+                out = tutor_ai.ask_tutor("Solve 2y + 1 = 9", "help", 3, [], "4")
+        self.assertEqual(out, {"reply": tutor_ai.SAFE_HINT, "blocked": True})
+        self.assertIn("arithmetic", logs.output[0])
+        with mock.patch("tutor_ai.call_model", side_effect=["3 × 5 = 16", "3 × 5 = 17"]):
+            with self.assertLogs("tutor_ai", "WARNING"):
+                out = tutor_ai.memorize_coach(MATERIAL, "help", 1, [])
+        self.assertEqual(out, {"reply": tutor_ai.SAFE_MEMORIZE_HINT, "blocked": True})
+
+    def test_wrong_calculation_with_secret_is_not_quoted_to_model(self):
+        with mock.patch("tutor_ai.call_model",
+                        side_effect=["Twin: 6 × 7 = 43", "Twin example done."]) as cm:
+            tutor_ai.ask_tutor("Solve x - 1 = 6", "help", 3, [], "7")
+        self.assertNotIn("7", cm.call_args_list[1].args[0][0]["content"])
+
+    def test_temperature(self):
+        self.assertEqual(tutor_ai.TEMPERATURE, 0.2)
+
+
+class AutoSecretTests(TutorTestCase):
+    EQ = "Solve 3x + 5 = 20"
+
+    def test_solves_linear_equations(self):
+        cases = [(self.EQ, "5"), ("Solve 4x + 1 = 30", "7.25"),
+                 ("Solve for x: 2(x - 1) = x + 3.", "5"), ("Solve x/4 = 2.5", "10"),
+                 ("Solve -2x = 5", "-2.5"), ("Solve 3x = 1", "1/3"), ("5 = 2y - 1", "3")]
+        for problem, expected in cases:
+            with self.subTest(problem=problem):
+                self.assertEqual(tutor_ai.auto_secret(problem), expected)
+
+    def test_non_linear_or_unclear_problems_get_none(self):
+        for problem in ["x^2 = 9", "Solve x^2 = 49 for x", "Solve x^2 = 3x - 2",
+                        "Solve 6/x = 3", "Solve x(x + 1) = 6", "Solve 2x + 1 = 2x + 3",
+                        "Solve 2x = 2x", "Solve 3x + 2y = 20", "Find 2x if 3x + 5 = 20",
+                        "Solve 3x + 5 = 20 and then double it", "What is 3 + 5?",
+                        "What is the capital of France?", "Solve 2^x = 8"]:
+            with self.subTest(problem=problem):
+                self.assertIsNone(tutor_ai.auto_secret(problem))
+
+    def test_session_gets_auto_secret_and_guard(self):
+        d = self.start(problem=self.EQ, secret=None).get_json()
+        self.assertEqual((d["guard_active"], d["guard_auto"]), (True, True))
+        with app._lock:
+            session = app._sessions[d["session_id"]]
+        self.assertEqual((session["secret_answer"], session["auto_secret"]), ("5", True))
+
+    def test_tutor_secret_is_not_auto(self):
+        d = self.start(problem=self.EQ, secret="5").get_json()
+        self.assertEqual((d["guard_active"], d["guard_auto"]), (True, False))
+
+    def test_non_linear_session_has_no_auto_secret(self):
+        d = self.start(problem="x^2 = 9", secret=None).get_json()
+        self.assertEqual((d["guard_active"], d["guard_auto"]), (False, False))
+        with app._lock:
+            self.assertIsNone(app._sessions[d["session_id"]]["secret_answer"])
+
+    def test_auto_secret_blocks_leaks_like_tutor_secret(self):
+        for secret in (None, "5"):
+            sid = self.sid(problem=self.EQ, secret=secret)
+            for leak in ["The answer is 5.", "x = five", "f-i-v-e"]:
+                with self.subTest(secret=secret, leak=leak):
+                    with mock.patch("tutor_ai.call_model", return_value=leak):
+                        d = self.chat(sid, "help").get_json()
+                    self.assertEqual((d["reply"], d["blocked"]), (tutor_ai.SAFE_HINT, True))
+
+    def test_auto_secret_checks_answers(self):
+        sid = self.sid(problem=self.EQ, secret=None)
+        self.assertFalse(self.chat(sid, "x = 4").get_json()["solved"])
+        d = self.chat(sid, "x = 5").get_json()
+        self.assertEqual((d["solved"], d["stage"]), (True, 4))
+
+    def test_auto_secret_never_exposed(self):
+        sent = []
+
+        def recorder(messages):
+            sent.append(json.dumps(messages))
+            return "Keep going, what is your next step?"
+
+        problem = "Solve 4x + 1 = 30"  # auto secret 7.25: not in the problem text
+        res = self.start(problem=problem, secret=None)
+        responses = [res]
+        sid = res.get_json()["session_id"]
+        with mock.patch("tutor_ai.call_model", side_effect=recorder):
+            responses += [self.chat(sid) for _ in range(5)]
+        responses += [self.reveal(sid, PIN), self.reveal(sid, "0000")]
+        self.assertEqual(responses[-2].status_code, 404)
+        for i, r in enumerate(responses):
+            with self.subTest(response=i):
+                self.assertNotIn("7.25", r.get_data(as_text=True))
+                for cookie in r.headers.getlist("Set-Cookie"):
+                    self.assertNotIn("7.25", cookie)
+        for blob in sent:
+            self.assertNotIn("7.25", blob)
+
+    def test_frontend_shows_auto_chip(self):
+        page = self.frontend()
+        self.assertIn("Answer guard on (auto)", page)
+        self.assertIn("d.guard_auto", page)
+
+
+class MemorizeGroundingTests(TutorTestCase):
+    def test_grounding_rule_in_every_step_prompt(self):
+        with mock.patch("tutor_ai.call_model", return_value="ok") as cm:
+            for step in tutor_ai.MEMORIZE_STEPS:
+                tutor_ai.memorize_coach(MATERIAL, "help", step, [])
+        for call in cm.call_args_list:
+            prompt = call.args[0][0]["content"]
+            self.assertIn("Use ONLY facts that are in the student's study material", prompt)
+            self.assertIn("say that the material doesn't cover it", prompt)
+        self.assertIn("Blank answer:", tutor_ai.MEMORIZE_STEPS[3][1])
+
+    def test_blank_answer_in_material_passes_and_is_hidden(self):
+        reply = "Nice work! Plants store energy in ____.\nBlank answer: glucose"
+        with mock.patch("tutor_ai.call_model", return_value=reply) as cm:
+            out = tutor_ai.memorize_coach(MATERIAL, "it makes energy", 3, [])
+        self.assertEqual(out, {"reply": "Nice work! Plants store energy in ____.", "blocked": False})
+        self.assertEqual(cm.call_count, 1)
+
+    def test_blank_answer_not_in_material_triggers_retry(self):
+        bad = "Plants need ____ to grow.\nBlank answer: water"
+        good = "Light energy becomes ____ energy.\nBlank answer: Chemical"
+        with mock.patch("tutor_ai.call_model", side_effect=[bad, good]) as cm:
+            out = tutor_ai.memorize_coach(MATERIAL, "help", 3, [])
+        self.assertEqual(out, {"reply": "Light energy becomes ____ energy.", "blocked": False})
+        self.assertEqual(cm.call_count, 2)
+        retry_system = cm.call_args_list[1].args[0][0]["content"]
+        self.assertIn('"water"', retry_system)
+        self.assertIn("copied exactly from the study material", retry_system)
+
+    def test_blank_without_answer_line_triggers_retry(self):
+        with mock.patch("tutor_ai.call_model",
+                        side_effect=["Plants make ____.", "Plants make ____.\nBlank answer: glucose"]) as cm:
+            out = tutor_ai.memorize_coach(MATERIAL, "help", 3, [])
+        self.assertEqual(out["reply"], "Plants make ____.")
+        self.assertEqual(cm.call_count, 2)
+
+    def test_blank_still_ungrounded_after_retry_gives_safe_hint(self):
+        bad = "Plants need ____.\nBlank answer: oxygen"
+        with mock.patch("tutor_ai.call_model", side_effect=[bad, bad]):
+            with self.assertLogs("tutor_ai", "WARNING") as logs:
+                out = tutor_ai.memorize_coach(MATERIAL, "help", 3, [])
+        self.assertEqual(out, {"reply": tutor_ai.SAFE_MEMORIZE_HINT, "blocked": True})
+        self.assertIn("blank", logs.output[0])
+
+    def test_blank_in_material_matches_whole_words(self):
+        self.assertTrue(tutor_ai.blank_in_material("light energy", MATERIAL))
+        self.assertTrue(tutor_ai.blank_in_material("GLUCOSE", MATERIAL))
+        self.assertFalse(tutor_ai.blank_in_material("gluco", MATERIAL))
+        self.assertFalse(tutor_ai.blank_in_material("", MATERIAL))

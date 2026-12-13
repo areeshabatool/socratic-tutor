@@ -102,6 +102,14 @@ def create_session():
             return _error("material is too long", 400)
         problem, secret = "", ""
 
+    # No secret for a linear one-variable equation: solve it in code and use the result as a
+    # hidden secret, so the guard and answer check work exactly as with a tutor-set one.
+    auto = False
+    if mode == "socratic" and not secret:
+        computed = tutor_ai.auto_secret(problem)
+        if computed is not None:
+            secret, auto = computed, True
+
     sid = secrets.token_urlsafe(16)
     session = {
         "mode": mode,
@@ -110,6 +118,7 @@ def create_session():
         "problem": problem,
         "material": material,
         "secret_answer": secret or None,
+        "auto_secret": auto,  # worked out by the app: never revealed, not even with the PIN
         "stage": 1,
         "solved": False,
         "history": [],
@@ -130,6 +139,7 @@ def create_session():
         "max_stage": max(stages),
         "stage_name": stages[1][0],
         "guard_active": session["secret_answer"] is not None,
+        "guard_auto": auto,
     })
 
 
@@ -239,7 +249,7 @@ def reveal():
         if not hmac.compare_digest(pin.encode("utf-8"), pin_expected.encode("utf-8")):
             session["failed_pin_attempts"] += 1
             return _error("Wrong PIN", 403)
-        if session["secret_answer"] is None:
+        if session["secret_answer"] is None or session["auto_secret"]:
             return _error("No answer was stored for this session", 404)
         return jsonify({"secret_answer": session["secret_answer"]})
 

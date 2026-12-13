@@ -482,7 +482,8 @@
       var chip = $("guard-chip");
       chip.hidden = state.mode !== "socratic";
       chip.className = "chip guard" + (d.guard_active ? "" : " off");
-      chip.textContent = d.guard_active ? "🔒 Answer guard on"
+      chip.textContent = d.guard_active
+        ? (d.guard_auto ? "🔒 Answer guard on (auto)" : "🔒 Answer guard on")
         : "🔓 No secret answer: guard off";
       var source = state.mode === "socratic" ? body.problem : body.material;
       $("summary-line").textContent = (state.mode === "socratic" ? "Problem: " : "Material: ")
