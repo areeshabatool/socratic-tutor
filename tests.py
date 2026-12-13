@@ -70,6 +70,16 @@ class TutorTestCase(unittest.TestCase):
     def reveal(self, sid, pin):
         return self.client.post("/api/reveal", json={"session_id": sid, "pin": pin})
 
+    def frontend(self):
+        """The whole frontend as served: the page plus its stylesheet and script."""
+        parts = []
+        for path in ("/", "/static/css/app.css", "/static/js/app.js"):
+            res = self.client.get(path)
+            self.assertEqual(res.status_code, 200, path)
+            parts.append(res.get_data(as_text=True))
+            res.close()
+        return "\n".join(parts)
+
 
 # ---------------------------------------------------------------- a) leak guard
 
@@ -343,7 +353,10 @@ class ValidationTests(TutorTestCase):
     def test_index_page(self):
         res = self.client.get("/")
         self.assertEqual(res.status_code, 200)
-        self.assertNotIn("innerHTML", res.get_data(as_text=True))
+        page = res.get_data(as_text=True)
+        self.assertIn('href="/static/css/app.css"', page)
+        self.assertIn('src="/static/js/app.js"', page)
+        self.assertNotIn("innerHTML", self.frontend())
 
 
 # ---------------------------------------------------------------- h) model client
@@ -469,7 +482,7 @@ class UnavailableReasonTests(TutorTestCase):
         self.assertIn("ollama serve", res.get_json()["error"])
 
     def test_frontend_banner_uses_server_message(self):
-        page = self.client.get("/").get_data(as_text=True)
+        page = self.frontend()
         self.assertNotIn("if (res.status === 503) return MSG_503", page)
         self.assertIn("showBanner(errorText(res, MSG_503))", page)
 
@@ -514,7 +527,7 @@ class SolvedTests(TutorTestCase):
         self.assertFalse(self.chat(sid, "x = 5").get_json()["solved"])
 
     def test_frontend_keeps_solved_and_shows_guard_off(self):
-        page = self.client.get("/").get_data(as_text=True)
+        page = self.frontend()
         self.assertIn("state.solved = state.solved || !!d.solved", page)
         self.assertIn("guard off", page)
 
@@ -654,7 +667,7 @@ class VerdictTests(TutorTestCase):
         self.assertNotRegex(source, r"(?<![.\w])(eval|exec|compile)\(")  # re.compile is fine
 
     def test_frontend_secret_tip(self):
-        page = self.client.get("/").get_data(as_text=True)
+        page = self.frontend()
         self.assertIn("Tip: add the answer so the tutor can confirm when the student is right.", page)
         self.assertIn('id="secret-tip"', page)
 
@@ -892,7 +905,7 @@ class RomanUrduTests(TutorTestCase):
         self.assertNotIn("paanch", data["reply"])
 
     def test_frontend_language_toggle_and_voice(self):
-        page = self.client.get("/").get_data(as_text=True)
+        page = self.frontend()
         self.assertIn('id="language-select"', page)
         self.assertIn('data-lang="en"', page)
         self.assertIn('data-lang="roman_ur"', page)
@@ -1174,14 +1187,14 @@ class VisualStoryTests(TutorTestCase):
         self.assertNotIn("format", post.call_args.kwargs["json"])
 
     def test_frontend_story_player(self):
-        page = self.client.get("/").get_data(as_text=True)
+        page = self.frontend()
         for needle in ('id="story-btn"', "🎬 Visual Story", "/api/visualize",
                        'id="story-replay"', "prefers-reduced-motion",
                        "@keyframes story-in", "speak(scene.caption"):
             self.assertIn(needle, page)
 
     def test_frontend_story_player_manual_by_default(self):
-        page = self.client.get("/").get_data(as_text=True)
+        page = self.frontend()
         for needle in ('id="story-back"', "◀ Back", 'id="story-next"', "Next ▶",
                        '"Scene " + (story.index + 1) + " of " + n',
                        '<input id="story-auto" type="checkbox" role="switch">', "Auto-play",
@@ -1193,7 +1206,7 @@ class VisualStoryTests(TutorTestCase):
             self.assertNotIn(gone, page)
 
     def test_frontend_story_autoplay_timing(self):
-        page = self.client.get("/").get_data(as_text=True)
+        page = self.frontend()
         # Slow / Normal choice, Normal selected.
         self.assertIn('<select id="story-speed" disabled>', page)
         self.assertIn('<option value="normal" selected>Normal</option>', page)
@@ -1211,3 +1224,143 @@ class VisualStoryTests(TutorTestCase):
         self.assertNotIn("innerHTML", page)
         self.assertNotRegex(page, r"(src|href)=\"https?:")
         self.assertNotIn("<video", page)
+
+
+# ---------------------------------------------------------------- n) audience (junior / senior)
+
+class AudienceTests(TutorTestCase):
+    def _prompts(self, audience, language="en"):
+        sent = []
+
+        def recorder(messages):
+            sent.append(messages[0]["content"])
+            return "Good thinking! What would you try first?"
+
+        with mock.patch("tutor_ai.call_model", side_effect=recorder):
+            for stage in tutor_ai.SOCRATIC_STAGES:
+                tutor_ai.ask_tutor(PROBLEM, "help", stage, [], SECRET, language, audience)
+            for step in tutor_ai.MEMORIZE_STEPS:
+                tutor_ai.memorize_coach(MATERIAL, "help", step, [], language, audience)
+        return sent
+
+    def _session(self, audience, mode="socratic", **extra):
+        body = {"mode": mode, "audience": audience, **extra}
+        body.update({"problem": PROBLEM, "secret_answer": "42"} if mode == "socratic"
+                    else {"material": MATERIAL})
+        res = self.client.post("/api/session", json=body)
+        self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
+        return res.get_json()["session_id"]
+
+    def test_audience_validation(self):
+        for mode, body in (("socratic", {"problem": PROBLEM}), ("memorize", {"material": MATERIAL})):
+            for audience in ("junior", "senior", None):
+                with self.subTest(mode=mode, audience=audience):
+                    req = dict(body, mode=mode)
+                    if audience is not None:
+                        req["audience"] = audience
+                    res = self.client.post("/api/session", json=req)
+                    self.assertEqual(res.status_code, 200)
+                    self.assertEqual(res.get_json()["audience"], audience or "senior")
+        for audience in ("kids", "Junior", "SENIOR", "adult", "", 1, True, ["junior"], {}):
+            with self.subTest(audience=audience):
+                res = self.client.post("/api/session", json={
+                    "mode": "socratic", "problem": PROBLEM, "audience": audience})
+                self.assertEqual(res.status_code, 400)
+                self.assertIn("audience", res.get_json()["error"])
+        # an explicit null is "any other value" too
+        res = self.client.post("/api/session", json={
+            "mode": "socratic", "problem": PROBLEM, "audience": None})
+        self.assertEqual(res.status_code, 400)
+
+    def test_audience_is_stored_in_session(self):
+        self.assertEqual(app._sessions[self.sid()]["audience"], "senior")
+        self.assertEqual(app._sessions[self._session("junior")]["audience"], "junior")
+        self.assertEqual(app._sessions[self._session("senior", "memorize")]["audience"], "senior")
+
+    def test_junior_instruction_only_in_junior_prompts(self):
+        for language in ("en", "roman_ur"):
+            with self.subTest(language=language):
+                junior = self._prompts("junior", language)
+                senior = self._prompts("senior", language)
+                self.assertEqual((len(junior), len(senior)), (7, 7))
+                for prompt in junior:
+                    self.assertIn(tutor_ai.JUNIOR_INSTRUCTION, prompt)
+                for prompt in senior:
+                    self.assertNotIn(tutor_ai.JUNIOR_INSTRUCTION, prompt)
+                    self.assertNotIn("Audience:", prompt)
+                for prompt in junior + senior:  # shared rules for both audiences
+                    self.assertIn(tutor_ai.AUDIENCE_SAFETY, prompt)
+
+    def test_junior_instruction_content(self):
+        text = tutor_ai.JUNIOR_INSTRUCTION
+        for needle in ("very simple words", "at most 3 short sentences", "one friendly emoji",
+                       "everyday examples", "encouraging"):
+            self.assertIn(needle, text)
+        for needle in ("age-appropriate", "off-topic", "steer back"):
+            self.assertIn(needle, tutor_ai.AUDIENCE_SAFETY)
+
+    def test_chat_passes_session_audience_to_prompt(self):
+        for audience, expected in (("junior", True), ("senior", False)):
+            for mode in ("socratic", "memorize"):
+                with self.subTest(audience=audience, mode=mode):
+                    sid = self._session(audience, mode)
+                    with mock.patch("tutor_ai.call_model", return_value="Nice try!") as cm:
+                        self.assertEqual(self.chat(sid).status_code, 200)
+                    prompt = cm.call_args.args[0][0]["content"]
+                    self.assertIs(tutor_ai.JUNIOR_INSTRUCTION in prompt, expected)
+                    self.assertNotIn("42", prompt)  # the secret still never reaches the model
+
+    def test_stage_rules_unchanged_for_junior(self):
+        prompts = self._prompts("junior")
+        for (_, (name, instruction)), prompt in zip(tutor_ai.SOCRATIC_STAGES.items(), prompts):
+            self.assertIn(f"Current stage: {name}.", prompt)
+            self.assertIn(instruction, prompt)
+            self.assertIn(tutor_ai.SOCRATIC_BASE, prompt)
+        for (_, (name, instruction)), prompt in zip(tutor_ai.MEMORIZE_STEPS.items(), prompts[4:]):
+            self.assertIn(f"Current step: {name}.", prompt)
+            self.assertIn(instruction, prompt)
+
+    def test_junior_stage_sequence_and_verdict_unchanged(self):
+        sid = self._session("junior")
+        self.assertEqual([self.chat(sid).get_json()["stage"] for _ in range(5)], [1, 2, 3, 4, 4])
+        sid = self._session("junior", "memorize")
+        self.assertEqual([self.chat(sid, "ok").get_json()["stage"] for _ in range(4)], [1, 2, 3, 3])
+        sid = self._session("junior")
+        data = self.chat(sid, "x = 42").get_json()
+        self.assertEqual((data["stage"], data["solved"]), (4, True))
+
+    def test_leak_guard_blocks_same_cases_for_junior(self):
+        for audience in ("junior", "senior"):
+            for leak in NUMERIC_LEAKS:
+                with self.subTest(audience=audience, leak=leak):
+                    sid = self._session(audience)
+                    with mock.patch("tutor_ai.call_model", return_value=leak) as cm:
+                        data = self.chat(sid).get_json()
+                    self.assertEqual(cm.call_count, 2)
+                    self.assertTrue(data["blocked"])
+                    self.assertEqual(data["reply"], tutor_ai.SAFE_HINT)
+        for audience in ("junior", "senior"):
+            with self.subTest(audience=audience, case="safe hint passes"):
+                sid = self._session(audience)
+                safe = "🍬 Try subtracting 7 from both sides first."
+                with mock.patch("tutor_ai.call_model", return_value=safe):
+                    data = self.chat(sid).get_json()
+                self.assertFalse(data["blocked"])
+                self.assertEqual(data["reply"], safe)
+
+    def test_frontend_audience_modes(self):
+        page = self.frontend()
+        for needle in ('<body data-audience="senior">', "Who's learning today?",
+                       'data-audience-choice="junior"', 'data-audience-choice="senior"',
+                       "Junior <span class=\"audience-age\">· ages 8-12</span>",
+                       "Senior <span class=\"audience-age\">· 13 and up</span>",
+                       'id="audience-switch"', 'setAttribute("data-audience", state.audience)',
+                       "audience: state.audience", 'body[data-audience="junior"]',
+                       "prefers-color-scheme: dark", 'unit: { socratic: "Level", memorize: "Level" }',
+                       '"⭐"', 'avatar.textContent = "🦉"', '"Need a hint?"',
+                       '"You\'re close, try again!"', ">beta<", "--fs-base: 16px", "--fs-base: 18px",
+                       "--radius: 12px", "--radius: 20px", "--control-h: 48px"):
+            self.assertIn(needle, page)
+        for banned in ("innerHTML", "localStorage", "sessionStorage", "@import", "@font-face"):
+            self.assertNotIn(banned, page)
+        self.assertNotRegex(page, r"(src=|href=|url\()\W?(https?:)?//")

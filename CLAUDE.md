@@ -5,7 +5,9 @@ Local Flask app that coaches school students with hints and active recall and ne
 ## Files
 - `app.py`: Flask routes, server-side session store, deterministic stage progression, PIN reveal
 - `tutor_ai.py`: env config, `call_model()`, stage prompts, `leaks_answer()`, `check_answer()`, `answer_verdict()`, `safe_eval()`, `ask_tutor()`, `memorize_coach()`
-- `templates/index.html`: single-page frontend
+- `templates/index.html`: single-page frontend markup
+- `static/css/app.css`: design system (senior/junior tokens via `body[data-audience]`, light + dark)
+- `static/js/app.js`: frontend logic (audience labels, chat, stage badge, read-aloud, Visual Story, reveal)
 - `tests.py`: unittest suite
 - `requirements.txt`: flask, requests (the only allowed third-party deps; everything else is stdlib)
 
@@ -18,16 +20,17 @@ Local Flask app that coaches school students with hints and active recall and ne
 
 ## API contract (JSON; errors are `{"error": str}`)
 - `GET /api/health` → `{ok: true, mock_mode: bool, model: str, ollama: "up"|"down"|"skipped"}`
-- `POST /api/session {mode: "socratic"|"memorize", language?: "en"|"roman_ur" (default "en"), problem, secret_answer?, material}`
-  → `{session_id, mode, language, stage: 1, max_stage: 4|3, stage_name, guard_active}`
+- `POST /api/session {mode: "socratic"|"memorize", language?: "en"|"roman_ur" (default "en"), audience?: "junior"|"senior" (default "senior"), problem, secret_answer?, material}`
+  → `{session_id, mode, language, audience, stage: 1, max_stage: 4|3, stage_name, guard_active}`
   - `roman_ur` adds `ROMAN_URDU_INSTRUCTION` to every stage/step prompt; `leaks_answer` also catches integer secrets 0-100 as whole Roman Urdu number words (`ROMAN_URDU_NUMBERS`); words that are also English words are checked only in `roman_ur` sessions
+  - `junior` adds `JUNIOR_INSTRUCTION` to every stage/step prompt; `AUDIENCE_SAFETY` (age-appropriate, steer back to topic) is in every stage/step prompt for both audiences. Audience never changes the guard, stages or answer checking.
   - Every prompt says to keep the setup language if the student asks for another. Any reply (both modes) containing Urdu/Arabic script (U+0600-U+06FF) is retried once with `SCRIPT_REMINDER`, then replaced by the safe fallback with blocked=true. `leaks_answer` converts Arabic-Indic/Urdu digits to 0-9 first.
 - `POST /api/chat {session_id, message}` → `{reply, stage, stage_name, max_stage, blocked, solved}`
   - `stage` = the stage this reply was written for; afterwards stage = min(stage + 1, max_stage)
   - Socratic: if `answer_verdict()` is CORRECT at any stage, reply as stage 4 and set solved=true
 - `POST /api/reveal {session_id, pin}` → 200 `{secret_answer}`; wrong PIN 403; 5 failures → 429 (even for the right PIN); `TUTOR_PIN` unset → 403 "Tutor PIN not configured"
 - `POST /api/visualize {session_id}` → `{scenes: [{emoji, caption}]}`: memorize only (socratic 400, unknown 404); `tutor_ai.visual_story()` sends `STORY_SCHEMA` as Ollama `format`, `story_error()` validates in code (3-6 scenes, caption <= 12 words and no Urdu script, emoji 1-3 with no letters/digits); invalid → one retry → 502; MOCK_MODE → fixed `MOCK_STORY` (3 scenes); never changes the step
-- 400 bad input (unknown mode, unknown language, missing problem/material, empty message, message > 2000 chars); 404 unknown session; 503 on `TutorUnavailable` (stage does NOT advance) with a reason-specific message from `tutor_ai.unavailable_message()`: not running → "...Start Ollama with: ollama serve"; read timeout → model still loading/too slow; 404 → "run: ollama pull <model>"; other non-200 → Ollama's own error text (replaced by the generic message if it would leak the secret)
+- 400 bad input (unknown mode, unknown language, unknown audience, missing problem/material, empty message, message > 2000 chars); 404 unknown session; 503 on `TutorUnavailable` (stage does NOT advance) with a reason-specific message from `tutor_ai.unavailable_message()`: not running → "...Start Ollama with: ollama serve"; read timeout → model still loading/too slow; 404 → "run: ollama pull <model>"; other non-200 → Ollama's own error text (replaced by the generic message if it would leak the secret)
 - Socratic final answer (same rule with or without a secret): the last `<letter> = <number>`, else the last number. A list of different guesses ("x = 4 or x = 5", "1 2 3 4 5") is never CORRECT (UNKNOWN). A wrong answer next to other numbers is UNKNOWN whether or not one of them is right (no probing); a lone wrong answer is INCORRECT. `solved` is sticky for the session.
 - Socratic `answer_verdict` (CORRECT/INCORRECT/UNKNOWN, given to the stage-4 prompt): with a secret, `check_answer` decides; without one, a one-variable equation in the problem ("Solve 3x + 5 = 20") is checked by substituting the student's value via `safe_eval` (AST walk: numbers, one letter, + - * / ** ^, brackets, "3x" = 3*x; never `eval`); anything else is UNKNOWN.
 
@@ -41,6 +44,6 @@ Local Flask app that coaches school students with hints and active recall and ne
 - Stage/step changes happen ONLY in `app.py`, deterministically. The model NEVER decides the stage.
 - ONLY `call_model()` makes network calls (sole exception: `ollama_status()` for `/api/health`). `MOCK_MODE=1` means zero network access.
 - MUST read `MOCK_MODE` and `TUTOR_PIN` at call time, NEVER at import time.
-- The frontend MUST render model text with `textContent` only (NEVER `innerHTML`) and NEVER load anything from external URLs.
+- The frontend MUST render model text with `textContent` only (NEVER `innerHTML`), NEVER use localStorage/sessionStorage, libraries or web fonts, and NEVER load anything from external URLs. Frontend tests read page + CSS + JS via `TutorTestCase.frontend()`.
 - Done = `python -m unittest -v tests` ends in OK with Ollama stopped.
 - NEVER weaken the guard or a test to get a pass.

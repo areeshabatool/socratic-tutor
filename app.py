@@ -77,6 +77,9 @@ def create_session():
     language = data.get("language", tutor_ai.ENGLISH)
     if language not in tutor_ai.LANGUAGES:
         return _error("language must be 'en' or 'roman_ur'", 400)
+    audience = data.get("audience", tutor_ai.SENIOR)
+    if audience not in tutor_ai.AUDIENCES:
+        return _error("audience must be 'junior' or 'senior'", 400)
 
     if mode == "socratic":
         problem = _text(data, "problem")
@@ -103,6 +106,7 @@ def create_session():
     session = {
         "mode": mode,
         "language": language,
+        "audience": audience,
         "problem": problem,
         "material": material,
         "secret_answer": secret or None,
@@ -121,6 +125,7 @@ def create_session():
         "session_id": sid,
         "mode": mode,
         "language": language,
+        "audience": audience,
         "stage": 1,
         "max_stage": max(stages),
         "stage_name": stages[1][0],
@@ -144,6 +149,7 @@ def chat():
             return _error("unknown session", 404)
         mode = session["mode"]
         language = session["language"]
+        audience = session["audience"]
         stage = session["stage"]
         history = list(session["history"])
         problem, material = session["problem"], session["material"]
@@ -158,9 +164,11 @@ def chat():
             solved_now = verdict == tutor_ai.CORRECT
             if solved_now:
                 stage = max_stage
-            result = tutor_ai.ask_tutor(problem, message, stage, history, secret, language)
+            result = tutor_ai.ask_tutor(problem, message, stage, history, secret, language,
+                                        audience)
         else:
-            result = tutor_ai.memorize_coach(material, message, stage, history, language)
+            result = tutor_ai.memorize_coach(material, message, stage, history, language,
+                                             audience)
         reply, blocked = result["reply"], bool(result["blocked"])
     except tutor_ai.TutorUnavailable as exc:
         msg = tutor_ai.unavailable_message(exc)

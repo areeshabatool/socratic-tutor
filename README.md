@@ -8,6 +8,8 @@ A local, private AI tutor for school students that guides them to the answer wit
 
 ## Features
 
+- **Two audiences, Junior and Senior**: the app opens with "Who's learning today?" and two large cards, "Junior · ages 8-12" and "Senior · 13 and up". The choice sets `data-audience` on `<body>` and is sent with the session (`audience`); a switch in the top bar changes it later and starts a new session. Junior sessions add one short instruction to every stage/step prompt: very simple words, at most 3 short sentences, one friendly emoji allowed, everyday examples kids know, warm encouragement. Both audiences are told to keep content age-appropriate and to steer gently back to the topic. The answer guard, stages and answer checking are the same for both.
+- **Design system**: CSS variables for each audience, in light and dark themes. Senior is calm and focused: neutral greys, one indigo accent, 16 px text, 12 px corners, soft shadows. Junior is bright but tidy: sky blue, sunny yellow and mint, 18 px text, 20 px corners, buttons at least 48 px tall, Hoot the owl 🦉 next to tutor messages, stages shown as "Level 1-4" with stars ⭐, and kid-friendly labels ("Need a hint?", "You're close, try again!"). Both use the system font stack, an 8 px spacing grid, visible focus rings and WCAG AA text contrast, and work at 360 px.
 - **Socratic Hints mode**: a four-stage hint ladder: Concept Check → Guided Question → Twin Example (a worked example with different numbers) → Final Verification.
 - **Understand & Memorize mode**: three steps: Plain-Language Breakdown with an everyday analogy → Chunking + Memory Hook → Active Recall with a fill-in-the-blank check.
 - **🎬 Visual Story** (Understand & Memorize mode): after step 1, a button turns the study material into a short animated slideshow of 3-6 scenes, each a big emoji with a caption of at most 12 words. It is manual by default: the student moves with "◀ Back" / "Next ▶" and sees "Scene 2 of 5". An optional Auto-play switch moves on by itself, with a Slow / Normal choice: on Normal each scene stays at least 7 seconds (Slow: 12), and if read-aloud is on it also waits until the caption has been spoken, plus 2 seconds (Slow: 4). It reads each caption aloud if read-aloud is on, and uses CSS-only fade/scale animation that is switched off for `prefers-reduced-motion`. No video files, no new dependencies, nothing loaded from external URLs. The model is asked for JSON with Ollama's `format` option (a JSON schema) and told to use only facts from the material; the app then checks every rule in code (3-6 scenes, captions of at most 12 words, no letters or digits in the emoji, no Urdu script in Roman Urdu captions), retries once, and otherwise shows a friendly error.
@@ -18,7 +20,7 @@ A local, private AI tutor for school students that guides them to the answer wit
 - **Runs locally**: uses Ollama with `llama3.2` on your own machine. No accounts, no cloud API.
 - **Faster on CPU-only laptops**: the model is loaded in the background when the app starts and kept in memory for 30 minutes between messages (`keep_alive`), and replies are capped at 4 short sentences (`num_predict` 300). Replies are not streamed, so each one passes the answer guard in full before the student sees it.
 - **Offline mock mode**: `MOCK_MODE=1` returns canned replies, so the app and the tests run without a model.
-- **Single-file frontend**: vanilla JS, no CDNs, light and dark themes, works on narrow (360 px) screens.
+- **Small frontend**: `templates/index.html`, `static/css/app.css` and `static/js/app.js`. Vanilla JS, no libraries, no web fonts, no CDNs, no browser storage; light and dark themes; works on narrow (360 px) screens.
 
 ## Architecture
 
@@ -86,14 +88,14 @@ All bodies are JSON. Errors are returned as `{"error": "..."}`.
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| GET | `/` | none | The single-page UI |
+| GET | `/` | none | The single-page UI (styles and script from `/static/`) |
 | GET | `/api/health` | none | `{ok, mock_mode, model, ollama: "up" \| "down" \| "skipped"}` |
-| POST | `/api/session` | `{mode: "socratic" \| "memorize", language?: "en" \| "roman_ur", problem, secret_answer?, material}` | `{session_id, mode, language, stage: 1, max_stage: 4 \| 3, stage_name, guard_active}` |
+| POST | `/api/session` | `{mode: "socratic" \| "memorize", language?: "en" \| "roman_ur", audience?: "junior" \| "senior", problem, secret_answer?, material}` | `{session_id, mode, language, audience, stage: 1, max_stage: 4 \| 3, stage_name, guard_active}` |
 | POST | `/api/chat` | `{session_id, message}` | `{reply, stage, stage_name, max_stage, blocked, solved}` (`stage` is the stage this reply was written for) |
 | POST | `/api/visualize` | `{session_id}` | `{scenes: [{emoji, caption}]}` (3-6 scenes; Memorize sessions only: Socratic → 400; still invalid after one retry → 502) |
 | POST | `/api/reveal` | `{session_id, pin}` | 200 `{secret_answer}`; 403 wrong PIN or `TUTOR_PIN` not set; 429 after 5 wrong PINs |
 
-Status codes: 400 for bad input (unknown mode, a `language` other than `en` (the default) or `roman_ur`, missing problem or material, empty message, message over 2000 characters); 404 for an unknown session; 503 when Ollama is unreachable (the message says "Start Ollama with: ollama serve" and the stage does not advance).
+Status codes: 400 for bad input (unknown mode, a `language` other than `en` (the default) or `roman_ur`, an `audience` other than `junior` or `senior` (the default), missing problem or material, empty message, message over 2000 characters); 404 for an unknown session; 503 when Ollama is unreachable (the message says "Start Ollama with: ollama serve" and the stage does not advance).
 
 ## Engineering Decisions
 
@@ -111,7 +113,7 @@ Status codes: 400 for bad input (unknown mode, a `language` other than `en` (the
 python -m unittest -v tests
 ```
 
-The suite uses only the standard library (`unittest`, `unittest.mock`), forces `MOCK_MODE=1`, and passes with Ollama stopped. **Last run: `Ran 103 tests` — `OK`**.
+The suite uses only the standard library (`unittest`, `unittest.mock`), forces `MOCK_MODE=1`, and passes with Ollama stopped. **Last run: `Ran 116 tests` — `OK`**.
 
 | Group | What it covers |
 |---|---|
@@ -124,6 +126,7 @@ The suite uses only the standard library (`unittest`, `unittest.mock`), forces `
 | Validation | Unknown mode, missing problem/material, empty/blank/2001-char/non-string messages → 400; unknown session → 404; health and index page |
 | Roman Urdu | `language` validation and storage; the Roman Urdu instruction is in every stage/step prompt only when chosen; the guard blocks `jawab paanch hai` (secret 5) and `bayalis` (secret 42) and passes `Pehle dono taraf se saat minus karo` (secret 42) and `dono taraf dekho` (secret 2); the 0-100 table; the instruction's style rules, fixed spellings and length limit; its three examples (maths hint, science, question) are at most 12 words, have no digits and pass the guard; the language toggle in the page |
 | Visual Story | `/api/visualize`: unknown session 404, Socratic session 400; mock mode returns the fixed 3-scene story with no network call; invalid JSON is retried once, then 502; scene rules (3-6 scenes, at most 12 caption words, 1-3 emoji with no letters or digits); Urdu-script captions are rejected and retried with the script reminder; the request sends the JSON schema as Ollama's `format`; the page has the player controls (manual Back / Next and "Scene X of N" by default; Auto-play switch off by default; Slow / Normal speeds with at least 7 s per scene and speech end + 2 s), reduced-motion CSS and no `innerHTML` |
+| Audience | `audience` validation (default `senior`, anything else → 400) and storage; the junior instruction is in all 7 stage/step prompts only in junior sessions (English and Roman Urdu), the age-appropriate / back-to-topic rule is in every prompt; the stage instructions, stage sequence and verdict are unchanged for junior; every numeric leak case is still blocked in junior and senior chats; the page has the welcome cards, the header switch, both audiences' tokens, the owl, stars and kid labels, and no `innerHTML`, browser storage or external URLs |
 | Model client | Payload has `model: "llama3.2"`, `stream: false`, 60 s timeout; connection error, timeout and non-200 → `TutorUnavailable`; no network call in mock mode; only the last 10 history messages are sent |
 
 ## Limitations

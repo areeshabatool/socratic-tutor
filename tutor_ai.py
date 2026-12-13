@@ -172,6 +172,28 @@ def _language_rule(language):
         return f"\n\n{ROMAN_URDU_INSTRUCTION}\n{lock}"
     return f"\n\nLanguage: reply in English. {lock}"
 
+
+JUNIOR, SENIOR = "junior", "senior"
+AUDIENCES = (JUNIOR, SENIOR)
+# Added to every stage/step prompt for both audiences.
+AUDIENCE_SAFETY = (
+    "Keep everything age-appropriate for a school student. If the student goes off-topic, "
+    "reply kindly and gently steer back to the topic."
+)
+# Added only in junior sessions (ages 8-12). Kept short: llama3.2 is a small model.
+JUNIOR_INSTRUCTION = (
+    "Audience: a child aged 8 to 12. Use very simple words and at most 3 short sentences. "
+    "You may use one friendly emoji. Use everyday examples kids know, like sharing sweets "
+    "or toys. Be warm and encouraging. All stage rules above still apply."
+)
+
+
+def _audience_rule(audience):
+    if audience == JUNIOR:
+        return f"\n\n{JUNIOR_INSTRUCTION}\n{AUDIENCE_SAFETY}"
+    return f"\n\n{AUDIENCE_SAFETY}"
+
+
 VERDICT_INSTRUCTIONS = {
     CORRECT: ("CORRECT. The student's answer is right. Congratulate them warmly and praise "
               "their method. Do NOT ask them to recheck anything and do NOT suggest a mistake."),
@@ -857,7 +879,7 @@ def _recent(history):
 
 
 def ask_tutor(problem: str, student_message: str, stage: int, history=None,
-              secret_answer=None, language=ENGLISH) -> dict:
+              secret_answer=None, language=ENGLISH, audience=SENIOR) -> dict:
     """Socratic reply for one stage. secret_answer is used ONLY by the local guard."""
     stage = stage if stage in SOCRATIC_STAGES else 1
     name, instruction = SOCRATIC_STAGES[stage]
@@ -868,6 +890,7 @@ def ask_tutor(problem: str, student_message: str, stage: int, history=None,
     if stage == 4:
         system += (f"\n\nApp verdict on the student's final answer: "
                    f"{VERDICT_INSTRUCTIONS[verdict]}")
+    system += _audience_rule(audience)
     system += _language_rule(language)
     messages = ([{"role": "system", "content": system}] + _recent(history)
                 + [{"role": "user", "content": student_message}])
@@ -903,11 +926,12 @@ def _checked_reply(messages, language, secret, fallback):
 
 
 def memorize_coach(material: str, student_message: str, step: int, history=None,
-                   language=ENGLISH) -> dict:
+                   language=ENGLISH, audience=SENIOR) -> dict:
     step = step if step in MEMORIZE_STEPS else 1
     name, instruction = MEMORIZE_STEPS[step]
     system = (f"{MEMORIZE_BASE}\n\nCurrent step: {name}.\nStep instruction: {instruction}\n\n"
               f"Study material:\n{material}")
+    system += _audience_rule(audience)
     system += _language_rule(language)
     messages = ([{"role": "system", "content": system}] + _recent(history)
                 + [{"role": "user", "content": student_message}])
