@@ -7,23 +7,40 @@
 <title>Socratic Tutor</title>
 <script>
   // Apply the saved display settings before the first paint, so the page never flashes the
-  // wrong theme. Only these three UI preferences are ever saved.
+  // wrong theme or a splash that was switched off. Only these UI preferences are ever saved.
   (function () {
     var root = document.documentElement;
-    var theme = "", accent = "", size = "";
+    var theme = "", accent = "", size = "", intro = "";
     try {
       theme = localStorage.getItem("tutor.theme") || "";
       accent = localStorage.getItem("tutor.accent") || "";
       size = localStorage.getItem("tutor.textSize") || "";
+      intro = localStorage.getItem("tutor.intro") || "";
     } catch (e) { /* saving is blocked: keep the defaults */ }
     root.setAttribute("data-theme", /^(light|dark|system)$/.test(theme) ? theme : "system");
     root.setAttribute("data-accent", /^(lavender|mint|peach|sky)$/.test(accent) ? accent : "lavender");
     root.setAttribute("data-text-size", size === "large" ? "large" : "normal");
+    root.setAttribute("data-intro", intro === "off" ? "off" : "on");
   })();
 </script>
 <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
 </head>
 <body data-audience="senior">
+<!-- ---------- opening animation: decorative only, removed from the page when it ends -->
+<div id="intro-splash" class="intro-splash" aria-hidden="true">
+  <span class="intro-blob blob-a"></span>
+  <span class="intro-blob blob-b"></span>
+  <span class="intro-blob blob-c"></span>
+  <div class="intro-center">
+    <div class="intro-logo">
+      <svg class="intro-ring" viewBox="0 0 120 120" focusable="false"><circle cx="60" cy="60" r="56"></circle></svg>
+      <span class="intro-mark">💡</span>
+      <span class="intro-owl">🦉<span class="intro-wave">👋</span></span>
+    </div>
+    <p class="intro-title"><span class="intro-word"><span style="--i:0">S</span><span style="--i:1">o</span><span style="--i:2">c</span><span style="--i:3">r</span><span style="--i:4">a</span><span style="--i:5">t</span><span style="--i:6">i</span><span style="--i:7">c</span></span> <span class="intro-word"><span style="--i:8">T</span><span style="--i:9">u</span><span style="--i:10">t</span><span style="--i:11">o</span><span style="--i:12">r</span></span></p>
+    <p class="intro-tagline">Think it through, step by step</p>
+  </div>
+</div>
 <a class="skip-link" href="#main">Skip to content</a>
 
 <header class="topbar">
@@ -73,6 +90,11 @@
           <div id="size-select" class="segmented compact" role="group" aria-labelledby="size-label">
             <button type="button" data-size-choice="normal" aria-pressed="true">Normal</button>
             <button type="button" data-size-choice="large" aria-pressed="false">Large</button>
+          </div>
+          <span class="field-label" id="intro-label">Intro animation</span>
+          <div id="intro-select" class="segmented compact" role="group" aria-labelledby="intro-label">
+            <button type="button" data-intro-choice="on" aria-pressed="true">On</button>
+            <button type="button" data-intro-choice="off" aria-pressed="false">Off</button>
           </div>
         </div>
       </div>
@@ -137,7 +159,10 @@
 
       <section id="session-summary" class="card" aria-label="Progress" hidden>
         <div id="stage-badge">
-          <span id="stage-text">Not started</span>
+          <span class="stage-line">
+            <span id="solved-check" class="solved-check" aria-hidden="true" hidden><svg viewBox="0 0 24 24" focusable="false"><circle cx="12" cy="12" r="11"></circle><path d="M7 12.5l3.2 3.2L17 9"></path></svg></span>
+            <span id="stage-text">Not started</span>
+          </span>
           <span id="stepper" class="stepper" role="img"></span>
         </div>
         <p id="nudge" class="nudge" role="status" hidden></p>
@@ -161,7 +186,6 @@
     </aside>
 
     <section class="conversation" aria-label="Tutor chat">
-      <div id="banner" class="banner" role="alert" hidden></div>
 
       <section id="story-panel" class="card story-card" aria-labelledby="story-title" hidden>
         <div class="row">
@@ -258,6 +282,7 @@
 </section>
 
 <div id="timer-toast" class="toast" aria-hidden="true" hidden></div>
+<div id="banner" class="banner" role="alert" hidden></div>
 <p id="timer-live" class="sr-only" aria-live="polite"></p>
 
 <script src="{{ url_for('static', filename='js/app.js') }}"></script>

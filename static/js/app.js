@@ -1,7 +1,9 @@
 // Socratic Tutor frontend. No libraries, nothing loaded from outside the app. The only things
-// kept between visits are the display preferences in Settings (theme, accent, text size) and
-// the focus timer's settings and today's stats.
+// kept between visits are the display preferences in Settings (theme, accent, text size,
+// intro animation) and the focus timer's settings and today's stats.
 // Model text is only ever rendered with textContent.
+// Animations are CSS only (transform and opacity); this file just adds and removes classes,
+// and skips them all under prefers-reduced-motion.
 (function () {
   "use strict";
 
@@ -169,6 +171,23 @@
     window.addEventListener("pagehide", stopSpeaking);
   }
 
+  // ---------- motion helpers
+  var reduceMotion = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+  function motionOK() { return !(reduceMotion && reduceMotion.matches); }
+
+  // Restart a one-shot CSS animation class on an element.
+  function replay(el, cls) {
+    if (!el || !motionOK()) return;
+    el.classList.remove(cls);
+    void el.offsetWidth;  // reflow, so the animation runs again
+    el.classList.add(cls);
+  }
+
+  // A quick cross-fade after switching mode, audience or theme.
+  function crossFade() {
+    for (var i = 0; i < arguments.length; i++) replay(arguments[i], "xfade");
+  }
+
   // ---------- helpers
   function api(method, path, body) {
     var opts = { method: method, headers: {} };
@@ -183,12 +202,31 @@
     });
   }
 
+  // Errors show as a toast at the top that hides itself after 6 seconds (or on a click).
+  var bannerTimer = null;
   function showBanner(text) {
     var b = $("banner");
+    clearTimeout(bannerTimer);
     b.textContent = text;
+    b.classList.remove("out");
+    b.hidden = true;
+    void b.offsetWidth;  // reflow, so the slide-in runs again for a new error
     b.hidden = false;
+    bannerTimer = setTimeout(hideBanner, 6000);
   }
-  function hideBanner() { $("banner").hidden = true; }
+  function hideBanner() {
+    var b = $("banner");
+    clearTimeout(bannerTimer);
+    bannerTimer = null;
+    if (b.hidden) return;
+    if (!motionOK()) { b.hidden = true; return; }
+    b.classList.add("out");
+    bannerTimer = setTimeout(function () {
+      b.hidden = true;
+      b.classList.remove("out");
+      bannerTimer = null;
+    }, 200);
+  }
 
   function errorText(res, fallback) {
     return (res.data && typeof res.data.error === "string" && res.data.error) || fallback;
@@ -244,7 +282,20 @@
 
     var bubble = document.createElement("div");
     bubble.className = "bubble";
-    bubble.textContent = text;
+    if (opts.thinking) {
+      // Three bouncing dots; screen readers get the words instead.
+      var said = document.createElement("span");
+      said.className = "sr-only";
+      said.textContent = text;
+      var dots = document.createElement("span");
+      dots.className = "dots";
+      dots.setAttribute("aria-hidden", "true");
+      for (var d = 0; d < 3; d++) dots.appendChild(document.createElement("span"));
+      bubble.appendChild(said);
+      bubble.appendChild(dots);
+    } else {
+      bubble.textContent = text;
+    }
 
     var meta = document.createElement("div");
     meta.className = "meta";
@@ -295,11 +346,12 @@
   // ---------- stage badge (senior: "Stage 2 of 4" + bar; junior: "Level 2 of 4" + stars)
   function unitWord() { return L().unit[state.mode] || "Stage"; }
 
+  // The step elements are kept between renders, so the CSS can fill the line smoothly to the
+  // new stage and pulse the current one once. They are rebuilt only for a new length/audience.
   function renderBadge() {
     var text = $("stage-text");
     var stepper = $("stepper");
     var junior = state.audience === "junior";
-    clearChildren(stepper);
     text.className = "";
     if (state.solved) {
       text.textContent = L().solved;
@@ -307,15 +359,62 @@
     } else {
       text.textContent = unitWord() + " " + state.stage + " of " + state.maxStage + " · " + state.stageName;
     }
-    for (var i = 1; i <= state.maxStage; i++) {
-      var step = document.createElement("span");
+    $("solved-check").hidden = !state.solved || junior;
+    var key = state.maxStage + (junior ? "j" : "s");
+    if (stepper.getAttribute("data-key") !== key) {
+      clearChildren(stepper);
+      for (var n = 0; n < state.maxStage; n++) {
+        var star = document.createElement("span");
+        if (junior) star.textContent = "⭐";
+        stepper.appendChild(star);
+      }
+      stepper.setAttribute("data-key", key);
+    }
+    var steps = stepper.children;
+    for (var i = 1; i <= steps.length; i++) {
       var status = state.solved || i < state.stage ? "done" : (i === state.stage ? "current" : "upcoming");
-      step.className = "step " + status;
-      if (junior) step.textContent = "⭐";
-      stepper.appendChild(step);
+      steps[i - 1].className = "step " + status;
     }
     stepper.setAttribute("aria-label", state.solved ? "All " + unitWord().toLowerCase() + "s done"
       : unitWord() + " " + state.stage + " of " + state.maxStage);
+  }
+
+  // Solved for the first time: senior gets the drawn check (renderBadge); junior gets a short
+  // confetti burst, a hopping owl and "You did it! 🎉". Everything is removed after 2 seconds.
+  function celebrate() {
+    if (state.audience !== "junior" || !motionOK()) return;
+    var layer = document.createElement("div");
+    layer.className = "celebrate";
+    layer.setAttribute("aria-hidden", "true");
+    for (var i = 0; i < 40; i++) {
+      var piece = document.createElement("span");
+      var angle = Math.random() * Math.PI * 2;
+      var dist = 120 + Math.random() * 260;
+      piece.className = "confetti-piece c" + (i % 4);
+      piece.style.setProperty("--x", Math.round(Math.cos(angle) * dist) + "px");
+      piece.style.setProperty("--y", Math.round(Math.sin(angle) * dist * 0.8 + 140) + "px");
+      piece.style.setProperty("--r", Math.round(Math.random() * 720 - 360) + "deg");
+      piece.style.setProperty("--d", Math.round(Math.random() * 200) + "ms");
+      layer.appendChild(piece);
+    }
+    var msg = document.createElement("span");
+    msg.className = "celebrate-msg";
+    msg.textContent = "You did it! 🎉";
+    layer.appendChild(msg);
+    document.body.appendChild(layer);
+    setTimeout(function () { layer.remove(); }, 2000);
+    owlHop();
+  }
+
+  // The owl hops once: in the top bar and, in a chat, next to the latest tutor reply.
+  function owlHop() {
+    var marks = [document.querySelector(".brand-mark")];
+    var avatars = chatWindow().querySelectorAll(".avatar");
+    if (avatars.length) marks.push(avatars[avatars.length - 1]);
+    marks.forEach(function (el) {
+      replay(el, "hop");
+      setTimeout(function () { el.classList.remove("hop"); }, 500);
+    });
   }
 
   function setNudge(text) {
@@ -366,6 +465,8 @@
     $("app-view").hidden = false;
     $("audience-switch").hidden = false;
     $("new-session").hidden = false;
+    crossFade($("app-view"));
+    if (state.audience === "junior") owlHop();  // Hoot says hello
     focusSetup();
   }
 
@@ -374,6 +475,7 @@
     if (audience === state.audience) return;
     setAudience(audience);
     resetSession(!!state.sessionId);
+    crossFade(document.querySelector(".topbar"), $("main"));
   }
 
   // ---------- mode / session lifecycle
@@ -399,6 +501,7 @@
     state.solved = false;
     state.stage = 1;
     state.busy = false;
+    $("stepper").removeAttribute("data-key");  // the next session starts with a fresh bar
     resetChat();
     hideBanner();
     hideReveal();
@@ -541,6 +644,7 @@
       state.stage = d.stage;
       state.maxStage = d.max_stage;
       state.stageName = d.stage_name;
+      var newlySolved = !state.solved && !!d.solved;
       state.solved = state.solved || !!d.solved;  // once solved, stays solved
       var reply = typeof d.reply === "string" ? d.reply : "";
       addMessage("tutor", reply, {
@@ -549,6 +653,7 @@
         speakable: true
       });
       renderBadge();
+      if (newlySolved) celebrate();
       // An answer at the last stage that was not confirmed: encourage another go.
       setNudge(state.mode === "socratic" && !state.solved && d.stage === d.max_stage
         ? L().finalNudge : "");
@@ -776,7 +881,9 @@
     accent: { attr: "data-accent", choice: "data-accent-choice", group: "#accent-select button",
               values: ["lavender", "mint", "peach", "sky"], fallback: "lavender" },
     size: { attr: "data-text-size", choice: "data-size-choice", group: "#size-select button",
-            values: ["normal", "large"], fallback: "normal" }
+            values: ["normal", "large"], fallback: "normal" },
+    intro: { attr: "data-intro", choice: "data-intro-choice", group: "#intro-select button",
+             values: ["on", "off"], fallback: "on" }
   };
 
   function savePreference(kind, value) {
@@ -784,13 +891,16 @@
       if (kind === "theme") localStorage.setItem("tutor.theme", value);
       else if (kind === "accent") localStorage.setItem("tutor.accent", value);
       else if (kind === "size") localStorage.setItem("tutor.textSize", value);
+      else if (kind === "intro") localStorage.setItem("tutor.intro", value);
     } catch (e) { /* saving is blocked: the choice still applies until the page is closed */ }
   }
 
   function applySetting(kind, value, save) {
     var s = SETTINGS[kind];
     if (s.values.indexOf(value) < 0) value = s.fallback;
+    var changed = document.documentElement.getAttribute(s.attr) !== value;
     document.documentElement.setAttribute(s.attr, value);
+    if (save && changed && kind === "theme") crossFade(document.querySelector(".topbar"), $("main"));
     var buttons = document.querySelectorAll(s.group);
     for (var i = 0; i < buttons.length; i++) {
       buttons[i].setAttribute("aria-pressed", String(buttons[i].getAttribute(s.choice) === value));
@@ -1238,6 +1348,55 @@
     loadStage("focus");
   }
 
+  // ---------- opening animation
+  // The splash (#intro-splash) is decorative and aria-hidden. It plays once per page load
+  // (about 1.95 s, all CSS), any click, tap or key skips it, and it is then removed from the
+  // page. It is skipped at once when switched off in Settings or under reduced motion.
+  function welcomeIn(delayMs) {
+    var w = $("welcome");
+    w.classList.remove("welcome-in");
+    w.style.setProperty("--intro-delay", delayMs + "ms");
+    void w.offsetWidth;
+    w.classList.add("welcome-in");
+  }
+
+  function initIntro() {
+    var splash = $("intro-splash");
+    if (!splash) return;
+    var done = false;
+    var fallback = null;
+    function finish(skipped) {
+      if (done) return;
+      done = true;
+      clearTimeout(fallback);
+      document.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("click", onClick, true);
+      splash.removeEventListener("animationend", onEnd);
+      splash.remove();
+      if (skipped) welcomeIn(0);
+    }
+    function onKey() { finish(true); }
+    function onClick(evt) {
+      // A click on the splash only skips it; it never presses what is underneath.
+      evt.preventDefault();
+      evt.stopPropagation();
+      finish(true);
+    }
+    function onEnd(evt) {
+      if (evt.target === splash && evt.animationName === "intro-out") finish(false);
+    }
+    if (!motionOK() || document.documentElement.getAttribute("data-intro") === "off") {
+      finish(false);
+      welcomeIn(0);
+      return;
+    }
+    welcomeIn(1500);  // the welcome cards fade up as the splash slides away
+    splash.addEventListener("animationend", onEnd);
+    document.addEventListener("keydown", onKey, true);
+    document.addEventListener("click", onClick, true);
+    fallback = setTimeout(function () { finish(false); }, 2100);
+  }
+
   // ---------- wiring
   function onEach(selector, handler) {
     var els = document.querySelectorAll(selector);
@@ -1248,7 +1407,10 @@
   onEach("#audience-switch button", function () { switchAudience(this.getAttribute("data-audience-choice")); });
   onEach("#mode-select button", function () {
     var mode = this.getAttribute("data-mode");
-    if (mode !== state.mode || state.sessionId) setMode(mode);
+    if (mode !== state.mode || state.sessionId) {
+      setMode(mode);
+      crossFade($("setup-panel"), document.querySelector(".conversation"));
+    }
   });
   onEach("#language-select button", function () { setLanguage(this.getAttribute("data-lang")); });
   $("setup-form").addEventListener("submit", startSession);
@@ -1257,6 +1419,7 @@
   $("message").addEventListener("keydown", onKeyDown);
   $("hint-btn").addEventListener("click", askForHint);
   $("reveal-btn").addEventListener("click", reveal);
+  $("banner").addEventListener("click", hideBanner);
   $("story-btn").addEventListener("click", loadStory);
   $("story-replay").addEventListener("click", function () { showScene(0); });
   $("story-back").addEventListener("click", function () { showScene(story.index - 1); });
@@ -1284,6 +1447,7 @@
     if (settingsOpen() && !evt.target.closest(".settings")) setSettingsOpen(false, false);
   });
 
+  initIntro();
   initSettings();
   initTimer();
   initTts();

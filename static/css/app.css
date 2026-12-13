@@ -248,7 +248,7 @@ button, input, textarea, select { font: inherit; color: inherit; }
   background: var(--surface); color: var(--text);
   font-size: var(--fs-sm); font-weight: 600; line-height: 1.2;
   cursor: pointer; white-space: nowrap;
-  transition: background-color .15s, border-color .15s, box-shadow .15s;
+  transition: background-color .15s, border-color .15s, box-shadow .15s, transform .15s;
 }
 .btn:hover:not(:disabled) { background: var(--surface-2); }
 .btn:disabled { opacity: .55; cursor: not-allowed; }
@@ -491,9 +491,10 @@ label, .field-label {
   border-radius: 20px; border: 2px solid var(--border);
   background: var(--surface); color: var(--text); box-shadow: var(--shadow);
   cursor: pointer; text-align: center;
-  transition: transform .15s, border-color .15s, box-shadow .15s;
+  transition: transform .2s ease-out, border-color .15s, box-shadow .2s;
 }
-.audience-card:hover { transform: translateY(-2px); box-shadow: var(--shadow-lg); }
+.audience-card:hover, .audience-card:focus-visible { transform: translateY(-4px); box-shadow: var(--shadow-lg); }
+.audience-card:active { transform: translateY(-4px) scale(.97); }
 .junior-card { border-color: var(--butter); background: linear-gradient(180deg, var(--butter-soft), var(--surface) 70%); }
 .junior-card:hover, .senior-card:hover { border-color: var(--accent); }
 .audience-emoji {
@@ -521,21 +522,53 @@ label, .field-label {
 }
 .card-title { font-size: var(--fs-lg); font-weight: 700; flex: 1 1 auto; }
 
+/* errors: a toast at the top that hides itself after 6 seconds (app.js) */
 .banner {
+  position: fixed; z-index: 45; top: 12px; left: 50%; transform: translateX(-50%);
+  width: max-content; max-width: min(520px, calc(100vw - 24px));
   border-radius: var(--radius-sm); padding: 12px var(--s2); font-weight: 600;
   background: var(--bad-bg); color: var(--bad); border: 1px solid currentColor;
+  box-shadow: var(--shadow-lg); cursor: pointer;
+  animation: toast-in .3s ease-out backwards;
+  transition: opacity .2s, transform .2s;
 }
+.banner.out { opacity: 0; transform: translate(-50%, -12px); }
 .status-msg { margin-top: var(--s1); font-weight: 600; font-size: var(--fs-sm); }
 .status-msg.bad { color: var(--bad); }
 
 /* ---------- progress (stage badge) */
 #stage-badge { display: flex; flex-direction: column; gap: 12px; }
 #stage-text { font-weight: 700; font-size: var(--fs-md); }
+.stage-line { display: flex; align-items: center; gap: var(--s1); }
 .solved { color: var(--ok); }
 .stepper { display: flex; gap: 6px; align-items: center; }
-.step { flex: 1 1 0; height: 8px; border-radius: var(--radius-pill); background: var(--surface-2); border: 1px solid var(--border); }
-.step.done { background: var(--accent); border-color: var(--accent); }
-.step.current { background: var(--accent-soft); border-color: var(--accent-ink); }
+.step {
+  position: relative; overflow: hidden;
+  flex: 1 1 0; height: 8px; border-radius: var(--radius-pill);
+  background: var(--surface-2); border: 1px solid var(--border);
+}
+/* the fill grows smoothly when a stage is done (the step elements are reused, see renderBadge) */
+.step::after {
+  content: ""; position: absolute; inset: 0; background: var(--accent);
+  transform: scaleX(0); transform-origin: left center; transition: transform .4s ease-out;
+}
+.step.done { border-color: var(--accent); }
+.step.done::after { transform: scaleX(1); }
+.step.current { background: var(--accent-soft); border-color: var(--accent-ink); animation: step-pulse .4s ease-out; }
+
+/* senior "solved": a check mark that draws itself, with a soft glow */
+.solved-check { position: relative; flex: 0 0 auto; width: 28px; height: 28px; }
+.solved-check svg { position: relative; display: block; width: 100%; height: 100%; }
+.solved-check circle { fill: var(--ok-bg); stroke: var(--ok); stroke-width: 1.5; }
+.solved-check path {
+  fill: none; stroke: var(--ok); stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round;
+  stroke-dasharray: 15; stroke-dashoffset: 0;
+  animation: check-draw .4s ease-out .15s backwards;
+}
+.solved-check::before {
+  content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--ok);
+  opacity: 0; animation: check-glow .4s ease-out .15s;
+}
 .nudge { margin-top: 12px; color: var(--muted); font-size: var(--fs-sm); font-weight: 600; }
 #session-summary .row { margin-top: var(--s2); }
 #story-btn { margin-left: auto; }
@@ -628,9 +661,10 @@ body[data-audience="junior"] .avatar {
 }
 body[data-audience="junior"] .stepper { gap: var(--s1); }
 body[data-audience="junior"] .step {
-  flex: 0 0 auto; height: auto; border: 0; background: none;
+  flex: 0 0 auto; height: auto; border: 0; background: none; overflow: visible;
   font-size: 28px; line-height: 1;
 }
+body[data-audience="junior"] .step::after { display: none; }
 body[data-audience="junior"] .step.upcoming { opacity: var(--star-off); filter: grayscale(1); }
 body[data-audience="junior"] .step.current { animation: star-pop .6s ease-out both; }
 @keyframes star-pop {
@@ -645,12 +679,174 @@ body[data-audience="junior"] .nudge {
 }
 body[data-audience="junior"] .story-stage { background: var(--butter-soft); }
 
+/* ================================================================ motion
+   Light on slow laptops: only transform and opacity are animated (plus stroke-dashoffset to
+   draw lines), nothing loops in the background, and everything is off under
+   prefers-reduced-motion (see the block below and motionOK() in app.js). */
+
+/* ---------- opening animation (#intro-splash): about 1.95 s, then removed by app.js */
+.intro-splash {
+  position: fixed; inset: 0; z-index: 100; overflow: hidden;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--bg); color: var(--text); cursor: pointer;
+  animation: intro-out .4s ease-in 1.55s forwards;
+}
+html[data-intro="off"] .intro-splash { display: none; }
+.intro-blob {
+  position: absolute; width: 52vmax; height: 52vmax; border-radius: 50%; opacity: 0;
+  animation: blob-in .6s ease-out forwards;
+}
+.blob-a { left: -18vmax; top: -20vmax; background: radial-gradient(circle, var(--accent) 0, transparent 68%); }
+.blob-b { right: -20vmax; bottom: -22vmax; background: radial-gradient(circle, var(--pink) 0, transparent 68%); animation-delay: .08s; }
+.blob-c { right: -6vmax; top: -26vmax; width: 38vmax; height: 38vmax; background: radial-gradient(circle, var(--butter) 0, transparent 68%); animation-delay: .16s; }
+.intro-center {
+  position: relative; display: flex; flex-direction: column; align-items: center;
+  gap: var(--s2); padding: var(--s3); text-align: center;
+}
+.intro-logo { position: relative; display: grid; place-items: center; width: 120px; height: 120px; }
+.intro-mark {
+  display: grid; place-items: center; width: 92px; height: 92px; border-radius: 50%;
+  background: var(--accent); font-size: 46px; line-height: 1; box-shadow: var(--shadow);
+  animation: logo-pop .5s cubic-bezier(.34, 1.56, .64, 1) .1s backwards;
+}
+.intro-ring { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); }
+.intro-ring circle {
+  fill: none; stroke: var(--accent-ink); stroke-width: 3; stroke-linecap: round;
+  stroke-dasharray: 352; stroke-dashoffset: 352;  /* 2 * pi * 56 */
+  animation: ring-draw .5s ease-out .5s forwards;
+}
+.intro-owl { display: none; }
+body[data-audience="junior"] .intro-owl {
+  display: block; position: absolute; right: -52px; bottom: -4px;
+  font-size: 44px; line-height: 1;
+  animation: owl-hop .4s ease-out .6s backwards;
+}
+.intro-wave {
+  position: absolute; right: -18px; top: -6px; font-size: 22px;
+  transform-origin: 30% 90%; animation: owl-wave .4s ease-in-out 1s;
+}
+.intro-title { font-size: var(--fs-3xl); font-weight: 700; letter-spacing: -.01em; line-height: 1.2; }
+.intro-word { display: inline-block; white-space: nowrap; }
+.intro-word span {
+  display: inline-block;
+  animation: letter-in .35s cubic-bezier(.2, .8, .2, 1) calc(.5s + var(--i) * 30ms) backwards;
+}
+.intro-tagline { color: var(--muted); font-size: var(--fs-lg); animation: fade-in .35s ease-out 1.05s backwards; }
+
+@keyframes intro-out { to { opacity: 0; transform: translateY(-40px); } }
+@keyframes blob-in { from { opacity: 0; transform: scale(.7); } to { opacity: .45; transform: scale(1); } }
+@keyframes logo-pop { from { opacity: 0; transform: scale(.4); } to { opacity: 1; transform: scale(1); } }
+@keyframes ring-draw { to { stroke-dashoffset: 0; } }
+@keyframes letter-in { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
+@keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes owl-hop {
+  0% { opacity: 0; transform: translateY(12px); }
+  40% { opacity: 1; transform: translateY(-14px); }
+  70% { transform: translateY(0); }
+  85% { transform: translateY(-4px); }
+  100% { transform: none; }
+}
+@keyframes owl-wave {
+  0%, 100% { transform: rotate(0); }
+  25% { transform: rotate(-20deg); }
+  75% { transform: rotate(20deg); }
+}
+
+/* ---------- welcome: the cards fade up one after another (after the splash, see app.js) */
+.welcome-in .welcome-title,
+.welcome-in .welcome-sub,
+.welcome-in .audience-card { animation: fade-up .4s ease-out calc(var(--intro-delay, 0ms) + var(--d, 0ms)) backwards; }
+.welcome-in .welcome-sub { --d: 60ms; }
+.welcome-in .audience-card { --d: 140ms; }
+.welcome-in .audience-card + .audience-card { --d: 240ms; }
+@keyframes fade-up { from { opacity: 0; transform: translateY(16px); } to { opacity: 1; transform: none; } }
+
+/* ---------- buttons: a subtle press */
+.btn:active:not(:disabled), .segmented button:active, .accent-dot:active,
+.timer-pill:active, .speak-btn:active { transform: scale(.97); }
+.segmented button, .accent-dot, .timer-pill, .speak-btn { transition: transform .15s; }
+
+/* ---------- chat: new messages slide up; the tutor thinks with three bouncing dots */
+.msg { animation: msg-in .3s ease-out backwards; }
+@keyframes msg-in { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+.dots { display: inline-flex; gap: 5px; align-items: center; height: 1.2em; padding: 0 2px; }
+.dots span {
+  width: 8px; height: 8px; border-radius: 50%; background: currentColor; opacity: .6;
+  animation: dot-bounce .4s ease-in-out infinite alternate;
+}
+.dots span:nth-child(2) { animation-delay: .13s; }
+.dots span:nth-child(3) { animation-delay: .26s; }
+@keyframes dot-bounce { from { transform: translateY(2px); } to { transform: translateY(-4px); } }
+body[data-audience="junior"] .thinking .avatar { animation: owl-tilt 1.2s ease-in-out infinite; }
+@keyframes owl-tilt {
+  0%, 100% { transform: rotate(0); }
+  30% { transform: rotate(-12deg); }
+  60% { transform: rotate(6deg); }
+}
+
+/* ---------- stage progress and solved */
+@keyframes step-pulse {
+  0%, 100% { transform: none; }
+  50% { transform: scale(1.06, 1.6); }
+}
+@keyframes check-draw { from { stroke-dashoffset: 15; } to { stroke-dashoffset: 0; } }
+@keyframes check-glow {
+  0% { opacity: 0; transform: scale(.8); }
+  40% { opacity: .35; }
+  100% { opacity: 0; transform: scale(1.8); }
+}
+
+/* junior "solved": a short confetti burst, built and removed by app.js after 2 s */
+.celebrate { position: fixed; inset: 0; z-index: 50; pointer-events: none; overflow: hidden; }
+.confetti-piece {
+  position: absolute; left: 50%; top: 38%; width: 9px; height: 13px; border-radius: 2px;
+  background: var(--accent); opacity: 0;
+  animation: confetti-burst 1.4s cubic-bezier(.15, .6, .35, 1) var(--d, 0s) forwards;
+}
+.confetti-piece.c1 { background: var(--butter); }
+.confetti-piece.c2 { background: var(--pink); }
+.confetti-piece.c3 { background: var(--accent-ink); }
+@keyframes confetti-burst {
+  0% { opacity: 1; transform: translate(-50%, -50%) scale(.5); }
+  80% { opacity: 1; }
+  100% { opacity: 0; transform: translate(var(--x), var(--y)) rotate(var(--r)); }
+}
+.celebrate-msg {
+  position: absolute; left: 50%; top: 38%; transform: translate(-50%, -50%);
+  padding: 12px var(--s3); border-radius: var(--radius-pill);
+  background: var(--surface); color: var(--text); box-shadow: var(--shadow-lg);
+  font-size: var(--fs-2xl); font-weight: 700; white-space: nowrap;
+  animation: celebrate-msg 2s ease-out forwards;
+}
+@keyframes celebrate-msg {
+  0% { opacity: 0; transform: translate(-50%, -50%) scale(.6); }
+  15% { opacity: 1; transform: translate(-50%, -50%) scale(1.08); }
+  25% { transform: translate(-50%, -50%) scale(1); }
+  80% { opacity: 1; transform: translate(-50%, -50%); }
+  100% { opacity: 0; transform: translate(-50%, -60%); }
+}
+.brand-mark.hop { animation: owl-hop .4s ease-out; }
+body[data-audience="junior"] .avatar.hop { animation: owl-hop .4s ease-out; }
+
+/* ---------- switching mode, audience or theme: a quick cross-fade */
+.xfade { animation: xfade .25s ease-out; }
+@keyframes xfade { from { opacity: .3; } to { opacity: 1; } }
+
 @media (prefers-reduced-motion: reduce) {
   .story-enter, body[data-audience="junior"] .step.current { animation: none; }
   .focus-timer, .toast, .brand-mark.cheer { animation: none; }
   .ring-bar { transition: none; }
   .audience-card, .btn { transition: none; }
   .audience-card:hover { transform: none; }
+  /* the animations above, all skipped */
+  .intro-splash, .celebrate { display: none; }
+  .welcome-in .welcome-title, .welcome-in .welcome-sub, .welcome-in .audience-card,
+  .msg, .dots span, body[data-audience="junior"] .thinking .avatar, .step.current,
+  .solved-check path, .solved-check::before, .brand-mark.hop, .avatar.hop,
+  .banner, .xfade { animation: none; }
+  .step::after, .banner, .segmented button, .accent-dot, .timer-pill, .speak-btn { transition: none; }
+  .audience-card:focus-visible, .audience-card:active, .btn:active:not(:disabled),
+  .segmented button:active, .accent-dot:active, .timer-pill:active, .speak-btn:active { transform: none; }
 }
 
 /* ================================================================ small screens (down to 360px) */

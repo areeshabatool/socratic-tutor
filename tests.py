@@ -1370,11 +1370,12 @@ class AudienceTests(TutorTestCase):
             self.assertIn(needle, page)
         for banned in ("innerHTML", "sessionStorage", "@import", "@font-face"):
             self.assertNotIn(banned, page)
-        # Browser storage only for the three UI preferences, with literal keys (see ThemeTests).
+        # Browser storage only for the UI preferences, with literal keys (see ThemeTests).
         calls = re.findall(r"localStorage\.\w+Item\(\s*([\x27\x22])([^\x27\x22]*)\1", page)
         self.assertEqual(page.count("localStorage"), len(calls))
         self.assertLessEqual({k for _, k in calls},
-                             {"tutor.theme", "tutor.accent", "tutor.textSize", "tutor.timer"})
+                             {"tutor.theme", "tutor.accent", "tutor.textSize", "tutor.timer",
+                              "tutor.intro"})
         self.assertNotRegex(page, r"(src=|href=|url\()\W?(https?:)?//")
 
 
@@ -1748,8 +1749,9 @@ class ThemeTests(TutorTestCase):
         head = html[:html.index("</head>")]
         script = head.index("<script>")
         self.assertLess(script, head.index('rel="stylesheet"'))
-        for key in ("tutor.theme", "tutor.accent", "tutor.textSize"):
+        for key in ("tutor.theme", "tutor.accent", "tutor.textSize", "tutor.intro"):
             self.assertIn(f'localStorage.getItem("{key}")', head)
+        self.assertIn('root.setAttribute("data-intro"', head)
         self.assertIn('root.setAttribute("data-theme"', head)
         self.assertIn("try {", head)
 
@@ -1758,7 +1760,8 @@ class ThemeTests(TutorTestCase):
         calls = re.findall(r"localStorage\.(\w+)Item\(\s*([\x27\x22])([^\x27\x22]*)\2", page)
         self.assertEqual(page.count("localStorage"), len(calls))
         self.assertEqual({k for _, _, k in calls},
-                         {"tutor.theme", "tutor.accent", "tutor.textSize", "tutor.timer"})
+                         {"tutor.theme", "tutor.accent", "tutor.textSize", "tutor.timer",
+                          "tutor.intro"})
         self.assertEqual({m for m, _, _ in calls}, {"get", "set"})
         self.assertNotIn("sessionStorage", page)
         # every call sits inside a try block
@@ -1862,3 +1865,77 @@ class FocusTimerTests(TutorTestCase):
         self.assertIn(".ring-bar { transition: none; }", text)
         self.assertIn("--stage-focus: var(--accent);", text)
         self.assertNotRegex(text, r"\.(timer|ring|toast)[^{]*\{[^}]*#[0-9A-Fa-f]{3,6}")  # theme tokens only
+
+
+# ---------------------------------------------------------------- animations
+
+class AnimationTests(TutorTestCase):
+    def css(self):
+        res = self.client.get("/static/css/app.css")
+        text = res.get_data(as_text=True)
+        res.close()
+        return text
+
+    def test_intro_splash_is_decorative_and_removed(self):
+        page = self.frontend()
+        splash = re.search(r'<div id="intro-splash"[^>]*>', page).group(0)
+        self.assertIn('aria-hidden="true"', splash)
+        self.assertIn("Think it through, step by step", page)
+        self.assertIn("splash.remove()", page)
+        # any click, tap or key skips it; its listeners go away with it
+        self.assertIn('document.addEventListener("keydown", onKey, true)', page)
+        self.assertIn('document.addEventListener("click", onClick, true)', page)
+        self.assertIn('document.removeEventListener("keydown", onKey, true)', page)
+        self.assertIn('document.removeEventListener("click", onClick, true)', page)
+
+    def test_intro_lasts_at_most_two_seconds(self):
+        css = self.css()
+        m = re.search(r"\.intro-splash \{[^}]*animation: intro-out ([\d.]+)s \w[\w-]* ([\d.]+)s", css)
+        self.assertIsNotNone(m)
+        self.assertLessEqual(float(m.group(1)) + float(m.group(2)), 2.0)
+        self.assertIn("setTimeout(function () { finish(false); }, 2100)", self.frontend())
+
+    def test_intro_setting_saved_and_applied_before_paint(self):
+        page = self.frontend()
+        for needle in ('data-intro-choice="on"', 'data-intro-choice="off"', "Intro animation",
+                       'localStorage.setItem("tutor.intro", value)',
+                       'html[data-intro="off"] .intro-splash { display: none; }'):
+            self.assertIn(needle, page)
+
+    def test_only_transform_and_opacity_are_animated(self):
+        css = re.sub(r"/\*.*?\*/", "", self.css(), flags=re.S)
+        allowed = {"opacity", "transform", "stroke-dashoffset"}
+        for name, body in re.findall(r"@keyframes ([\w-]+)\s*\{((?:[^{}]*\{[^{}]*\})*)[^{}]*\}", css):
+            for prop in re.findall(r"([\w-]+)\s*:", body):
+                with self.subTest(keyframes=name, prop=prop):
+                    self.assertIn(prop, allowed)
+
+    def test_everything_skipped_under_reduced_motion(self):
+        css = self.css()
+        block = css[css.index("@media (prefers-reduced-motion: reduce)"):]
+        for needle in (".intro-splash, .celebrate { display: none; }", ".msg", ".dots span",
+                       ".step.current", ".solved-check path", ".xfade", ".banner",
+                       ".step::after", ".btn:active:not(:disabled)"):
+            self.assertIn(needle, block)
+        page = self.frontend()
+        self.assertIn('matchMedia("(prefers-reduced-motion: reduce)")', page)
+        self.assertIn('if (state.audience !== "junior" || !motionOK()) return;', page)
+
+    def test_confetti_is_small_and_removed(self):
+        page = self.frontend()
+        self.assertIn("for (var i = 0; i < 40; i++)", page)
+        self.assertIn("setTimeout(function () { layer.remove(); }, 2000)", page)
+        self.assertIn('"You did it! 🎉"', page)
+        self.assertNotIn("<canvas", page)
+        self.assertNotIn("requestAnimationFrame", page)
+
+    def test_error_toast_hides_after_six_seconds(self):
+        page = self.frontend()
+        self.assertIn('<div id="banner" class="banner" role="alert" hidden></div>', page)
+        self.assertIn("bannerTimer = setTimeout(hideBanner, 6000)", page)
+
+    def test_thinking_dots_keep_words_for_screen_readers(self):
+        page = self.frontend()
+        self.assertIn('dots.setAttribute("aria-hidden", "true")', page)
+        self.assertIn('said.className = "sr-only"', page)
+        self.assertIn('id="solved-check" class="solved-check" aria-hidden="true" hidden', page)
