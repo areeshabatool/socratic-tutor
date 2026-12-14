@@ -1998,6 +1998,60 @@
   }
 
   // ---------- wiring
+  // ---------- install as an app (PWA): the service worker caches only the app shell
+  var installPrompt = null;
+
+  function isStandalone() {
+    return (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) ||
+      navigator.standalone === true;
+  }
+
+  function isIos() {
+    var ua = navigator.userAgent || "";
+    // iPadOS reports itself as a Mac, but with touch
+    return /iphone|ipad|ipod/i.test(ua) || (/macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
+  }
+
+  function renderInstall() {
+    var canPrompt = !!installPrompt && !isStandalone();
+    var iosTip = !canPrompt && isIos() && !isStandalone();
+    $("install-btn").hidden = !canPrompt;
+    $("install-settings-btn").hidden = !canPrompt;
+    $("install-ios").hidden = !iosTip;
+    $("install-section").hidden = !(canPrompt || iosTip);
+  }
+
+  function installApp() {
+    if (!installPrompt) return;
+    var prompt = installPrompt;
+    installPrompt = null;  // the browser allows each prompt only once
+    renderInstall();
+    prompt.prompt();
+    if (prompt.userChoice) prompt.userChoice.catch(function () { return null; });
+  }
+
+  function initInstall() {
+    window.addEventListener("beforeinstallprompt", function (evt) {
+      evt.preventDefault();  // show our own button instead of the browser's mini bar
+      installPrompt = evt;
+      renderInstall();
+    });
+    window.addEventListener("appinstalled", function () {
+      installPrompt = null;
+      renderInstall();
+    });
+    $("install-btn").addEventListener("click", installApp);
+    $("install-settings-btn").addEventListener("click", installApp);
+    renderInstall();
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", function () {
+        navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function () {
+          return null;  // no offline page then; the app works the same
+        });
+      });
+    }
+  }
+
   function onEach(selector, handler) {
     var els = document.querySelectorAll(selector);
     for (var i = 0; i < els.length; i++) els[i].addEventListener("click", handler);
@@ -2054,6 +2108,7 @@
   initQuotes();
   initTts();
   initMic();
+  initInstall();
   setAudience(document.body.getAttribute("data-audience"));
   setMode("socratic");
   checkHealth();

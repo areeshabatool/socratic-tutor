@@ -4,7 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#B8A9E8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1C1A26" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Tutor">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <title>Socratic Tutor</title>
+<link rel="manifest" href="{{ url_for('static', filename='manifest.webmanifest') }}">
+<link rel="icon" type="image/png" sizes="32x32" href="{{ url_for('static', filename='icons/favicon-32.png') }}">
+<link rel="apple-touch-icon" sizes="180x180" href="{{ url_for('static', filename='icons/apple-touch-icon.png') }}">
 <script>
   // Apply the saved display settings before the first paint, so the page never flashes the
   // wrong theme or a splash that was switched off. Only these UI preferences are ever saved.
@@ -67,6 +76,7 @@
       <button id="timer-pill" class="timer-pill" type="button" data-stage="focus" aria-controls="focus-timer" hidden>25:00</button>
       <button id="sw-pill" class="timer-pill sw-pill" type="button" aria-controls="focus-timer" hidden>00:00</button>
       <button id="focus-btn" class="btn btn-ghost" type="button" aria-expanded="false" aria-controls="focus-timer"><span aria-hidden="true">⏱</span> Focus</button>
+      <button id="install-btn" class="btn btn-ghost" type="button" hidden><span aria-hidden="true">📲</span> Install app</button>
       <div class="settings">
         <button id="settings-btn" class="btn btn-ghost" type="button" aria-expanded="false" aria-controls="settings-panel"><span aria-hidden="true">⚙</span> Settings</button>
         <div id="settings-panel" class="settings-panel" role="dialog" aria-labelledby="settings-title" hidden>
@@ -96,6 +106,11 @@
           <div id="intro-select" class="segmented compact" role="group" aria-labelledby="intro-label">
             <button type="button" data-intro-choice="on" aria-pressed="true">On</button>
             <button type="button" data-intro-choice="off" aria-pressed="false">Off</button>
+          </div>
+          <div id="install-section" class="install-section" hidden>
+            <span class="field-label">Install the app</span>
+            <button id="install-settings-btn" class="btn btn-secondary" type="button" hidden><span aria-hidden="true">📲</span> Install app</button>
+            <p id="install-ios" class="hint" hidden>On iPhone or iPad: open this page in Safari, tap Share <span aria-hidden="true">⬆</span>, then <strong>Add to Home Screen</strong>.</p>
           </div>
         </div>
       </div>

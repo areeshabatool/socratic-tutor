@@ -2876,3 +2876,94 @@ class PrivacyPageTests(TutorTestCase):
 
     def test_footer_links_privacy(self):
         self.assertRegex(self.frontend(), r'<footer class="site-footer">\s*<a href="/privacy">Privacy</a>')
+
+
+# ---------------------------------------------------------------- installable app (PWA)
+
+class PwaTests(TutorTestCase):
+    def get(self, path):
+        res = self.client.get(path)
+        data = res.get_data()
+        res.close()
+        return res, data.decode("utf-8", errors="replace")
+
+    def test_manifest_is_valid_json_with_required_fields(self):
+        res, body = self.get("/static/manifest.webmanifest")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.mimetype, "application/manifest+json")
+        manifest = json.loads(body)
+        self.assertEqual(manifest["name"], "Socratic Tutor")
+        self.assertTrue(manifest["short_name"])
+        self.assertEqual(manifest["start_url"], "/")
+        self.assertEqual(manifest["scope"], "/")
+        self.assertEqual(manifest["display"], "standalone")
+        self.assertRegex(manifest["theme_color"], r"^#[0-9A-Fa-f]{6}$")
+        self.assertRegex(manifest["background_color"], r"^#[0-9A-Fa-f]{6}$")
+        sizes = {(i["sizes"], i.get("purpose", "any")) for i in manifest["icons"]}
+        self.assertLessEqual({("192x192", "any"), ("512x512", "any"), ("512x512", "maskable")}, sizes)
+        for icon in manifest["icons"]:
+            self.assertFalse(re.match(r"(https?:)?//", icon["src"]))  # nothing from outside
+            res, _ = self.get(icon["src"])
+            self.assertEqual(res.status_code, 200, icon["src"])
+            self.assertEqual(res.mimetype, "image/png")
+
+    def test_icons_are_pngs_of_the_right_size(self):
+        icons = pathlib.Path(app.app.static_folder) / "icons"
+        for name, size in (("icon-192.png", 192), ("icon-512.png", 512),
+                           ("icon-maskable-512.png", 512), ("apple-touch-icon.png", 180)):
+            data = (icons / name).read_bytes()
+            self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n", name)
+            width, height = int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+            self.assertEqual((width, height), (size, size), name)
+
+    def test_service_worker_served_from_root_as_javascript(self):
+        res, body = self.get("/sw.js")
+        self.assertEqual(res.status_code, 200)
+        self.assertIn(res.mimetype, ("application/javascript", "text/javascript"))
+        self.assertEqual(res.headers["Service-Worker-Allowed"], "/")
+        self.assertIn("no-cache", res.headers["Cache-Control"])
+        self.assertIn('var CACHE = "tutor-shell-" + CACHE_VERSION;', body)
+        self.assertIn("caches.delete(key)", body)  # old versions are removed on update
+
+    def test_service_worker_never_caches_the_api(self):
+        _, body = self.get("/sw.js")
+        self.assertIn('if (url.pathname.indexOf("/api/") === 0) return;', body)
+        self.assertIn('if (req.method !== "GET") return;', body)
+        shell = re.search(r"var SHELL = \[(.*?)\];", body, re.S).group(1)
+        self.assertNotIn("/api/", shell)
+        for path in re.findall(r'"(/[^"]*)"', shell):
+            res, _ = self.get(path)
+            self.assertEqual(res.status_code, 200, path)  # cache.addAll fails on any miss
+        # the api check comes before any caching
+        self.assertLess(body.index('"/api/"'), body.index("event.respondWith"))
+        self.assertNotRegex(body, r"(https?:)?//[a-z]")
+
+    def test_offline_page(self):
+        res, body = self.get("/offline")
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("You're offline.", body)
+        self.assertIn("The tutor needs internet to think.", body)
+        self.assertNotRegex(body, r"(src=|href=|url\()\W?(https?:)?//")
+        self.assertNotIn("innerHTML", body)
+        _, sw = self.get("/sw.js")
+        self.assertIn('var OFFLINE_URL = "/offline";', sw)
+        self.assertIn("return caches.match(OFFLINE_URL);", sw)
+
+    def test_page_links_manifest_icons_and_registers_worker(self):
+        page = self.frontend()
+        for needle in ('<link rel="manifest" href="/static/manifest.webmanifest">',
+                       '<link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png">',
+                       '<meta name="theme-color" content="#B8A9E8" media="(prefers-color-scheme: light)">',
+                       '<meta name="theme-color" content="#1C1A26" media="(prefers-color-scheme: dark)">',
+                       'navigator.serviceWorker.register("/sw.js", { scope: "/" })'):
+            self.assertIn(needle, page)
+
+    def test_install_button_only_when_browser_offers_it(self):
+        page = self.frontend()
+        self.assertRegex(page, r'<button id="install-btn"[^>]*hidden>')
+        self.assertIn('window.addEventListener("beforeinstallprompt"', page)
+        self.assertIn("evt.preventDefault();", page)
+        self.assertIn('window.addEventListener("appinstalled"', page)
+        self.assertIn('$("install-btn").hidden = !canPrompt;', page)
+        self.assertIn("Add to Home Screen", page)
+        self.assertRegex(page, r'<p id="install-ios" class="hint" hidden>')

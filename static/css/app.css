@@ -257,6 +257,8 @@ h1, h2, h3, p { margin: 0; }
 .privacy ul { padding-left: var(--s3); margin: var(--s1) 0 0; }
 .privacy li + li { margin-top: var(--s1); }
 .privacy .mode { margin-top: var(--s3); color: var(--muted); font-size: var(--fs-sm); }
+.offline { text-align: center; padding-top: var(--s6); }
+.offline-owl { display: block; margin: 0 auto var(--s2); }
 
 /* ================================================================ controls */
 button, input, textarea, select { font: inherit; color: inherit; }
@@ -375,6 +377,8 @@ label, .field-label {
 }
 .settings-head { display: flex; align-items: center; gap: var(--s1); }
 .settings-panel .segmented.compact { max-width: none; }
+.install-section { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s1); }
+.install-section .hint { margin: 0; }
 .accent-dots { display: flex; gap: 12px; flex-wrap: wrap; }
 .accent-dot {
   display: inline-grid; place-items: center; width: 40px; height: 40px; padding: 0;

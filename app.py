@@ -7,11 +7,12 @@ Runs the same code offline on a laptop (python app.py, Ollama + local Whisper) a
 """
 import hmac
 import io
+import mimetypes
 import secrets
 import threading
 from collections import OrderedDict
 
-from flask import Flask, Request, jsonify, render_template, request
+from flask import Flask, Request, jsonify, render_template, request, send_from_directory
 from flask.sessions import SecureCookieSessionInterface
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -63,6 +64,9 @@ class TutorSessionInterface(SecureCookieSessionInterface):
     def get_cookie_secure(self, app):
         return not is_local_host(request.host)
 
+
+# Windows and some servers don't know .webmanifest: browsers want this type for the PWA manifest.
+mimetypes.add_type("application/manifest+json", ".webmanifest")
 
 app = Flask(__name__)
 app.request_class = InMemoryRequest
@@ -134,6 +138,23 @@ def index():
 def privacy():
     return render_template("privacy.html", online=config.llm_provider() == config.GROQ,
                            voice_online=config.stt_provider() == config.GROQ)
+
+
+@app.get("/offline")
+def offline():
+    """Shown by the service worker when there is no internet (it caches this page)."""
+    return render_template("offline.html")
+
+
+@app.get("/sw.js")
+def service_worker():
+    """The service worker lives at the site root so it controls every page (scope "/").
+    no-cache: browsers always check for a new version, so updates arrive."""
+    res = send_from_directory(app.static_folder, "sw.js", mimetype="application/javascript",
+                              max_age=0)
+    res.headers["Cache-Control"] = "no-cache"
+    res.headers["Service-Worker-Allowed"] = "/"
+    return res
 
 
 @app.get("/api/health")

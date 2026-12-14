@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en" data-theme="system" data-accent="lavender" data-text-size="normal">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#B8A9E8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1C1A26" media="(prefers-color-scheme: dark)">
+<title>Offline · Socratic Tutor</title>
+<script>
+  // Same display settings as the tutor page (UI preferences only).
+  (function () {
+    var root = document.documentElement;
+    var theme = "", accent = "", size = "";
+    try {
+      theme = localStorage.getItem("tutor.theme") || "";
+      accent = localStorage.getItem("tutor.accent") || "";
+      size = localStorage.getItem("tutor.textSize") || "";
+    } catch (e) { /* saving is blocked: keep the defaults */ }
+    root.setAttribute("data-theme", /^(light|dark|system)$/.test(theme) ? theme : "system");
+    root.setAttribute("data-accent", /^(lavender|mint|peach|sky)$/.test(accent) ? accent : "lavender");
+    root.setAttribute("data-text-size", size === "large" ? "large" : "normal");
+  })();
+</script>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+<link rel="icon" type="image/png" sizes="32x32" href="{{ url_for('static', filename='icons/favicon-32.png') }}">
+</head>
+<body data-audience="senior">
+<main class="privacy offline">
+  <img class="offline-owl" src="{{ url_for('static', filename='icons/icon-192.png') }}" width="96" height="96" alt="">
+  <h1>You're offline.</h1>
+  <p>The tutor needs internet to think. Check your Wi-Fi or mobile data, then try again.</p>
+  <p class="mode"><a href="{{ url_for('index') }}">↻ Try again</a></p>
+</main>
+</body>
+</html>
