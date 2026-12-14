@@ -2,17 +2,22 @@
 
 Stage/step progression lives here and is fully deterministic; the model never decides it.
 Sessions are kept server-side only (never in Flask's cookie session).
+Runs the same code offline on a laptop (python app.py, Ollama + local Whisper) and online
+(gunicorn behind Render's proxy, Groq): see config.py for the settings.
 """
 import hmac
 import io
-import os
 import secrets
 import threading
 from collections import OrderedDict
 
 from flask import Flask, Request, jsonify, render_template, request
+from flask.sessions import SecureCookieSessionInterface
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
+from werkzeug.middleware.proxy_fix import ProxyFix
 
+import config
+import quota
 import speech
 import tutor_ai
 
@@ -23,6 +28,10 @@ MAX_HISTORY = 50
 MAX_PIN_FAILURES = 5
 MODES = {"socratic": tutor_ai.SOCRATIC_STAGES, "memorize": tutor_ai.MEMORIZE_STEPS}
 UNAVAILABLE_FALLBACK = "The tutor model is not reachable. Start Ollama with: ollama serve"
+TOO_FAST = ("You're sending messages very fast. Take a short break and try again "
+            "in a few minutes.")
+PIN_LOCKED = "Too many wrong PIN attempts from this device. Please try again in an hour."
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1", "[::1]")
 
 MAX_UPLOAD_BYTES = speech.MAX_AUDIO_BYTES + 64 * 1024  # the audio plus the multipart fields
 
@@ -37,9 +46,37 @@ class InMemoryRequest(Request):
         return io.BytesIO()
 
 
+def is_local_host(host) -> bool:
+    """True for a request to this laptop (http://127.0.0.1:5000), False for a public site."""
+    host = (host or "").strip().lower()
+    if host.startswith("["):
+        host = host.split("]", 1)[0] + "]"
+    else:
+        host = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    return host in LOCAL_HOSTS
+
+
+class TutorSessionInterface(SecureCookieSessionInterface):
+    """Cookies are Secure (HTTPS only) everywhere except on localhost. The app stores
+    nothing in cookies today; this keeps any future cookie safe by default."""
+
+    def get_cookie_secure(self, app):
+        return not is_local_host(request.host)
+
+
 app = Flask(__name__)
 app.request_class = InMemoryRequest
-app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
+app.session_interface = TutorSessionInterface()
+# Render's proxy adds one X-Forwarded-For hop: use it, so limits apply to the real client IP.
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
+app.config.update(
+    MAX_CONTENT_LENGTH=256 * 1024,
+    SECRET_KEY=config.secret_key(),
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    DEBUG=False,  # never on: the debugger would let anyone run code on the server
+)
+app.debug = False
 
 _sessions = OrderedDict()
 _lock = threading.Lock()
@@ -64,6 +101,25 @@ def _text(data, key):
     return value.strip() if isinstance(value, str) else ""
 
 
+def _client_ip():
+    return request.remote_addr or "unknown"
+
+
+def _too_many(limiter, message):
+    res = jsonify({"error": message})
+    res.status_code = 429
+    res.headers["Retry-After"] = str(limiter.retry_after(_client_ip()))
+    return res
+
+
+def _unavailable(exc, secret=None):
+    """Error response for a TutorUnavailable: 429 when the tutor is resting, else 503."""
+    msg = tutor_ai.unavailable_message(exc)
+    if secret and tutor_ai.leaks_answer(msg, secret, tutor_ai.ROMAN_URDU):  # provider text is never trusted
+        msg = UNAVAILABLE_FALLBACK
+    return _error(msg, tutor_ai.unavailable_status(exc))
+
+
 def _get_session(sid):
     """Caller must hold _lock."""
     return _sessions.get(sid) if isinstance(sid, str) else None
@@ -74,11 +130,19 @@ def index():
     return render_template("index.html")
 
 
+@app.get("/privacy")
+def privacy():
+    return render_template("privacy.html", online=config.llm_provider() == config.GROQ,
+                           voice_online=config.stt_provider() == config.GROQ)
+
+
 @app.get("/api/health")
 def health():
+    """Never calls Groq (it would use up quota); Ollama is probed only when it is in use."""
     return jsonify({
         "ok": True,
         "mock_mode": tutor_ai.mock_mode(),
+        "provider": config.llm_provider(),
         "model": tutor_ai.model_name(),
         "ollama": tutor_ai.ollama_status(),
     })
@@ -181,6 +245,9 @@ def chat():
         problem, material = session["problem"], session["material"]
         secret = session["secret_answer"]
 
+    if not quota.chat_limiter.hit(_client_ip()):
+        return _too_many(quota.chat_limiter, TOO_FAST)
+
     stages = MODES[mode]
     max_stage = max(stages)
     solved_now = False
@@ -197,10 +264,7 @@ def chat():
                                              audience)
         reply, blocked = result["reply"], bool(result["blocked"])
     except tutor_ai.TutorUnavailable as exc:
-        msg = tutor_ai.unavailable_message(exc)
-        if secret and tutor_ai.leaks_answer(msg, secret, tutor_ai.ROMAN_URDU):  # Ollama's text is never trusted
-            msg = UNAVAILABLE_FALLBACK
-        return _error(msg, 503)  # stage is NOT advanced
+        return _unavailable(exc, secret)  # stage is NOT advanced
 
     with _lock:
         session["stage"] = min(stage + 1, max_stage)
@@ -239,12 +303,14 @@ def visualize():
             return _error("Visual Story is only available in Understand & Memorize mode", 400)
         material, language = session["material"], session["language"]
 
+    if not quota.extra_limiter.hit(_client_ip()):
+        return _too_many(quota.extra_limiter, TOO_FAST)
     try:
         scenes = tutor_ai.visual_story(material, language)
     except tutor_ai.StoryInvalid:
         return _error(STORY_FAILED, 502)
     except tutor_ai.TutorUnavailable as exc:
-        return _error(tutor_ai.unavailable_message(exc), 503)  # no secret in memorize sessions
+        return _unavailable(exc)  # no secret in memorize sessions
     return jsonify({"scenes": scenes})
 
 
@@ -253,7 +319,7 @@ AUDIO_TOO_LARGE = f"The recording must be at most {speech.MAX_AUDIO_BYTES // (10
 
 @app.post("/api/transcribe")
 def transcribe():
-    """Speech to text with local Whisper. Multipart: audio (file) + session_id.
+    """Speech to text (STT_PROVIDER: local Whisper or Groq). Multipart: audio (file) + session_id.
     The audio is read into memory only; it is never saved and never logged."""
     request.max_content_length = MAX_UPLOAD_BYTES
     try:
@@ -273,12 +339,14 @@ def transcribe():
         return _error("audio is empty", 400)
     if len(audio) > speech.MAX_AUDIO_BYTES:
         return _error(AUDIO_TOO_LARGE, 400)
+    if not quota.extra_limiter.hit(_client_ip()):
+        return _too_many(quota.extra_limiter, TOO_FAST)
     try:
-        text = speech.transcribe(audio, language)
+        text = speech.transcribe(audio, language, upload.filename or "voice.webm")
     except speech.AudioInvalid as exc:
         return _error(str(exc), 400)
     except speech.SpeechUnavailable as exc:
-        return _error(str(exc), 503)
+        return _error(str(exc), exc.status)
     return jsonify({"text": text})
 
 
@@ -289,15 +357,18 @@ def reveal():
         session = _get_session(data.get("session_id"))
         if session is None:
             return _error("unknown session", 404)
-        pin_expected = os.environ.get("TUTOR_PIN", "")
+        pin_expected = config.tutor_pin()
         if not pin_expected:
             return _error("Tutor PIN not configured", 403)
         if session["failed_pin_attempts"] >= MAX_PIN_FAILURES:
             return _error("Too many wrong PIN attempts for this session", 429)
+        if quota.pin_limiter.blocked(_client_ip()):  # 5 wrong PINs per IP per hour
+            return _too_many(quota.pin_limiter, PIN_LOCKED)
         pin = data.get("pin")
         pin = pin if isinstance(pin, str) else ""
         if not hmac.compare_digest(pin.encode("utf-8"), pin_expected.encode("utf-8")):
             session["failed_pin_attempts"] += 1
+            quota.pin_limiter.hit(_client_ip())
             return _error("Wrong PIN", 403)
         if session["secret_answer"] is None or session["auto_secret"]:
             return _error("No answer was stored for this session", 404)
@@ -305,8 +376,9 @@ def reveal():
 
 
 def start_warm_up():
-    """Start loading the model in a background thread; None in mock mode (no network)."""
-    if tutor_ai.mock_mode():
+    """Start loading the Ollama model in a background thread; None in mock mode (no network)
+    or with Groq (nothing to load)."""
+    if tutor_ai.mock_mode() or config.llm_provider() != config.OLLAMA:
         return None
     thread = threading.Thread(target=tutor_ai.warm_up, name="ollama-warm-up", daemon=True)
     thread.start()
@@ -314,5 +386,8 @@ def start_warm_up():
 
 
 if __name__ == "__main__":
+    # Local run on the laptop. Online, gunicorn imports app:app instead (see render.yaml).
+    config.load_env_file()
+    app.config["SECRET_KEY"] = config.secret_key()  # .env may have set it
     start_warm_up()
     app.run(host="127.0.0.1", port=5000, debug=False)

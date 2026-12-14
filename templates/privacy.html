@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en" data-theme="system" data-accent="lavender" data-text-size="normal">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Privacy · Socratic Tutor</title>
+<script>
+  // Same display settings as the tutor page (UI preferences only).
+  (function () {
+    var root = document.documentElement;
+    var theme = "", accent = "", size = "";
+    try {
+      theme = localStorage.getItem("tutor.theme") || "";
+      accent = localStorage.getItem("tutor.accent") || "";
+      size = localStorage.getItem("tutor.textSize") || "";
+    } catch (e) { /* saving is blocked: keep the defaults */ }
+    root.setAttribute("data-theme", /^(light|dark|system)$/.test(theme) ? theme : "system");
+    root.setAttribute("data-accent", /^(lavender|mint|peach|sky)$/.test(accent) ? accent : "lavender");
+    root.setAttribute("data-text-size", size === "large" ? "large" : "normal");
+  })();
+</script>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+</head>
+<body data-audience="senior">
+<main class="privacy">
+  <h1>Privacy</h1>
+  <p>Socratic Tutor is made for school students. It is built to know as little about you as possible.</p>
+
+  <h2>What we store</h2>
+  <ul>
+    <li><strong>Nothing about guests.</strong> There are no accounts, no sign-in, no database, no tracking and no analytics.</li>
+    <li>While you study, your problem or study material and your chat are kept in the server's memory for your session only, so the tutor can follow the conversation. They are never written to disk and disappear when the server restarts (older sessions are dropped sooner).</li>
+    <li>Display settings (theme, colour, text size, focus timer, quote order) are saved in this browser only and are never sent to the server.</li>
+    <li>To protect the free AI allowance, the server counts requests per IP address in memory for up to one hour, and how many AI requests were made today. These counts hold no messages and are never saved or shared.</li>
+    <li>Voice recordings are turned into text in memory and are never saved.</li>
+  </ul>
+
+  <h2>Who processes your messages</h2>
+  <ul>
+    <li><strong>Online:</strong> when this app runs as a website, your tutor messages (with the problem or study material) are processed by <strong>Groq</strong>, an AI service, to write the tutor's replies. If online voice input is on, your recording is also sent to Groq to turn it into text.</li>
+    <li><strong>Offline:</strong> when the app runs on a laptop, everything stays on that laptop (Ollama and local speech recognition).</li>
+  </ul>
+
+  <h2>Never sent to the AI</h2>
+  <ul>
+    <li>The <strong>secret answer</strong> a tutor or parent types in is never sent to any AI. The app checks answers with its own code.</li>
+    <li>The <strong>tutor PIN</strong> is never sent to any AI and is never stored in the browser.</li>
+  </ul>
+
+  <p class="mode">This copy is running in <strong>{{ "online (Groq)" if online else "offline (on this computer)" }}</strong> mode for tutor replies, and voice input is <strong>{{ "online (Groq)" if voice_online else "on this computer" }}</strong>.</p>
+  <p class="mode"><a href="{{ url_for('index') }}">← Back to the tutor</a></p>
+</main>
+</body>
+</html>

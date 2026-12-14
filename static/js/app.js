@@ -247,8 +247,9 @@
     api("GET", "/api/health").then(function (res) {
       var d = res.data;
       if (!res.ok) { setStatus("bad", "Ollama offline"); return; }
-      if (d.ollama === "up") setStatus("ok", (d.model || "Model") + " ready");
-      else if (d.ollama === "skipped") setStatus("warn", "Mock mode");
+      if (d.mock_mode) setStatus("warn", "Mock mode");
+      else if (d.provider === "groq") setStatus("ok", "Online tutor ready");
+      else if (d.ollama === "up") setStatus("ok", (d.model || "Model") + " ready");
       else setStatus("bad", "Ollama offline");
     }).catch(function () { setStatus("bad", "Ollama offline"); });
   }
@@ -1110,7 +1111,9 @@
       $("pin").value = "";
       var text;
       if (res.status === 429) {
-        text = "Locked: too many wrong PIN attempts for this session. Start a new session to try again.";
+        text = res.data.error === "Too many wrong PIN attempts for this session"
+          ? "Locked: too many wrong PIN attempts for this session. Start a new session to try again."
+          : errorText(res, "Locked: too many wrong PIN attempts. Please try again later.");
       } else if (res.status === 403) {
         text = res.data.error === "Tutor PIN not configured"
           ? "No tutor PIN is configured. Set TUTOR_PIN before starting the app."

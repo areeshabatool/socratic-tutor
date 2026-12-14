@@ -1,12 +1,12 @@
 """Model access, prompts and the answer-leak guard for the Socratic tutor.
 
-All network access lives here: call_model() (chat) and ollama_status() (health probe).
-Configuration is read from the environment at call time, never at import time.
+Chat network access lives here: call_model() (Ollama or Groq, chosen by LLM_PROVIDER) and
+ollama_status() (health probe). Configuration comes from config.py at call time, never at
+import time.
 """
 import ast
 import json
 import logging
-import os
 import re
 import unicodedata
 from decimal import Decimal
@@ -15,8 +15,12 @@ from urllib.parse import urlsplit
 
 import requests
 
-DEFAULT_OLLAMA_URL = "http://localhost:11434/api/chat"
-DEFAULT_MODEL = "llama3.2"
+import config
+import quota
+
+DEFAULT_OLLAMA_URL = config.DEFAULT_OLLAMA_URL
+DEFAULT_MODEL = config.DEFAULT_OLLAMA_MODEL
+GROQ_REASONING_TOKENS = 1024  # gpt-oss thinks before answering; those tokens count too
 HISTORY_LIMIT = 10
 KEEP_ALIVE = "30m"   # keep the model loaded between messages (slow CPU-only laptops)
 NUM_PREDICT = 300    # cap reply length in tokens
@@ -33,24 +37,44 @@ ERROR_TEXT_LIMIT = 300
 class TutorUnavailable(Exception):
     """The language model could not be reached or answered with an error.
 
-    reason is one of NOT_RUNNING, LOADING, MODEL_MISSING, OLLAMA_ERROR; detail is
-    Ollama's own error text (OLLAMA_ERROR only).
+    reason is one of NOT_RUNNING, LOADING, MODEL_MISSING, OLLAMA_ERROR (any error answer
+    from the provider), NOT_CONFIGURED (GROQ_API_KEY missing or rejected) or RESTING (today's
+    AI_DAILY_LIMIT is used up, or Groq answered 429); detail is the provider's own error text
+    (OLLAMA_ERROR only). provider is the LLM_PROVIDER that raised it.
     """
     NOT_RUNNING = "not_running"
     LOADING = "loading"
     MODEL_MISSING = "model_missing"
     OLLAMA_ERROR = "ollama_error"
+    PROVIDER_ERROR = OLLAMA_ERROR
+    NOT_CONFIGURED = "not_configured"
+    RESTING = "resting"
 
-    def __init__(self, detail="", reason=NOT_RUNNING, status=None):
+    def __init__(self, detail="", reason=NOT_RUNNING, status=None, provider=None):
         super().__init__(detail or reason)
         self.reason = reason
         self.detail = detail
         self.status = status
+        self.provider = provider or config.llm_provider()
+
+
+RESTING_MESSAGE = "The tutor is resting for today, come back tomorrow. 🌙"
+GROQ_KEY_MISSING = ("The online tutor isn't set up yet: GROQ_API_KEY is missing. "
+                    "Set it in the environment (see .env.example) and restart the app.")
+
+
+def unavailable_status(exc: "TutorUnavailable") -> int:
+    """HTTP status for a TutorUnavailable: 429 when the tutor is resting, else 503."""
+    return 429 if exc.reason == TutorUnavailable.RESTING else 503
 
 
 def unavailable_message(exc: "TutorUnavailable") -> str:
-    """Plain-language explanation of a TutorUnavailable, for the 503 response."""
-    model = model_name()
+    """Plain-language explanation of a TutorUnavailable, for the 503/429 response."""
+    if exc.reason == TutorUnavailable.RESTING:
+        return RESTING_MESSAGE
+    if exc.provider == config.GROQ:
+        return _groq_unavailable_message(exc)
+    model = config.ollama_model()
     if exc.reason == TutorUnavailable.LOADING:
         return (f"The model ({model}) is still loading or too slow to answer "
                 f"(no reply within {MODEL_TIMEOUT[1]} s). Wait a moment and send your message again.")
@@ -62,10 +86,31 @@ def unavailable_message(exc: "TutorUnavailable") -> str:
     return "Ollama isn't running (connection refused). Start Ollama with: ollama serve"
 
 
+def _groq_unavailable_message(exc):
+    model = config.groq_model()
+    if exc.reason == TutorUnavailable.NOT_CONFIGURED:
+        if exc.status:
+            return (f"The online AI service (Groq) rejected GROQ_API_KEY (HTTP {exc.status}). "
+                    "Check the key and restart the app.")
+        return GROQ_KEY_MISSING
+    if exc.reason == TutorUnavailable.LOADING:
+        return ("The online AI service (Groq) took too long to answer. "
+                "Wait a moment and send your message again.")
+    if exc.reason == TutorUnavailable.MODEL_MISSING:
+        return f"The model {model} is not available on Groq. Check GROQ_MODEL."
+    if exc.reason == TutorUnavailable.OLLAMA_ERROR:
+        code = f" (HTTP {exc.status})" if exc.status else ""
+        return f"The online AI service (Groq) returned an error{code}: {exc.detail or 'no details given'}"
+    return ("Couldn't reach the online AI service (Groq). "
+            "Check the internet connection and try again.")
+
+
 def _error_text(res) -> str:
     try:
         data = res.json()
         text = data.get("error") if isinstance(data, dict) else None
+        if isinstance(text, dict):  # OpenAI-style (Groq): {"error": {"message": ...}}
+            text = text.get("message")
     except ValueError:
         text = None
     if not isinstance(text, str) or not text.strip():
@@ -74,18 +119,19 @@ def _error_text(res) -> str:
     return text[:ERROR_TEXT_LIMIT]
 
 
-# ---------------------------------------------------------------- config
+# ---------------------------------------------------------------- config (see config.py)
 
 def ollama_url() -> str:
-    return os.environ.get("OLLAMA_URL", "").strip() or DEFAULT_OLLAMA_URL
+    return config.ollama_url()
 
 
 def model_name() -> str:
-    return os.environ.get("OLLAMA_MODEL", "").strip() or DEFAULT_MODEL
+    """The chat model in use: GROQ_MODEL online, OLLAMA_MODEL locally."""
+    return config.groq_model() if config.llm_provider() == config.GROQ else config.ollama_model()
 
 
 def mock_mode() -> bool:
-    return os.environ.get("MOCK_MODE", "").strip().lower() in ("1", "true", "yes", "on")
+    return config.mock_mode()
 
 
 # ---------------------------------------------------------------- stages
@@ -274,13 +320,85 @@ def _mock_reply(messages, fmt=None) -> str:
 
 
 def call_model(messages, fmt=None, num_predict=NUM_PREDICT) -> str:
-    """Send chat messages to Ollama and return the reply text.
+    """Send chat messages to the LLM_PROVIDER (Ollama or Groq) and return the reply text.
 
-    fmt, if given, is a JSON schema passed as Ollama's "format" option (structured output).
+    fmt, if given, is a JSON schema: Ollama gets it as its "format" option (structured
+    output); Groq gets JSON response mode. Either way the caller validates the JSON in code.
     The ONLY function that sends chat requests. In mock mode it makes no network call.
+    Every real request counts towards AI_DAILY_LIMIT; once it is used up the tutor rests
+    (TutorUnavailable RESTING) until tomorrow, without calling the provider.
     """
     if mock_mode():
         return _mock_reply(messages, fmt)
+    provider = config.llm_provider()
+    if provider == config.GROQ:
+        if not config.groq_api_key():  # checked before counting: no request is made
+            raise TutorUnavailable("GROQ_API_KEY missing", TutorUnavailable.NOT_CONFIGURED,
+                                   provider=provider)
+    if not quota.daily.take():
+        raise TutorUnavailable("daily limit reached", TutorUnavailable.RESTING, 429, provider)
+    if provider == config.GROQ:
+        return _call_groq(messages, fmt, num_predict)
+    return _call_ollama(messages, fmt, num_predict)
+
+
+def _post(url, provider, **kwargs):
+    """requests.post with transport errors turned into TutorUnavailable."""
+    try:
+        return requests.post(url, timeout=MODEL_TIMEOUT, **kwargs)
+    except requests.ConnectTimeout as exc:  # also a ConnectionError: could not connect at all
+        raise TutorUnavailable("connect timeout", TutorUnavailable.NOT_RUNNING,
+                               provider=provider) from exc
+    except requests.Timeout as exc:  # connected, but no reply in time: loading or too slow
+        raise TutorUnavailable("read timeout", TutorUnavailable.LOADING,
+                               provider=provider) from exc
+    except requests.ConnectionError as exc:
+        raise TutorUnavailable("connection refused", TutorUnavailable.NOT_RUNNING,
+                               provider=provider) from exc
+    except requests.RequestException as exc:
+        raise TutorUnavailable(type(exc).__name__, TutorUnavailable.OLLAMA_ERROR,
+                               provider=provider) from exc
+
+
+def _call_groq(messages, fmt, num_predict) -> str:
+    """Groq's OpenAI-compatible chat completions API."""
+    model = config.groq_model()
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": TEMPERATURE,
+        "max_completion_tokens": num_predict,
+        "stream": False,
+    }
+    if model.startswith("openai/gpt-oss"):  # a reasoning model: keep the thinking short
+        payload["reasoning_effort"] = "low"
+        payload["include_reasoning"] = False
+        payload["max_completion_tokens"] = num_predict + GROQ_REASONING_TOKENS
+    if fmt is not None:
+        payload["response_format"] = {"type": "json_object"}
+    headers = {"Authorization": f"Bearer {config.groq_api_key()}"}
+    res = _post(config.GROQ_CHAT_URL, config.GROQ, json=payload, headers=headers)
+    if res.status_code != 200:
+        text = _error_text(res)
+        if res.status_code == 429:  # Groq's own free-tier limit: same friendly rest message
+            raise TutorUnavailable(text, TutorUnavailable.RESTING, 429, config.GROQ)
+        if res.status_code in (401, 403):
+            raise TutorUnavailable(text, TutorUnavailable.NOT_CONFIGURED, res.status_code,
+                                   config.GROQ)
+        if res.status_code == 404:
+            raise TutorUnavailable(text, TutorUnavailable.MODEL_MISSING, 404, config.GROQ)
+        raise TutorUnavailable(text, TutorUnavailable.OLLAMA_ERROR, res.status_code, config.GROQ)
+    try:
+        content = res.json()["choices"][0]["message"]["content"]
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise TutorUnavailable("unexpected response format", TutorUnavailable.OLLAMA_ERROR,
+                               200, config.GROQ) from exc
+    if not isinstance(content, str) or not content.strip():
+        raise TutorUnavailable("empty reply", TutorUnavailable.OLLAMA_ERROR, 200, config.GROQ)
+    return content
+
+
+def _call_ollama(messages, fmt, num_predict) -> str:
     payload = {
         "model": model_name(),
         "messages": messages,
@@ -290,46 +408,38 @@ def call_model(messages, fmt=None, num_predict=NUM_PREDICT) -> str:
     }
     if fmt is not None:
         payload["format"] = fmt
-    try:
-        res = requests.post(ollama_url(), json=payload, timeout=MODEL_TIMEOUT)
-    except requests.ConnectTimeout as exc:  # also a ConnectionError: could not connect at all
-        raise TutorUnavailable("connect timeout", TutorUnavailable.NOT_RUNNING) from exc
-    except requests.Timeout as exc:  # connected, but no reply in time: loading or too slow
-        raise TutorUnavailable("read timeout", TutorUnavailable.LOADING) from exc
-    except requests.ConnectionError as exc:
-        raise TutorUnavailable("connection refused", TutorUnavailable.NOT_RUNNING) from exc
-    except requests.RequestException as exc:
-        raise TutorUnavailable(type(exc).__name__, TutorUnavailable.OLLAMA_ERROR) from exc
+    res = _post(ollama_url(), config.OLLAMA, json=payload)
     if res.status_code != 200:
         text = _error_text(res)
         if res.status_code == 404 and ("model" in text.lower() or not text):
-            raise TutorUnavailable(text, TutorUnavailable.MODEL_MISSING, 404)
-        raise TutorUnavailable(text, TutorUnavailable.OLLAMA_ERROR, res.status_code)
+            raise TutorUnavailable(text, TutorUnavailable.MODEL_MISSING, 404, config.OLLAMA)
+        raise TutorUnavailable(text, TutorUnavailable.OLLAMA_ERROR, res.status_code, config.OLLAMA)
     try:
         content = res.json()["message"]["content"]
     except (ValueError, KeyError, TypeError) as exc:
         raise TutorUnavailable("unexpected response format", TutorUnavailable.OLLAMA_ERROR,
-                               200) from exc
+                               200, config.OLLAMA) from exc
     return content if isinstance(content, str) else str(content)
 
 
 def warm_up() -> None:
-    """Load the model into memory ahead of the first student message. Never raises.
+    """Load the Ollama model into memory ahead of the first student message. Never raises.
 
-    An empty message list makes Ollama load the model without generating any text.
-    Does nothing in mock mode.
+    An empty message list makes Ollama load the model without generating any text. Not
+    counted towards AI_DAILY_LIMIT. Does nothing in mock mode or with Groq (always loaded).
     """
-    if mock_mode():
+    if mock_mode() or config.llm_provider() != config.OLLAMA:
         return
     try:
-        call_model([])
+        _call_ollama([], None, NUM_PREDICT)
     except Exception:  # best effort: a real chat request will report any problem
         pass
 
 
 def ollama_status() -> str:
-    """'skipped' in mock mode, otherwise 'up'/'down' from GET <base>/api/tags (2 s timeout)."""
-    if mock_mode():
+    """'skipped' in mock mode or with Groq (no network; Groq is never probed, to save its
+    quota), otherwise 'up'/'down' from GET <base>/api/tags (2 s timeout)."""
+    if mock_mode() or config.llm_provider() != config.OLLAMA:
         return "skipped"
     parts = urlsplit(ollama_url())
     try:
@@ -1221,7 +1331,8 @@ STORY_MAX_CAPTION_WORDS = 12
 STORY_MAX_EMOJI = 3
 STORY_NUM_PREDICT = 500  # up to 6 scenes of JSON need more tokens than a chat reply
 
-# Passed to Ollama as the "format" option, so the model must answer with this JSON shape.
+# Passed to Ollama as the "format" option, so the model must answer with this JSON shape
+# (Groq gets JSON response mode instead; the prompt describes the same shape).
 # The schema is only a hint to the model: story_error() checks every rule again in code.
 STORY_SCHEMA = {
     "type": "object",
@@ -1360,8 +1471,8 @@ def _parse_story(text):
 def visual_story(material: str, language=ENGLISH) -> list:
     """3-6 {emoji, caption} scenes that picture the study material.
 
-    Asks the model for JSON (Ollama "format" = STORY_SCHEMA) and checks it with
-    story_error(). An invalid story is retried once with a reminder (plus SCRIPT_REMINDER if
+    Asks the model for JSON (Ollama "format" = STORY_SCHEMA; Groq JSON response mode) and
+    checks it with story_error(). An invalid story is retried once with a reminder (plus SCRIPT_REMINDER if
     a caption used Urdu/Arabic script); if the retry is invalid too, raises StoryInvalid.
     """
     system = f"{STORY_BASE}\n\nStudy material:\n{material}" + _language_rule(language)

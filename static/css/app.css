@@ -244,6 +244,20 @@ h1, h2, h3, p { margin: 0; }
 .skip-link:focus { top: var(--s1); }
 #main:focus { outline: none; }
 
+/* ================================================================ footer + privacy page */
+.site-footer {
+  text-align: center; padding: var(--s2) var(--s2) var(--s4);
+  color: var(--muted); font-size: var(--fs-sm);
+}
+.site-footer a, .privacy a { color: var(--accent-ink); font-weight: 600; }
+.privacy { max-width: 70ch; margin: 0 auto; padding: var(--s4) var(--s2); }
+.privacy h1 { font-size: var(--fs-2xl); margin-bottom: var(--s2); }
+.privacy h2 { font-size: var(--fs-lg); margin: var(--s3) 0 var(--s1); }
+.privacy p, .privacy li { color: var(--text); }
+.privacy ul { padding-left: var(--s3); margin: var(--s1) 0 0; }
+.privacy li + li { margin-top: var(--s1); }
+.privacy .mode { margin-top: var(--s3); color: var(--muted); font-size: var(--fs-sm); }
+
 /* ================================================================ controls */
 button, input, textarea, select { font: inherit; color: inherit; }
 
