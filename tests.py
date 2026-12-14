@@ -1375,7 +1375,7 @@ class AudienceTests(TutorTestCase):
         self.assertEqual(page.count("localStorage"), len(calls))
         self.assertLessEqual({k for _, k in calls},
                              {"tutor.theme", "tutor.accent", "tutor.textSize", "tutor.timer",
-                              "tutor.intro"})
+                              "tutor.intro", "tutor.quotes"})
         self.assertNotRegex(page, r"(src=|href=|url\()\W?(https?:)?//")
 
 
@@ -1611,7 +1611,8 @@ class ThemeTests(TutorTestCase):
              ("bad", "bad-bg"), ("bad", "surface"), ("on-butter", "butter"),
              ("on-butter-soft", "butter-soft"), ("text", "butter-soft"), ("muted", "butter-soft"),
              ("on-stage-focus", "stage-focus"), ("on-stage-short", "stage-short"),
-             ("on-stage-long", "stage-long")]
+             ("on-stage-long", "stage-long"), ("on-lap-fast", "lap-fast"),
+             ("on-lap-slow", "lap-slow")]
     ACCENT_COLOURS = {"lavender": ("#B8A9E8", "#3B2F63"), "mint": ("#A8E6CF", "#0F5A43"),
                       "peach": ("#FFD1B8", "#7A3B1C"), "sky": ("#A7D8F5", "#0C447C")}
 
@@ -1761,7 +1762,7 @@ class ThemeTests(TutorTestCase):
         self.assertEqual(page.count("localStorage"), len(calls))
         self.assertEqual({k for _, _, k in calls},
                          {"tutor.theme", "tutor.accent", "tutor.textSize", "tutor.timer",
-                          "tutor.intro"})
+                          "tutor.intro", "tutor.quotes"})
         self.assertEqual({m for m, _, _ in calls}, {"get", "set"})
         self.assertNotIn("sessionStorage", page)
         # every call sits inside a try block
@@ -1939,3 +1940,126 @@ class AnimationTests(TutorTestCase):
         self.assertIn('dots.setAttribute("aria-hidden", "true")', page)
         self.assertIn('said.className = "sr-only"', page)
         self.assertIn('id="solved-check" class="solved-check" aria-hidden="true" hidden', page)
+
+
+# ---------------------------------------------------------------- stopwatch
+
+class StopwatchTests(TutorTestCase):
+    def test_tabs_markup(self):
+        page = self.frontend()
+        for needle in ('role="tablist"', 'id="tab-focus"', 'id="tab-stopwatch"',
+                       '>Focus timer</button>', '>Stopwatch</button>',
+                       '<div id="timer-panel" class="timer-panel" role="tabpanel"',
+                       '<div id="stopwatch" class="stopwatch" role="tabpanel"',
+                       'aria-controls="stopwatch"', 'aria-controls="timer-panel"'):
+            self.assertIn(needle, page)
+        self.assertIn('tabs[i].setAttribute("aria-selected", String(on))', page)
+
+    def test_display_controls_and_switch(self):
+        page = self.frontend()
+        for needle in ('id="sw-time"', 'role="timer"', ">00:00.0<", 'id="sw-start"', 'id="sw-lap"',
+                       'id="sw-reset"', 'id="sw-laps"', 'id="sw-pill"',
+                       '<input id="sw-auto" type="checkbox" role="switch"> Time this problem'):
+            self.assertIn(needle, page)
+
+    def test_accurate_timing_only_while_running_and_visible(self):
+        page = self.frontend()
+        self.assertIn("var SW_TICK_MS = 100;", page)
+        self.assertIn("sw.banked + (sw.running ? Math.max(0, Date.now() - sw.startedAt) : 0)", page)
+        self.assertIn("var tick = sw.running && !document.hidden;", page)
+        self.assertIn("setInterval(renderStopwatch, SW_TICK_MS)", page)
+        self.assertIn("clearInterval(sw.interval)", page)
+        self.assertIn("syncStopwatchTicks();", page)
+
+    def test_laps_newest_first_max_50_with_fastest_and_slowest(self):
+        page = self.frontend()
+        self.assertIn("var SW_MAX_LAPS = 50;", page)
+        self.assertIn("sw.laps.unshift(", page)
+        self.assertIn("if (sw.laps.length > SW_MAX_LAPS) sw.laps.length = SW_MAX_LAPS;", page)
+        self.assertIn('"Fastest"', page)
+        self.assertIn('"Slowest"', page)
+        self.assertIn(".sw-lap.fastest { background: var(--lap-fast); color: var(--on-lap-fast); }", page)
+        self.assertIn(".sw-lap.slowest { background: var(--lap-slow); color: var(--on-lap-slow); }", page)
+        self.assertIn("--lap-fast: #A8E6CF;", page)   # mint
+        self.assertIn("--lap-slow: #FFD1B8;", page)   # peach
+
+    def test_time_this_problem(self):
+        page = self.frontend()
+        self.assertIn('if (state.mode === "socratic") stopwatchProblemStarted(d.session_id);', page)
+        self.assertIn("stopwatchProblemSolved(sid);", page)
+        self.assertIn('addNote("Solved in " + formatShort(swElapsed()) + " 🎉")', page)
+        self.assertIn("note.textContent = text;", page)
+        self.assertIn("swAuto: false", page)  # saved with the other timer settings
+
+    def test_keyboard_only_for_the_open_tab(self):
+        page = self.frontend()
+        self.assertIn('if (timerOpen() && timerTab === "stopwatch") {', page)
+        self.assertIn('evt.key === "l" || evt.key === "L"', page)
+        body = page[page.index("function onStopwatchKey"):page.index("function stopwatchProblemStarted")]
+        for needle in ("toggleStopwatch()", "lapStopwatch()", "resetStopwatch()",
+                       "if (usesSpace(evt.target)) return;"):
+            self.assertIn(needle, body)
+        on_key = page[page.index("function onTimerKey"):page.index("function onStopwatchKey")]
+        self.assertLess(on_key.index("isTextBox(evt.target)"), on_key.index("onStopwatchKey(evt)"))
+
+    def test_formats(self):
+        page = self.frontend()
+        self.assertIn('pad2(Math.floor(secs / 60)) + ":" + pad2(secs % 60) + "." + (tenths % 10)', page)
+        self.assertIn('Math.floor(secs / 60) + ":" + pad2(secs % 60)', page)
+
+
+# ---------------------------------------------------------------- quotes
+
+class QuoteTests(TutorTestCase):
+    COUNTS = {"senior": 120, "junior": 80, "roman_ur": 60}
+
+    def quotes(self):
+        res = self.client.get("/static/data/quotes.json")
+        self.assertEqual(res.status_code, 200)
+        data = json.loads(res.get_data(as_text=True))
+        res.close()
+        return data
+
+    def test_file_loads_with_the_right_counts(self):
+        data = self.quotes()
+        self.assertEqual(set(data), set(self.COUNTS))
+        for name, count in self.COUNTS.items():
+            with self.subTest(name=name):
+                self.assertEqual(len(data[name]), count)
+                self.assertTrue(all(isinstance(q, str) and q.strip() for q in data[name]))
+
+    def test_no_duplicates(self):
+        seen = set()
+        for name, lines in self.quotes().items():
+            for q in lines:
+                key = re.sub(r"\W+", " ", q.lower()).strip()
+                with self.subTest(name=name, quote=q):
+                    self.assertNotIn(key, seen)
+                seen.add(key)
+
+    def test_every_line_is_16_words_or_fewer(self):
+        for name, lines in self.quotes().items():
+            for q in lines:
+                with self.subTest(name=name, quote=q):
+                    self.assertLessEqual(len(q.split()), 16)
+
+    def test_no_urdu_script_in_roman_urdu(self):
+        for q in self.quotes()["roman_ur"]:
+            with self.subTest(quote=q):
+                self.assertFalse(tutor_ai.has_arabic_script(q))
+                self.assertNotRegex(q, "[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]")
+
+    def test_frontend_shows_quotes_without_repeats(self):
+        page = self.frontend()
+        for needle in ('id="welcome-quote"', 'id="break-quote"', "another<span",
+                       'fetch("/static/data/quotes.json")', 'showQuote("welcome")',
+                       'showQuote("break")', 'replay(p, "quote-in")', "p.textContent = text;",
+                       'if (lang === "roman_ur") return "roman_ur";',
+                       'return state.audience === "junior" ? "junior" : "senior";',
+                       "entry.order = shuffledIndices(n);"):
+            self.assertIn(needle, page)
+        self.assertEqual(len(re.findall(r'localStorage\.\w+Item\("tutor\.quotes"', page)), 2)
+        self.assertIn("@keyframes quote-in { from { opacity: 0;", page)
+        block = page[page.index("@media (prefers-reduced-motion: reduce)"):]
+        self.assertIn(".quote-in", block)
+

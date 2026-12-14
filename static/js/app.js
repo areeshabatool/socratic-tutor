@@ -1,6 +1,7 @@
 // Socratic Tutor frontend. No libraries, nothing loaded from outside the app. The only things
 // kept between visits are the display preferences in Settings (theme, accent, text size,
-// intro animation) and the focus timer's settings and today's stats.
+// intro animation), the focus timer's settings and today's stats, and the shuffled order of
+// the motivational quotes (indices only).
 // Model text is only ever rendered with textContent.
 // Animations are CSS only (transform and opacity); this file just adds and removes classes,
 // and skips them all under prefers-reduced-motion.
@@ -343,6 +344,16 @@
     w.appendChild(p);
   }
 
+  // A short line from the app itself (not the tutor), such as "Solved in 4:32 🎉".
+  function addNote(text) {
+    var note = document.createElement("p");
+    note.className = "chat-note";
+    note.setAttribute("role", "status");
+    note.textContent = text;
+    chatWindow().appendChild(note);
+    scrollToBottom();
+  }
+
   // ---------- stage badge (senior: "Stage 2 of 4" + bar; junior: "Level 2 of 4" + stars)
   function unitWord() { return L().unit[state.mode] || "Stage"; }
 
@@ -494,6 +505,7 @@
   }
 
   function resetSession(clearInputs) {
+    stopwatchProblemEnded();
     closeStory();
     $("story-btn").hidden = true;
     stopSpeaking();
@@ -599,6 +611,7 @@
       $("session-summary").hidden = false;
 
       resetChat(state.mode === "socratic" ? L().emptySocratic : L().emptyMemorize);
+      if (state.mode === "socratic") stopwatchProblemStarted(d.session_id);
       setComposerEnabled(true);
       $("message").focus();
     }).catch(function () {
@@ -653,7 +666,10 @@
         speakable: true
       });
       renderBadge();
-      if (newlySolved) celebrate();
+      if (newlySolved) {
+        celebrate();
+        stopwatchProblemSolved(sid);
+      }
       // An answer at the last stage that was not confirmed: encourage another go.
       setNudge(state.mode === "socratic" && !state.solved && d.stage === d.max_stage
         ? L().finalNudge : "");
@@ -959,7 +975,7 @@
     toastTimer: null,
     audio: null,
     // settings and today's stats, saved together under one key
-    data: { seniorFocus: 25, juniorFocus: 15, sound: true, day: "", sessions: 0, minutes: 0 }
+    data: { seniorFocus: 25, juniorFocus: 15, sound: true, swAuto: false, day: "", sessions: 0, minutes: 0 }
   };
 
   function todayKey() {
@@ -983,6 +999,7 @@
       d.seniorFocus = clampMinutes(saved.seniorFocus) || d.seniorFocus;
       if (TIMER_PRESETS.junior.choices.indexOf(saved.juniorFocus) >= 0) d.juniorFocus = saved.juniorFocus;
       d.sound = saved.sound !== false;
+      d.swAuto = saved.swAuto === true;
       if (saved.day === todayKey()) {  // stats start again each new day
         d.sessions = Math.max(0, Math.floor(Number(saved.sessions) || 0));
         d.minutes = Math.max(0, Math.floor(Number(saved.minutes) || 0));
@@ -1032,7 +1049,10 @@
     timer.stage = stage;
     timer.totalMs = stageMinutes(stage) * 60000;
     timer.remainingMs = timer.totalMs;
-    if (stage !== "focus") timer.tipIndex = (timer.tipIndex + 1) % BREAK_TIPS.length;
+    if (stage !== "focus") {
+      timer.tipIndex = (timer.tipIndex + 1) % BREAK_TIPS.length;
+      showQuote("break");
+    }
     renderTimer();
   }
 
@@ -1082,6 +1102,7 @@
     var tip = $("timer-tip");
     tip.hidden = timer.stage === "focus";
     tip.textContent = timer.stage === "focus" ? "" : "Break tip: " + BREAK_TIPS[Math.max(0, timer.tipIndex)];
+    $("break-quote").hidden = timer.stage === "focus" || !$("break-quote-text").textContent;
 
     var n = timer.data.sessions;
     var stars = $("timer-stars");
@@ -1275,7 +1296,7 @@
     $("focus-timer").hidden = !open;
     $("focus-btn").setAttribute("aria-expanded", String(open));
     if (open) placeTimer();
-    if (open) $("timer-start").focus();
+    if (open) $(timerTab === "stopwatch" ? "sw-start" : "timer-start").focus();
     else if (returnFocus) $("focus-btn").focus();
   }
 
@@ -1294,6 +1315,11 @@
   function onTimerKey(evt) {
     if (evt.ctrlKey || evt.metaKey || evt.altKey || evt.defaultPrevented || evt.repeat) return;
     if (isTextBox(evt.target)) return;
+    // With the panel open, keys go to the open tab only. The stopwatch keys need it open.
+    if (timerOpen() && timerTab === "stopwatch") {
+      onStopwatchKey(evt);
+      return;
+    }
     if (!timerOpen() && !stageStarted()) return;  // only once the timer is open or in use
     if (evt.key === " " || evt.key === "Spacebar") {
       if (usesSpace(evt.target)) return;
@@ -1333,7 +1359,10 @@
       setFocusMinutes(minutes);
     });
     $("focus-btn").addEventListener("click", function () { setTimerOpen(!timerOpen(), false); });
-    $("timer-pill").addEventListener("click", function () { setTimerOpen(true, false); });
+    $("timer-pill").addEventListener("click", function () {
+      setTimerTab("focus", false);
+      setTimerOpen(true, false);
+    });
     $("timer-close").addEventListener("click", function () { setTimerOpen(false, true); });
     $("timer-start").addEventListener("click", toggleTimer);
     $("timer-reset").addEventListener("click", resetTimer);
@@ -1342,10 +1371,336 @@
     window.addEventListener("resize", placeTimer);
     document.addEventListener("visibilitychange", function () {
       if (!document.hidden && timer.running) tickTimer();  // catch up at once when back
+      syncStopwatchTicks();
+      if (!document.hidden) renderStopwatch();
     });
+    initStopwatch();
     timer.ready = true;
     renderPresets();
     loadStage("focus");
+  }
+
+  // ---------- timer tabs: Focus timer | Stopwatch
+  var timerTab = "focus";
+
+  function setTimerTab(tab, focusTab) {
+    timerTab = tab === "stopwatch" ? "stopwatch" : "focus";
+    var tabs = $("timer-tabs").querySelectorAll("[role=tab]");
+    for (var i = 0; i < tabs.length; i++) {
+      var on = tabs[i].getAttribute("data-timer-tab") === timerTab;
+      tabs[i].setAttribute("aria-selected", String(on));
+      tabs[i].tabIndex = on ? 0 : -1;
+      if (on && focusTab) tabs[i].focus();
+    }
+    $("timer-panel").hidden = timerTab !== "focus";
+    $("stopwatch").hidden = timerTab !== "stopwatch";
+    renderStopwatch();
+  }
+
+  // Left/Right (and Home/End) move between the two tabs, as in any tab list.
+  function onTabKey(evt) {
+    var keys = { ArrowLeft: "focus", Home: "focus", ArrowRight: "stopwatch", End: "stopwatch" };
+    if (!keys[evt.key]) return;
+    evt.preventDefault();
+    setTimerTab(keys[evt.key], true);
+  }
+
+  // ---------- stopwatch
+  // Like the focus timer it is worked out from Date.now(), never by counting ticks. The display
+  // is updated every 100 ms, only while it runs and the page is visible.
+  var SW_TICK_MS = 100;
+  var SW_MAX_LAPS = 50;
+  var sw = {
+    running: false,
+    startedAt: 0,      // Date.now() when it last started
+    banked: 0,         // time from earlier runs, before the last pause
+    interval: null,
+    laps: [],          // newest first: { n, lap, total }
+    lapCount: 0,
+    lastLapTotal: 0,
+    problemSid: null   // the session being timed by "Time this problem"
+  };
+
+  function swElapsed() { return sw.banked + (sw.running ? Math.max(0, Date.now() - sw.startedAt) : 0); }
+
+  function pad2(n) { return String(n).padStart(2, "0"); }
+
+  // mm:ss.t (minutes keep counting past 59)
+  function formatStopwatch(ms) {
+    var tenths = Math.floor(Math.max(0, ms) / 100);
+    var secs = Math.floor(tenths / 10);
+    return pad2(Math.floor(secs / 60)) + ":" + pad2(secs % 60) + "." + (tenths % 10);
+  }
+
+  // m:ss, for "Solved in 4:32"
+  function formatShort(ms) {
+    var secs = Math.floor(Math.max(0, ms) / 1000);
+    return Math.floor(secs / 60) + ":" + pad2(secs % 60);
+  }
+
+  function syncStopwatchTicks() {
+    var tick = sw.running && !document.hidden;
+    if (tick && !sw.interval) sw.interval = setInterval(renderStopwatch, SW_TICK_MS);
+    else if (!tick && sw.interval) { clearInterval(sw.interval); sw.interval = null; }
+  }
+
+  function renderStopwatch() {
+    var elapsed = swElapsed();
+    var text = formatStopwatch(elapsed);
+    $("sw-time").textContent = text;
+    var label = sw.running ? "Pause" : (elapsed > 0 ? "Resume" : "Start");
+    $("sw-start").textContent = label;
+    $("sw-start").setAttribute("aria-label", label + " the stopwatch (Space)");
+    $("sw-lap").disabled = !sw.running;
+    $("sw-reset").disabled = !sw.running && elapsed === 0 && !sw.laps.length;
+    var pill = $("sw-pill");
+    pill.hidden = !sw.running;
+    pill.textContent = text.slice(0, -2);
+    pill.setAttribute("aria-label", "Stopwatch: " + text.slice(0, -2) + ". Open the stopwatch.");
+  }
+
+  function renderLaps() {
+    var list = $("sw-laps");
+    clearChildren(list);
+    $("sw-laps-head").hidden = !sw.laps.length;
+    var fastest = -1, slowest = -1;
+    if (sw.laps.length > 1) {
+      var times = sw.laps.map(function (l) { return l.lap; });
+      var min = Math.min.apply(null, times), max = Math.max.apply(null, times);
+      if (min < max) { fastest = min; slowest = max; }
+    }
+    sw.laps.forEach(function (l) {
+      var li = document.createElement("li");
+      var kind = l.lap === fastest ? "fastest" : (l.lap === slowest ? "slowest" : "");
+      li.className = "sw-lap" + (kind ? " " + kind : "");
+      var name = document.createElement("span");
+      name.className = "sw-lap-name";
+      name.textContent = "Lap " + l.n;
+      if (kind) {
+        var tag = document.createElement("span");
+        tag.className = "sw-lap-tag";
+        tag.textContent = kind === "fastest" ? "Fastest" : "Slowest";
+        name.appendChild(tag);
+      }
+      var lap = document.createElement("span");
+      lap.textContent = formatStopwatch(l.lap);
+      var total = document.createElement("span");
+      total.textContent = formatStopwatch(l.total);
+      li.appendChild(name);
+      li.appendChild(lap);
+      li.appendChild(total);
+      list.appendChild(li);
+    });
+  }
+
+  function startStopwatch() {
+    if (sw.running) return;
+    sw.startedAt = Date.now();
+    sw.running = true;
+    syncStopwatchTicks();
+    renderStopwatch();
+  }
+
+  function pauseStopwatch() {
+    if (!sw.running) return;
+    sw.banked += Math.max(0, Date.now() - sw.startedAt);
+    sw.running = false;
+    syncStopwatchTicks();
+    renderStopwatch();
+  }
+
+  function toggleStopwatch() {
+    if (sw.running) pauseStopwatch(); else startStopwatch();
+  }
+
+  function resetStopwatch() {
+    sw.running = false;
+    sw.banked = 0;
+    sw.laps = [];
+    sw.lapCount = 0;
+    sw.lastLapTotal = 0;
+    sw.problemSid = null;
+    syncStopwatchTicks();
+    renderLaps();
+    renderStopwatch();
+  }
+
+  function lapStopwatch() {
+    if (!sw.running) return;
+    var total = swElapsed();
+    sw.lapCount += 1;
+    sw.laps.unshift({ n: sw.lapCount, lap: total - sw.lastLapTotal, total: total });
+    sw.lastLapTotal = total;
+    if (sw.laps.length > SW_MAX_LAPS) sw.laps.length = SW_MAX_LAPS;
+    renderLaps();
+  }
+
+  function onStopwatchKey(evt) {
+    if (evt.key === " " || evt.key === "Spacebar") {
+      if (usesSpace(evt.target)) return;
+      evt.preventDefault();
+      toggleStopwatch();
+    } else if (evt.key === "l" || evt.key === "L") {
+      evt.preventDefault();
+      lapStopwatch();
+    } else if (evt.key === "r" || evt.key === "R") {
+      evt.preventDefault();
+      resetStopwatch();
+    }
+  }
+
+  // "Time this problem": starts with each Socratic problem, stops when it's solved.
+  function stopwatchProblemStarted(sid) {
+    if (!timer.data.swAuto) return;
+    resetStopwatch();
+    sw.problemSid = sid;
+    startStopwatch();
+  }
+
+  function stopwatchProblemSolved(sid) {
+    if (!sid || sw.problemSid !== sid) return;
+    pauseStopwatch();
+    sw.problemSid = null;
+    addNote("Solved in " + formatShort(swElapsed()) + " 🎉");
+  }
+
+  // A new session or mode: stop timing the problem that was left.
+  function stopwatchProblemEnded() {
+    if (sw.problemSid === null) return;
+    sw.problemSid = null;
+    pauseStopwatch();
+  }
+
+  function initStopwatch() {
+    onEach("#timer-tabs [role=tab]", function () { setTimerTab(this.getAttribute("data-timer-tab"), false); });
+    $("timer-tabs").addEventListener("keydown", onTabKey);
+    $("sw-start").addEventListener("click", toggleStopwatch);
+    $("sw-lap").addEventListener("click", lapStopwatch);
+    $("sw-reset").addEventListener("click", resetStopwatch);
+    $("sw-pill").addEventListener("click", function () {
+      setTimerTab("stopwatch", false);
+      setTimerOpen(true, false);
+    });
+    $("sw-auto").checked = timer.data.swAuto;
+    $("sw-auto").addEventListener("change", function () {
+      timer.data.swAuto = this.checked;
+      saveTimerData();
+    });
+    setTimerTab("focus", false);
+    renderLaps();
+  }
+
+  // ---------- motivational quotes
+  // Original lines in static/data/quotes.json: one list each for senior, junior and Roman Urdu.
+  // A shuffled order and the position in it are kept (indices only), so no quote repeats until
+  // every quote in that list has been shown.
+  var QUOTE_LISTS = ["senior", "junior", "roman_ur"];
+  var quotes = { lists: null };
+
+  function quoteListName() {
+    var lang = state.sessionId ? state.sessionLanguage : state.language;
+    if (lang === "roman_ur") return "roman_ur";
+    return state.audience === "junior" ? "junior" : "senior";
+  }
+
+  function shuffledIndices(n) {
+    var order = [];
+    for (var i = 0; i < n; i++) order.push(i);
+    for (var j = n - 1; j > 0; j--) {
+      var k = Math.floor(Math.random() * (j + 1));
+      var tmp = order[j]; order[j] = order[k]; order[k] = tmp;
+    }
+    return order;
+  }
+
+  function isOrder(order, n) {
+    if (!Array.isArray(order) || order.length !== n) return false;
+    var seen = {};
+    return order.every(function (i) {
+      if (!Number.isInteger(i) || i < 0 || i >= n || seen[i]) return false;
+      seen[i] = true;
+      return true;
+    });
+  }
+
+  function loadQuoteOrders() {
+    var saved = null;
+    try {
+      saved = JSON.parse(localStorage.getItem("tutor.quotes") || "null");
+    } catch (e) { saved = null; /* unreadable or blocked: start a new order */ }
+    return saved && typeof saved === "object" ? saved : {};
+  }
+
+  function saveQuoteOrders(orders) {
+    try {
+      localStorage.setItem("tutor.quotes", JSON.stringify(orders));
+    } catch (e) { /* saving is blocked: quotes may repeat after the page is closed */ }
+  }
+
+  function nextQuote() {
+    var name = quoteListName();
+    var list = quotes.lists && quotes.lists[name];
+    if (!list || !list.length) return "";
+    var n = list.length;
+    var saved = loadQuoteOrders();
+    var orders = {};
+    QUOTE_LISTS.forEach(function (key) {  // keep only well-formed entries: indices and positions
+      var e = saved[key];
+      if (e && typeof e === "object" && Array.isArray(e.order) && Number.isInteger(e.pos)) {
+        orders[key] = { order: e.order, pos: e.pos };
+      }
+    });
+    var entry = orders[name];
+    if (!entry || !isOrder(entry.order, n) || entry.pos < 0 || entry.pos >= n) {
+      entry = { order: shuffledIndices(n), pos: 0 };
+    }
+    var index = entry.order[entry.pos];
+    entry.pos += 1;
+    if (entry.pos >= n) {  // every quote shown: a new order that doesn't start with this one
+      entry.order = shuffledIndices(n);
+      if (n > 1 && entry.order[0] === index) {
+        entry.order[0] = entry.order[1];
+        entry.order[1] = index;
+      }
+      entry.pos = 0;
+    }
+    orders[name] = entry;
+    saveQuoteOrders(orders);
+    return list[index];
+  }
+
+  // where: "welcome" or "break"
+  function showQuote(where) {
+    var text = nextQuote();
+    var box = $(where + "-quote");
+    var p = $(where + "-quote-text");
+    p.textContent = text;
+    if (where === "welcome") box.hidden = !text;
+    else box.hidden = !text || timer.stage === "focus";
+    if (text) replay(p, "quote-in");
+  }
+
+  function validQuotes(data) {
+    if (!data || typeof data !== "object") return null;
+    var lists = {};
+    QUOTE_LISTS.forEach(function (key) {
+      lists[key] = Array.isArray(data[key])
+        ? data[key].filter(function (q) { return typeof q === "string" && q; }) : [];
+    });
+    return lists;
+  }
+
+  function initQuotes() {
+    $("welcome-quote-next").addEventListener("click", function () { showQuote("welcome"); });
+    $("break-quote-next").addEventListener("click", function () { showQuote("break"); });
+    fetch("/static/data/quotes.json").then(function (res) {
+      return res.ok ? res.json() : null;
+    }).then(function (data) {
+      quotes.lists = validQuotes(data);
+      if (!quotes.lists) return;
+      showQuote("welcome");
+      if (timer.stage !== "focus") showQuote("break");
+    }).catch(function () { /* no quotes: their boxes stay hidden */ });
   }
 
   // ---------- opening animation
@@ -1450,6 +1805,7 @@
   initIntro();
   initSettings();
   initTimer();
+  initQuotes();
   initTts();
   setAudience(document.body.getAttribute("data-audience"));
   setMode("socratic");

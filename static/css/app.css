@@ -97,6 +97,12 @@ body {
   --on-stage-short: #5C4300;
   --stage-long: #FFC9DE;
   --on-stage-long: #5A1F3A;
+
+  /* stopwatch laps: the fastest in mint, the slowest in peach, dark text in both themes */
+  --lap-fast: #A8E6CF;
+  --on-lap-fast: #0F5A43;
+  --lap-slow: #FFD1B8;
+  --on-lap-slow: #7A3B1C;
 }
 
 /* ================================================================ tokens: accents */
@@ -447,6 +453,44 @@ label, .field-label {
 .timer-stars { font-size: var(--fs-lg); font-weight: 600; overflow-wrap: anywhere; }
 .timer-today { color: var(--muted); font-size: var(--fs-sm); }
 
+/* tabs: Focus timer | Stopwatch */
+.timer-panel, .stopwatch { display: flex; flex-direction: column; gap: var(--s2); }
+.segmented button[aria-selected="true"] { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
+
+/* stopwatch */
+.sw-pill { --stage-bg: var(--surface-2); --stage-ink: var(--text); }
+.sw-pill::before { content: "⏲"; }
+.sw-time {
+  margin: var(--s1) 0; text-align: center;
+  font-size: calc(var(--fs-base) * 3); font-weight: 700; line-height: 1;
+  font-variant-numeric: tabular-nums; letter-spacing: -.02em;
+}
+.sw-laps-head, .sw-lap {
+  display: grid; grid-template-columns: 1.2fr 1fr 1fr; gap: var(--s1); align-items: center;
+  padding: 6px 12px; font-variant-numeric: tabular-nums;
+}
+.sw-laps-head { color: var(--muted); font-size: var(--fs-xs); font-weight: 700; padding-bottom: 0; }
+.sw-laps-head span:not(:first-child), .sw-lap span:not(:first-child) { text-align: right; }
+.sw-laps {
+  list-style: none; margin: 0; padding: 0; max-height: 240px; overflow-y: auto;
+  display: flex; flex-direction: column; gap: var(--s-half);
+}
+.sw-lap { border-radius: var(--radius-sm); background: var(--surface-2); color: var(--text); font-size: var(--fs-sm); }
+.sw-lap-name { font-weight: 600; }
+.sw-lap-tag { display: block; font-size: var(--fs-xs); font-weight: 700; }
+.sw-lap.fastest { background: var(--lap-fast); color: var(--on-lap-fast); }
+.sw-lap.slowest { background: var(--lap-slow); color: var(--on-lap-slow); }
+
+/* motivational quotes (welcome screen and timer breaks) */
+.quote { display: flex; flex-direction: column; align-items: center; gap: var(--s-half); text-align: center; }
+.quote-text { font-style: italic; font-size: var(--fs-md); max-width: 52ch; }
+.quote-text::before { content: "\201C"; }
+.quote-text::after { content: "\201D"; }
+.quote-next { min-height: calc(var(--control-h) - 8px); font-size: var(--fs-sm); color: var(--muted); }
+.welcome .quote { margin-top: var(--s4); color: var(--text); }
+.quote-in { animation: quote-in .6s ease-out both; }
+@keyframes quote-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
 .toast {
   position: fixed; z-index: 40; top: var(--timer-top, 84px); left: 50%; transform: translateX(-50%);
   width: max-content; max-width: min(480px, calc(100vw - 24px));
@@ -605,6 +649,10 @@ details#tutor-reveal summary:hover { color: var(--text); }
 .meta { font-size: var(--fs-xs); color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .tag { font-weight: 700; padding: 0 var(--s1); border-radius: var(--radius-pill); color: var(--ok); background: var(--ok-bg); }
 .avatar { display: none; }
+.chat-note {
+  align-self: center; padding: 6px var(--s2); border-radius: var(--radius-pill);
+  background: var(--ok-bg); color: var(--ok); font-size: var(--fs-sm); font-weight: 700;
+}
 .speak-btn {
   min-height: 24px; padding: 0 6px; font-size: var(--fs-xs); line-height: 1.4;
   border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--surface); cursor: pointer;
@@ -843,7 +891,7 @@ body[data-audience="junior"] .avatar.hop { animation: owl-hop .4s ease-out; }
   .welcome-in .welcome-title, .welcome-in .welcome-sub, .welcome-in .audience-card,
   .msg, .dots span, body[data-audience="junior"] .thinking .avatar, .step.current,
   .solved-check path, .solved-check::before, .brand-mark.hop, .avatar.hop,
-  .banner, .xfade { animation: none; }
+  .banner, .xfade, .quote-in { animation: none; }
   .step::after, .banner, .segmented button, .accent-dot, .timer-pill, .speak-btn { transition: none; }
   .audience-card:focus-visible, .audience-card:active, .btn:active:not(:disabled),
   .segmented button:active, .accent-dot:active, .timer-pill:active, .speak-btn:active { transform: none; }

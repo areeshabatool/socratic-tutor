@@ -65,6 +65,7 @@
       </span>
       <button id="new-session" class="btn btn-secondary" type="button" hidden>New session</button>
       <button id="timer-pill" class="timer-pill" type="button" data-stage="focus" aria-controls="focus-timer" hidden>25:00</button>
+      <button id="sw-pill" class="timer-pill sw-pill" type="button" aria-controls="focus-timer" hidden>00:00</button>
       <button id="focus-btn" class="btn btn-ghost" type="button" aria-expanded="false" aria-controls="focus-timer"><span aria-hidden="true">⏱</span> Focus</button>
       <div class="settings">
         <button id="settings-btn" class="btn btn-ghost" type="button" aria-expanded="false" aria-controls="settings-panel"><span aria-hidden="true">⚙</span> Settings</button>
@@ -119,6 +120,10 @@
         <span class="audience-name">Senior <span class="audience-age">· 13 and up</span></span>
         <span class="audience-desc">A calm, focused study space with clear stages.</span>
       </button>
+    </div>
+    <div id="welcome-quote" class="quote" hidden>
+      <p id="welcome-quote-text" class="quote-text"></p>
+      <button id="welcome-quote-next" class="btn btn-ghost quote-next" type="button"><span aria-hidden="true">↻</span> another<span class="sr-only"> quote</span></button>
     </div>
   </section>
 
@@ -236,9 +241,16 @@
 <!-- ---------- focus timer: a side panel on wide screens, a bottom sheet under 700px -->
 <section id="focus-timer" class="focus-timer" data-stage="focus" aria-labelledby="timer-title" hidden>
   <div class="timer-head">
-    <h2 id="timer-title" class="card-title"><span aria-hidden="true">⏱</span> Focus timer</h2>
-    <button id="timer-close" class="btn btn-ghost btn-icon" type="button" aria-label="Close the focus timer">✕</button>
+    <h2 id="timer-title" class="card-title"><span aria-hidden="true">⏱</span> Study timers</h2>
+    <button id="timer-close" class="btn btn-ghost btn-icon" type="button" aria-label="Close the timers">✕</button>
   </div>
+
+  <div id="timer-tabs" class="segmented compact timer-tabs" role="tablist" aria-label="Timer type">
+    <button id="tab-focus" type="button" role="tab" aria-selected="true" aria-controls="timer-panel" data-timer-tab="focus">Focus timer</button>
+    <button id="tab-stopwatch" type="button" role="tab" aria-selected="false" aria-controls="stopwatch" data-timer-tab="stopwatch" tabindex="-1">Stopwatch</button>
+  </div>
+
+  <div id="timer-panel" class="timer-panel" role="tabpanel" aria-labelledby="tab-focus">
 
   <div id="timer-ring" class="timer-ring" role="progressbar" aria-label="Time used in this stage"
        aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="25:00 left in Focus">
@@ -264,6 +276,10 @@
   </div>
 
   <p id="timer-tip" class="timer-tip" hidden></p>
+  <div id="break-quote" class="quote" hidden>
+    <p id="break-quote-text" class="quote-text"></p>
+    <button id="break-quote-next" class="btn btn-ghost quote-next" type="button"><span aria-hidden="true">↻</span> another<span class="sr-only"> quote</span></button>
+  </div>
 
   <span class="field-label" id="timer-length-label">Focus length (minutes)</span>
   <div id="timer-presets" class="segmented compact" role="group" aria-labelledby="timer-length-label"></div>
@@ -279,6 +295,23 @@
   <p id="timer-stars" class="timer-stars" hidden></p>
   <p id="timer-today" class="timer-today"></p>
   <p class="hint">Shortcuts: Space starts or pauses, R resets (not while typing).</p>
+  </div>
+
+  <div id="stopwatch" class="stopwatch" role="tabpanel" aria-labelledby="tab-stopwatch" hidden>
+    <p id="sw-time" class="sw-time" role="timer" aria-label="Stopwatch">00:00.0</p>
+    <div class="timer-controls">
+      <button id="sw-reset" class="btn btn-secondary" type="button" aria-label="Reset the stopwatch (R)">↺ Reset</button>
+      <button id="sw-start" class="btn btn-primary timer-main" type="button" aria-label="Start the stopwatch (Space)">Start</button>
+      <button id="sw-lap" class="btn btn-secondary" type="button" aria-label="Lap (L)" disabled>⚑ Lap</button>
+    </div>
+    <div class="timer-options">
+      <label><input id="sw-auto" type="checkbox" role="switch"> Time this problem</label>
+    </div>
+    <p class="hint">When on, the stopwatch starts with each Socratic problem and stops when it's solved.</p>
+    <div id="sw-laps-head" class="sw-laps-head" aria-hidden="true" hidden><span>Lap</span><span>Lap time</span><span>Total</span></div>
+    <ol id="sw-laps" class="sw-laps" aria-label="Laps, newest first"></ol>
+    <p class="hint">Shortcuts: Space starts or pauses, L records a lap, R resets (not while typing).</p>
+  </div>
 </section>
 
 <div id="timer-toast" class="toast" aria-hidden="true" hidden></div>
