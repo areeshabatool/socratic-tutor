@@ -2,6 +2,8 @@
 // kept between visits are the display preferences in Settings (theme, accent, text size,
 // intro animation), the focus timer's settings and today's stats, and the shuffled order of
 // the motivational quotes (indices only).
+// Accounts are optional: a logged-in student's progress numbers live on the server (the
+// login cookie holds only the user id); guests save nothing. Chats are never saved.
 // Model text is only ever rendered with textContent.
 // Animations are CSS only (transform and opacity); this file just adds and removes classes,
 // and skips them all under prefers-reduced-motion.
@@ -25,6 +27,8 @@
     busy: false
   };
   var revealTimer = null;
+  // the logged-in student ({username, audience}) or null for a guest
+  var account = { user: null, tab: "login", audience: "senior" };
 
   // ---------- audience labels (all set with textContent)
   var LABELS = {
@@ -190,8 +194,10 @@
   }
 
   // ---------- helpers
+  // Every request that changes something sends JSON (the server refuses anything else).
   function api(method, path, body) {
     var opts = { method: method, headers: {} };
+    if (body === undefined && method !== "GET") body = {};
     if (body !== undefined) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
@@ -811,7 +817,7 @@
     var form = new FormData();
     form.append("session_id", sid);
     form.append("audio", blob, /ogg/.test(blob.type) ? "voice.ogg" : /mp4/.test(blob.type) ? "voice.m4a" : "voice.webm");
-    fetch("/api/transcribe", { method: "POST", body: form }).then(function (res) {
+    fetch("/api/transcribe", { method: "POST", body: form, headers: { "X-Tutor-Client": "1" } }).then(function (res) {
       return res.json().catch(function () { return {}; }).then(function (data) {
         return { ok: res.ok, status: res.status, data: data || {} };
       });
@@ -1220,6 +1226,7 @@
     toastTimer: null,
     audio: null,
     // settings and today's stats, saved together under one key
+    server: null,      // today's stats from the server while logged in
     data: { seniorFocus: 25, juniorFocus: 15, sound: true, swAuto: false, day: "", sessions: 0, minutes: 0 }
   };
 
@@ -1257,6 +1264,28 @@
     try {
       localStorage.setItem("tutor.timer", JSON.stringify(timer.data));
     } catch (e) { /* saving is blocked: settings and stats last until the page is closed */ }
+  }
+
+  // Today's focus stats: from the server when logged in, else this browser's own.
+  function todayStats() { return (account.user && timer.server) || timer.data; }
+
+  function loadServerStats() {
+    api("GET", "/api/activity/today").then(function (res) {
+      if (!res.ok || !account.user) return;
+      timer.server = { sessions: res.data.focus_sessions || 0, minutes: res.data.focus_minutes || 0 };
+      renderTimer();
+    }).catch(function () { return null; });
+  }
+
+  function recordFocus(minutes) {
+    if (!timer.server) timer.server = { sessions: 0, minutes: 0 };
+    timer.server.sessions += 1;
+    timer.server.minutes += minutes;
+    api("POST", "/api/activity/focus", { minutes: Math.min(120, Math.max(1, minutes)) }).then(function (res) {
+      if (!res.ok || !account.user) return;
+      timer.server = { sessions: res.data.focus_sessions || 0, minutes: res.data.focus_minutes || 0 };
+      renderTimer();
+    }).catch(function () { return null; });
   }
 
   function rollDay() {
@@ -1349,13 +1378,14 @@
     tip.textContent = timer.stage === "focus" ? "" : "Break tip: " + BREAK_TIPS[Math.max(0, timer.tipIndex)];
     $("break-quote").hidden = timer.stage === "focus" || !$("break-quote-text").textContent;
 
-    var n = timer.data.sessions;
+    var stats = todayStats();
+    var n = stats.sessions;
     var stars = $("timer-stars");
     stars.hidden = !junior;
     stars.textContent = n ? "Stars today: " + "⭐".repeat(Math.min(n, 12)) + (n > 12 ? " +" + (n - 12) : "")
       : "Finish a focus session to earn a ⭐!";
     $("timer-today").textContent = "Today: " + n + " focus session" + (n === 1 ? "" : "s")
-      + " · " + timer.data.minutes + " min";
+      + " · " + stats.minutes + " min";
   }
 
   function startTimer() {
@@ -1409,10 +1439,15 @@
     stopInterval();
     timer.running = false;
     if (ended === "focus") {
-      rollDay();
-      timer.data.sessions += 1;
-      timer.data.minutes += Math.round(timer.totalMs / 60000);
-      saveTimerData();
+      var minutes = Math.round(timer.totalMs / 60000);
+      if (account.user) {
+        recordFocus(minutes);  // logged in: today's stats live on the server
+      } else {
+        rollDay();
+        timer.data.sessions += 1;
+        timer.data.minutes += minutes;
+        saveTimerData();
+      }
       timer.done += 1;
       var next = timer.done >= TIMER_CYCLE ? "long" : "short";
       var breakText = stageMinutes(next) + " minute " + (next === "long" ? "long break" : "break");
@@ -1997,6 +2032,201 @@
     fallback = setTimeout(function () { finish(false); }, 2100);
   }
 
+  // ---------- accounts: log in / sign up, or continue as a guest (nothing saved)
+  function showAuth() {
+    $("welcome").hidden = true;
+    $("app-view").hidden = true;
+    $("audience-switch").hidden = true;
+    $("new-session").hidden = true;
+    $("login-btn").hidden = true;
+    $("auth").hidden = false;
+    setAuthTab(account.tab);
+    crossFade($("auth"));
+  }
+
+  function continueAsGuest() {
+    $("auth").hidden = true;
+    $("auth-note").hidden = true;
+    $("welcome").hidden = false;
+    $("login-btn").hidden = false;
+    welcomeIn(0);
+    var first = document.querySelector(".audience-card");
+    if (first) first.focus();
+  }
+
+  function setAuthTab(tab) {
+    account.tab = tab === "signup" ? "signup" : "login";
+    var signup = account.tab === "signup";
+    var buttons = $("auth-tabs").querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].setAttribute("aria-pressed", String(buttons[i].getAttribute("data-auth-tab") === account.tab));
+    }
+    $("auth-submit").textContent = signup ? "Create account" : "Log in";
+    $("auth-username-hint").hidden = !signup;
+    $("auth-password-hint").hidden = !signup;
+    $("auth-audience-wrap").hidden = !signup;
+    $("auth-password").setAttribute("autocomplete", signup ? "new-password" : "current-password");
+    $("auth-error").hidden = true;
+  }
+
+  function setAuthAudience(audience) {
+    account.audience = audience === "junior" ? "junior" : "senior";
+    var buttons = $("auth-audience").querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].setAttribute("aria-pressed", String(buttons[i].getAttribute("data-auth-audience") === account.audience));
+    }
+  }
+
+  function authError(text) {
+    $("auth-error").textContent = text;
+    $("auth-error").hidden = !text;
+  }
+
+  function submitAuth(evt) {
+    evt.preventDefault();
+    var signup = account.tab === "signup";
+    var body = { username: $("auth-username").value.trim(), password: $("auth-password").value };
+    if (!body.username || !body.password) { authError("Please enter a username and a password."); return; }
+    if (signup && !/^[A-Za-z0-9_]{3,20}$/.test(body.username)) {
+      authError("Username: 3-20 letters, digits or underscores."); return;
+    }
+    if (signup && body.password.length < 8) { authError("Password: at least 8 characters."); return; }
+    if (signup) body.audience = account.audience;
+    authError("");
+    $("auth-submit").disabled = true;
+    api("POST", signup ? "/api/signup" : "/api/login", body).then(function (res) {
+      if (!res.ok) {
+        authError(errorText(res, signup ? "Couldn't create the account. Please try again." : "Couldn't log in. Please try again."));
+        return;
+      }
+      $("auth-password").value = "";
+      $("auth-note").hidden = true;
+      enterAsUser(res.data);
+    }).catch(function () {
+      authError(MSG_NET);
+    }).then(function () {
+      $("auth-submit").disabled = false;
+    });
+  }
+
+  function enterAsUser(user) {
+    account.user = { username: String(user.username || ""), audience: user.audience };
+    $("account-name").textContent = account.user.username;
+    $("account").hidden = false;
+    $("login-btn").hidden = true;
+    $("auth").hidden = true;
+    timer.server = null;
+    resetSession(true);
+    chooseAudience(account.user.audience);
+    renderTimer();
+    loadServerStats();
+  }
+
+  // After logging out or deleting the account: back to the start screen as nobody.
+  function leaveAccount(note) {
+    account.user = null;
+    timer.server = null;
+    setAccountOpen(false, false);
+    $("account").hidden = true;
+    $("account-name").textContent = "";
+    resetSession(true);
+    renderTimer();
+    showAuth();
+    $("auth-note").textContent = note || "";
+    $("auth-note").hidden = !note;
+    $("auth-username").focus();
+  }
+
+  function accountOpen() { return !$("account-panel").hidden; }
+
+  function setAccountOpen(open, returnFocus) {
+    $("account-panel").hidden = !open;
+    $("account-btn").setAttribute("aria-expanded", String(open));
+    if (open) {
+      $("pw-open").focus();
+    } else {
+      showAccountForm(null);
+      accountMsg("");
+      if (returnFocus) $("account-btn").focus();
+    }
+  }
+
+  function showAccountForm(which) {
+    $("pw-form").hidden = which !== "pw";
+    $("delete-form").hidden = which !== "delete";
+    $("pw-open").setAttribute("aria-expanded", String(which === "pw"));
+    $("delete-open").setAttribute("aria-expanded", String(which === "delete"));
+    $("pw-old").value = "";
+    $("pw-new").value = "";
+    $("delete-pw").value = "";
+    if (which) $(which === "pw" ? "pw-old" : "delete-pw").focus();
+  }
+
+  function accountMsg(text, ok) {
+    var el = $("account-msg");
+    el.textContent = text || "";
+    el.className = "status-msg " + (ok ? "ok" : "bad");
+    el.hidden = !text;
+  }
+
+  function accountFailed(res, fallback) {
+    if (res.status === 401) { leaveAccount("Please log in again."); return; }
+    accountMsg(errorText(res, fallback), false);
+  }
+
+  function changePassword(evt) {
+    evt.preventDefault();
+    var body = { old_password: $("pw-old").value, new_password: $("pw-new").value };
+    if (body.new_password.length < 8) { accountMsg("The new password needs at least 8 characters.", false); return; }
+    api("POST", "/api/account/password", body).then(function (res) {
+      if (!res.ok) { accountFailed(res, "Couldn't change the password."); return; }
+      showAccountForm(null);
+      accountMsg("Password changed.", true);
+    }).catch(function () { accountMsg(MSG_NET, false); });
+  }
+
+  function deleteAccount(evt) {
+    evt.preventDefault();
+    var password = $("delete-pw").value;
+    if (!password) { accountMsg("Please type your password to delete the account.", false); return; }
+    if (!window.confirm("Delete your account and all your progress? This can't be undone.")) return;
+    api("DELETE", "/api/account", { password: password }).then(function (res) {
+      if (!res.ok) { accountFailed(res, "Couldn't delete the account."); return; }
+      leaveAccount("Your account and all its data were deleted.");
+    }).catch(function () { accountMsg(MSG_NET, false); });
+  }
+
+  function logOut() {
+    api("POST", "/api/logout").then(function (res) {
+      if (!res.ok) { accountMsg(errorText(res, "Couldn't log out."), false); return; }
+      leaveAccount("You're logged out.");
+    }).catch(function () { accountMsg(MSG_NET, false); });
+  }
+
+  function initAccount() {
+    onEach("#auth-tabs button", function () { setAuthTab(this.getAttribute("data-auth-tab")); });
+    onEach("#auth-audience button", function () { setAuthAudience(this.getAttribute("data-auth-audience")); });
+    $("auth-form").addEventListener("submit", submitAuth);
+    $("guest-btn").addEventListener("click", continueAsGuest);
+    $("login-btn").addEventListener("click", function () {
+      resetSession(true);
+      showAuth();
+      $("auth-username").focus();
+    });
+    $("account-btn").addEventListener("click", function () { setAccountOpen(!accountOpen(), false); });
+    $("account-close").addEventListener("click", function () { setAccountOpen(false, true); });
+    $("pw-open").addEventListener("click", function () { showAccountForm($("pw-form").hidden ? "pw" : null); });
+    $("delete-open").addEventListener("click", function () { showAccountForm($("delete-form").hidden ? "delete" : null); });
+    $("pw-form").addEventListener("submit", changePassword);
+    $("delete-form").addEventListener("submit", deleteAccount);
+    $("logout-btn").addEventListener("click", logOut);
+    setAuthAudience(account.audience);
+    api("GET", "/api/me").then(function (res) {
+      if (res.ok && res.data.logged_in) enterAsUser(res.data);
+      else showAuth();
+    }).catch(function () { showAuth(); });
+  }
+
   // ---------- wiring
   // ---------- install as an app (PWA): the service worker caches only the app shell
   var installPrompt = null;
@@ -2096,10 +2326,12 @@
     if (evt.key !== "Escape") return;
     if (micRecording()) { evt.preventDefault(); stopRecording(true); return; }
     if (settingsOpen()) setSettingsOpen(false, true);
+    else if (accountOpen()) setAccountOpen(false, true);
     else if (timerOpen()) setTimerOpen(false, true);
   });
   document.addEventListener("click", function (evt) {
     if (settingsOpen() && !evt.target.closest(".settings")) setSettingsOpen(false, false);
+    if (accountOpen() && !evt.target.closest(".menu-wrap")) setAccountOpen(false, false);
   });
 
   initIntro();
@@ -2112,4 +2344,5 @@
   setAudience(document.body.getAttribute("data-audience"));
   setMode("socratic");
   checkHealth();
+  initAccount();
 })();

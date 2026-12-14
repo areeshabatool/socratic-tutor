@@ -288,13 +288,13 @@ button, input, textarea, select { font: inherit; color: inherit; }
 }
 .btn-chip:hover:not(:disabled) { background: var(--accent-soft); border-color: var(--accent); }
 
-textarea, input[type=password], input[type=number], select {
+textarea, input[type=text], input[type=password], input[type=number], select {
   width: 100%; padding: var(--s1) 12px;
   border-radius: var(--radius-sm); border: 1px solid var(--border-strong);
   background: var(--surface); color: var(--text);
   font-size: var(--fs-md);
 }
-input[type=password] { min-height: var(--control-h); }
+input[type=text], input[type=password] { min-height: var(--control-h); }
 select { width: auto; min-height: calc(var(--control-h) - 8px); padding: 0 var(--s1); }
 textarea { resize: vertical; }
 textarea::placeholder { color: var(--muted); opacity: 1; }
@@ -569,6 +569,30 @@ label, .field-label {
 .audience-age { color: var(--muted); font-weight: 600; }
 .audience-desc { color: var(--muted); font-size: var(--fs-sm); max-width: 28ch; }
 
+/* ================================================================ accounts */
+.auth { max-width: 440px; margin: var(--s4) auto 0; }
+.auth-card { display: flex; flex-direction: column; align-items: stretch; text-align: center; }
+.auth-card .welcome-title { font-size: var(--fs-2xl); }
+.auth-card .segmented.compact { max-width: none; margin-top: var(--s3); }
+.auth-card form { text-align: left; }
+.auth-mark {
+  display: grid; place-items: center; width: 64px; height: 64px; margin: 0 auto var(--s2);
+  border-radius: 50%; background: var(--accent-soft); font-size: 36px; line-height: 1;
+}
+.auth-submit { width: 100%; margin-top: var(--s3); }
+.link-btn {
+  align-self: center; min-height: 44px; margin-top: var(--s2); padding: 0 var(--s1);
+  background: none; border: 0; color: var(--accent-ink);
+  font-weight: 700; text-decoration: underline; text-underline-offset: 3px; cursor: pointer;
+}
+.menu-wrap { position: relative; }
+#account-name { max-width: 14ch; overflow: hidden; text-overflow: ellipsis; }
+.account-actions { display: flex; flex-direction: column; gap: var(--s1); margin-top: var(--s2); }
+.account-actions .btn { justify-content: flex-start; text-decoration: none; }
+.account-form .btn { margin-top: var(--s2); }
+.btn-danger { color: var(--bad); }
+body[data-audience="junior"] .auth-mark { background: var(--butter); color: var(--on-butter); }
+
 /* ================================================================ layout */
 .layout { display: grid; gap: var(--s3); grid-template-columns: minmax(0, 1fr); }
 .sidebar, .conversation { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; }
@@ -597,6 +621,7 @@ label, .field-label {
 .banner.out { opacity: 0; transform: translate(-50%, -12px); }
 .status-msg { margin-top: var(--s1); font-weight: 600; font-size: var(--fs-sm); }
 .status-msg.bad { color: var(--bad); }
+.status-msg.ok { color: var(--ok); }
 
 /* ---------- progress (stage badge) */
 #stage-badge { display: flex; flex-direction: column; gap: 12px; }

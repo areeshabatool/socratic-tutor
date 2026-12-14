@@ -1,8 +1,13 @@
 """Test suite for the Socratic tutor. Runs fully offline: MOCK_MODE=1 and network tripwires."""
 import os
+import tempfile
 
 os.environ["MOCK_MODE"] = "1"
 os.environ["TUTOR_PIN"] = "2468"
+# Never touch the real instance/ folder (student database, secret key): every test gets
+# its own temporary one (TutorTestCase.setUp); this one covers anything done at import.
+_IMPORT_DIR = tempfile.TemporaryDirectory(prefix="tutor-test-")
+os.environ["INSTANCE_DIR"] = _IMPORT_DIR.name
 
 import io
 import json
@@ -38,6 +43,7 @@ TEXT_LEAKS = ["MITOCHONDRIA", "m i t o c h o n d r i a", "airdnohcotim"]
 
 
 # Settings a developer's shell may set (a local .env is only read by `python app.py`).
+VOICE = {"X-Tutor-Client": "1"}  # the voice upload's basic CSRF header
 CLOUD_ENV = ("LLM_PROVIDER", "GROQ_API_KEY", "GROQ_MODEL", "STT_PROVIDER", "SECRET_KEY",
              "AI_DAILY_LIMIT", "WHISPER_MODEL")
 
@@ -54,6 +60,9 @@ class TutorTestCase(unittest.TestCase):
         for key in ("OLLAMA_MODEL", "OLLAMA_URL") + CLOUD_ENV:
             os.environ.pop(key, None)
         quota.reset_all()  # limits are per process: every test starts with fresh ones
+        tmp = tempfile.TemporaryDirectory(prefix="tutor-test-")  # a fresh, empty database
+        self.addCleanup(tmp.cleanup)
+        os.environ["INSTANCE_DIR"] = self.instance_dir = tmp.name
         app.app.testing = True
         self.client = app.app.test_client()
         self.net_post = mock.Mock(side_effect=AssertionError("network POST attempted"))
@@ -2126,7 +2135,7 @@ class VoiceInputTests(TutorTestCase):
 
     def post_multipart(self, data):
         boundary, body = encode_multipart(data)  # built in memory (the test client may spool)
-        return self.client.post("/api/transcribe", data=body,
+        return self.client.post("/api/transcribe", data=body, headers=VOICE,
                                 content_type=f"multipart/form-data; boundary={boundary}")
 
     def use_fake(self, **kw):
@@ -2273,7 +2282,8 @@ class VoiceInputTests(TutorTestCase):
             p.start()
         try:
             with self.assertNoLogs(level="DEBUG"):
-                res = self.client.post("/api/transcribe", data=body, content_type=content_type)
+                res = self.client.post("/api/transcribe", data=body, headers=VOICE,
+                                       content_type=content_type)
         finally:
             for p in reversed(patches):
                 p.stop()
@@ -2692,7 +2702,7 @@ class RateLimitTests(TutorTestCase):
                          .status_code, 429)
         boundary, body = encode_multipart({"session_id": sid, "audio": FileStorage(
             io.BytesIO(b"OggS" + b"\x01" * 100), "voice.ogg")})
-        res = self.client.post("/api/transcribe", data=body,
+        res = self.client.post("/api/transcribe", data=body, headers=VOICE,
                                content_type=f"multipart/form-data; boundary={boundary}")
         self.assertEqual(res.status_code, 429)
 
@@ -2788,7 +2798,7 @@ class GroqSpeechTests(TutorTestCase):
     def transcribe(self, sid, audio=AUDIO, filename="voice.ogg"):
         boundary, body = encode_multipart({"session_id": sid,
                                            "audio": FileStorage(io.BytesIO(audio), filename)})
-        return self.client.post("/api/transcribe", data=body,
+        return self.client.post("/api/transcribe", data=body, headers=VOICE,
                                 content_type=f"multipart/form-data; boundary={boundary}")
 
     @staticmethod
@@ -2867,7 +2877,8 @@ class PrivacyPageTests(TutorTestCase):
         self.assertEqual(res.status_code, 200)
         page = res.get_data(as_text=True)
         for needle in ("Nothing about guests", "Groq", "secret answer", "tutor PIN",
-                       "never sent to any AI", "offline (on this computer)"):
+                       "never sent to any AI", "offline (on this computer)",
+                       "Chats are never saved", "hashed", "delete your account"):
             self.assertIn(needle, page)
         self.assertNotRegex(page, r"(src=|href=|url\()\W?(https?:)?//")
         self.assertNotIn("innerHTML", page)
@@ -3013,7 +3024,7 @@ health = client.get("/api/health").get_json()
 sid = client.post("/api/session", json={"mode": "socratic", "problem": "Solve 2x = 9"}
                   ).get_json()["session_id"]
 chat = client.post("/api/chat", json={"session_id": sid, "message": "help"})
-voice = client.post("/api/transcribe", data={"session_id": sid,
+voice = client.post("/api/transcribe", headers={"X-Tutor-Client": "1"}, data={"session_id": sid,
                                              "audio": (__import__("io").BytesIO(b"OggS" + b"1" * 500),
                                                        "voice.ogg")})
 tutor_ai.warm_up()
@@ -3109,8 +3120,510 @@ class PythonAnywhereTests(TutorTestCase):
                     self.assertEqual(self.chat(sid).status_code, 200)
             boundary, body = encode_multipart({"session_id": sid, "audio": FileStorage(
                 io.BytesIO(b"OggS" + b"\x03" * 500), "voice.ogg")})
-            res = self.client.post("/api/transcribe", data=body,
+            res = self.client.post("/api/transcribe", data=body, headers=VOICE,
                                    content_type=f"multipart/form-data; boundary={boundary}")
             self.assertEqual(res.get_json(), {"text": "x is 4"})
         self.assertGreaterEqual(post.call_count, 5)
         self.assertEqual(self.net_get.call_count, 0)  # the health probe never ran
+
+
+# ---------------------------------------------------------------- student accounts (SQLite)
+
+import datetime as _dt
+import email.utils
+import sqlite3
+
+import accounts
+import db
+
+PASSWORD = "correct horse"
+
+
+class AccountTestCase(TutorTestCase):
+    def signup(self, username="alice_1", password=PASSWORD, audience="senior", client=None):
+        return (client or self.client).post(
+            "/api/signup", json={"username": username, "password": password, "audience": audience})
+
+    def login(self, username="alice_1", password=PASSWORD, client=None):
+        return (client or self.client).post("/api/login",
+                                            json={"username": username, "password": password})
+
+    def rows(self, sql, params=()):
+        conn = sqlite3.connect(config.database_path())
+        try:
+            return conn.execute(sql, params).fetchall()
+        finally:
+            conn.close()
+
+    def db_bytes(self):
+        return pathlib.Path(config.database_path()).read_bytes()
+
+    def uid(self, client=None):
+        with (client or self.client).session_transaction() as sess:
+            return sess.get("uid")
+
+    def solve(self, client=None):
+        """Start a Socratic session and solve it (secret 7.25)."""
+        c = client or self.client
+        sid = c.post("/api/session", json={"mode": "socratic", "problem": PROBLEM,
+                                           "secret_answer": SECRET}).get_json()["session_id"]
+        res = c.post("/api/chat", json={"session_id": sid, "message": "so x = 7.25"})
+        self.assertTrue(res.get_json()["solved"])
+        return sid
+
+
+class AccountTests(AccountTestCase):
+    # sign up
+    def test_signup_validation(self):
+        for name in ("ab", "a" * 21, "has space", "dash-name", "émile", "", "   ", 123, None):
+            with self.subTest(username=name):
+                res = self.client.post("/api/signup", json={"username": name, "password": PASSWORD,
+                                                            "audience": "senior"})
+                self.assertEqual(res.status_code, 400)
+                self.assertIn("error", res.get_json())
+        for password in ("1234567", "", None, 12345678, "x" * 201):
+            with self.subTest(password=password):
+                res = self.client.post("/api/signup", json={"username": "bob", "password": password,
+                                                            "audience": "senior"})
+                self.assertEqual(res.status_code, 400)
+        for audience in ("adult", None, ""):
+            with self.subTest(audience=audience):
+                self.assertEqual(self.signup("bob", audience=audience).status_code, 400)
+        for name in ("abc", "a" * 20, "Kid_2024", "___"):
+            with self.subTest(ok=name):
+                res = self.signup(name, password="12345678", client=app.app.test_client())
+                self.assertEqual(res.status_code, 201, res.get_data(as_text=True))
+        res = self.signup("junior_kid", audience="junior")
+        self.assertEqual(res.get_json(), {"logged_in": True, "username": "junior_kid",
+                                          "audience": "junior"})
+
+    def test_no_personal_details_asked_or_stored(self):
+        res = self.client.post("/api/signup", json={
+            "username": "carol", "password": PASSWORD, "audience": "senior",
+            "real_name": "Carol Smith", "email": "carol@example.org", "age": 11,
+            "birthday": "2015-01-02"})
+        self.assertEqual(res.status_code, 201)
+        columns = {r[1] for r in self.rows("PRAGMA table_info(users)")}
+        self.assertEqual(columns, {"id", "username", "password_hash", "audience", "created_on"})
+        raw = self.db_bytes()
+        for detail in (b"Carol Smith", b"carol@example.org", b"2015-01-02"):
+            self.assertNotIn(detail, raw)
+        page = self.client.get("/").get_data(as_text=True)
+        auth = page[page.index('id="auth"'):page.index('id="welcome"')]
+        self.assertNotRegex(auth, r'type="(email|date|tel)"')
+        for word in ("email", "birthday", "real name", "your name", "age"):
+            self.assertNotRegex(auth.lower(), rf'<label[^>]*>[^<]*{word}')
+
+    def test_duplicate_usernames_case_insensitive(self):
+        self.assertEqual(self.signup("Alice").status_code, 201)
+        for name in ("Alice", "alice", "ALICE"):
+            with self.subTest(name=name):
+                res = self.signup(name, client=app.app.test_client())
+                self.assertEqual(res.status_code, 409)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM users")[0][0], 1)
+        self.assertEqual(self.login("aLiCe", client=app.app.test_client()).status_code, 200)
+
+    def test_passwords_hashed_never_plain(self):
+        self.signup()
+        stored = self.rows("SELECT password_hash FROM users")[0][0]
+        self.assertNotEqual(stored, PASSWORD)
+        self.assertRegex(stored, r"^(scrypt|pbkdf2):")
+        from werkzeug.security import check_password_hash
+        self.assertTrue(check_password_hash(stored, PASSWORD))
+        self.assertNotIn(PASSWORD.encode(), self.db_bytes())
+        self.client.post("/api/account/password",
+                         json={"old_password": PASSWORD, "new_password": "brand new pass"})
+        self.assertNotIn(b"brand new pass", self.db_bytes())
+
+    def test_passwords_never_logged(self):
+        records = []
+        handler = logging.Handler(logging.DEBUG)
+        handler.emit = records.append
+        root = logging.getLogger()
+        old_level = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        try:
+            self.signup()
+            self.login(password="wrong password 1")
+            self.login()
+            self.client.post("/api/account/password",
+                             json={"old_password": "nope nope 2", "new_password": "x"})
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(old_level)
+        for record in records:
+            text = record.getMessage() + str(record.args)
+            for secret in (PASSWORD, "wrong password 1", "nope nope 2"):
+                self.assertNotIn(secret, text)
+
+    # log in / out, me
+    def test_login_success_and_failure(self):
+        self.signup()
+        self.client.post("/api/logout", json={})
+        for username, password in (("alice_1", "wrong password"), ("nobody", PASSWORD),
+                                   ("", PASSWORD), ("alice_1", ""), ("alice_1", None)):
+            with self.subTest(username=username, password=password):
+                res = self.client.post("/api/login", json={"username": username,
+                                                           "password": password})
+                self.assertEqual(res.status_code, 401)
+                self.assertEqual(res.get_json(), {"error": "Wrong username or password"})
+        self.assertEqual(self.client.get("/api/me").get_json(), {"logged_in": False})
+        res = self.login()
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json(), {"logged_in": True, "username": "alice_1",
+                                          "audience": "senior"})
+        self.assertEqual(self.client.get("/api/me").get_json()["username"], "alice_1")
+
+    def test_lockout_after_5_wrong_passwords_for_60_seconds(self):
+        self.signup()
+        clock = [1000.0]
+        with mock.patch("quota._now", lambda: clock[0]):
+            for _ in range(5):
+                self.assertEqual(self.login(password="bad password").status_code, 401)
+            res = self.login()  # even the right password is refused now
+            self.assertEqual(res.status_code, 429)
+            self.assertTrue(1 <= int(res.headers["Retry-After"]) <= 60)
+            self.assertNotIn("uid", self.client.get("/api/me").get_json())
+            # other usernames are not affected
+            self.signup("bob_2", client=app.app.test_client())
+            self.assertEqual(self.login("bob_2", client=app.app.test_client()).status_code, 200)
+            clock[0] += 59
+            self.assertEqual(self.login().status_code, 429)
+            clock[0] += 2  # 61 seconds later
+            self.assertEqual(self.login().status_code, 200)
+            # an unknown username locks the same way (the answer never reveals who exists)
+            for _ in range(5):
+                self.assertEqual(self.login("ghost").status_code, 401)
+            self.assertEqual(self.login("ghost").status_code, 429)
+            self.assertEqual(self.login("GHOST").status_code, 429)
+
+    def test_logout(self):
+        self.signup()
+        self.assertTrue(self.client.get("/api/me").get_json()["logged_in"])
+        res = self.client.post("/api/logout", json={})
+        self.assertEqual(res.get_json(), {"logged_in": False})
+        self.assertIsNone(self.uid())
+        self.assertEqual(self.client.get("/api/me").get_json(), {"logged_in": False})
+        self.assertEqual(self.client.get("/api/account/export").status_code, 401)
+        self.assertEqual(self.client.get("/api/activity/today").status_code, 401)
+
+    def test_me_for_guests_sets_no_cookie(self):
+        res = self.client.get("/api/me")
+        self.assertEqual(res.get_json(), {"logged_in": False})
+        self.assertEqual(res.headers.getlist("Set-Cookie"), [])
+
+    def test_cookie_holds_only_the_user_id(self):
+        res = self.signup()
+        cookies = [c for c in res.headers.getlist("Set-Cookie") if c.startswith("tutor_session=")]
+        self.assertEqual(len(cookies), 1)
+        cookie = cookies[0]
+        for flag in ("HttpOnly", "SameSite=Lax", "Expires="):
+            self.assertIn(flag, cookie)
+        value = cookie.split(";", 1)[0].split("=", 1)[1]
+        data = app.app.session_interface.get_signing_serializer(app.app).loads(value)
+        self.assertEqual(set(data) - {"_permanent"}, {"uid"})
+        self.assertIsInstance(data["uid"], int)
+        expires = email.utils.parsedate_to_datetime(cookie.split("Expires=", 1)[1].split(";")[0])
+        left = expires - _dt.datetime.now(_dt.timezone.utc)
+        self.assertLess(abs(left - _dt.timedelta(hours=12)), _dt.timedelta(minutes=2))
+        self.assertEqual(app.app.permanent_session_lifetime, _dt.timedelta(hours=12))
+        self.assertFalse(app.app.config["SESSION_REFRESH_EACH_REQUEST"])
+        # the session cookie never carries problems, answers or chats
+        sid = self.solve()
+        for r in (self.client.get("/api/me"), self.chat(sid, "and now?")):
+            for c in r.headers.getlist("Set-Cookie"):
+                self.assertNotIn(SECRET, c)
+
+    def test_secret_key_made_once_and_saved_in_instance(self):
+        os.environ.pop("SECRET_KEY", None)
+        self.signup()
+        path = pathlib.Path(self.instance_dir, "secret_key")
+        key = path.read_text(encoding="ascii")
+        self.assertRegex(key, r"^[0-9a-f]{64}$")
+        self.assertEqual(config.secret_key(), key)
+        self.assertEqual(config.secret_key(), key)
+        for name in ("app.py", "accounts.py", "config.py", "db.py"):
+            self.assertNotIn(key, (ROOT / name).read_text(encoding="utf-8"))
+        os.environ["SECRET_KEY"] = "from-the-environment"
+        self.assertEqual(config.secret_key(), "from-the-environment")
+
+    def test_instance_folder_git_ignored(self):
+        ignored = (ROOT / ".gitignore").read_text(encoding="utf-8").split()
+        self.assertIn("instance/", ignored)
+        self.assertEqual(pathlib.Path(config.database_path()).name, "tutor.db")
+        os.environ.pop("INSTANCE_DIR")
+        self.assertEqual(pathlib.Path(config.database_path()),
+                         ROOT / "instance" / "tutor.db")
+
+    def test_schema_version_tracked(self):
+        self.assertEqual(db.schema_version(), db.SCHEMA_VERSION)
+        self.assertEqual(self.rows("PRAGMA user_version")[0][0], db.SCHEMA_VERSION)
+        db._migrated.clear()  # a restart: migrating again changes nothing
+        self.assertEqual(db.schema_version(), db.SCHEMA_VERSION)
+        self.assertEqual({r[0] for r in self.rows(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")},
+            {"users", "activity"})
+
+    # basic CSRF protection
+    def test_state_changing_requests_must_send_json(self):
+        self.signup()
+        routes = [("POST", "/api/session"), ("POST", "/api/chat"), ("POST", "/api/reveal"),
+                  ("POST", "/api/visualize"), ("POST", "/api/signup"), ("POST", "/api/login"),
+                  ("POST", "/api/logout"), ("POST", "/api/account/password"),
+                  ("POST", "/api/activity/focus"), ("DELETE", "/api/account")]
+        for method, path in routes:
+            for kind in ("text/plain", "application/x-www-form-urlencoded", None):
+                with self.subTest(path=path, kind=kind):
+                    kw = {"data": "username=x&password=y"}
+                    if kind:
+                        kw["content_type"] = kind
+                    res = self.client.open(path, method=method, **kw)
+                    self.assertEqual(res.status_code, 415)
+        self.assertTrue(self.client.get("/api/me").get_json()["logged_in"])  # logout refused
+        # the multipart voice upload needs its own header instead
+        boundary, body = encode_multipart({"session_id": self.sid(),
+                                           "audio": FileStorage(io.BytesIO(b"OggS1"), "v.ogg")})
+        res = self.client.post("/api/transcribe", data=body,
+                               content_type=f"multipart/form-data; boundary={boundary}")
+        self.assertEqual(res.status_code, 403)
+        # another site's page can't post, even with JSON
+        res = self.client.post("/api/logout", json={}, headers={"Origin": "https://evil.example"})
+        self.assertEqual(res.status_code, 403)
+        res = self.client.post("/api/logout", json={}, headers={"Origin": "http://localhost"})
+        self.assertEqual(res.status_code, 200)
+
+    # change password, export, delete
+    def test_change_password(self):
+        self.assertEqual(self.client.post("/api/account/password", json={
+            "old_password": PASSWORD, "new_password": "new password 1"}).status_code, 401)
+        self.signup()
+        res = self.client.post("/api/account/password",
+                               json={"old_password": "wrong one!", "new_password": "new password 1"})
+        self.assertEqual(res.status_code, 403)
+        res = self.client.post("/api/account/password",
+                               json={"old_password": PASSWORD, "new_password": "short"})
+        self.assertEqual(res.status_code, 400)
+        res = self.client.post("/api/account/password",
+                               json={"old_password": PASSWORD, "new_password": "new password 1"})
+        self.assertEqual(res.get_json(), {"ok": True})
+        other = app.app.test_client()
+        self.assertEqual(self.login(client=other).status_code, 401)
+        self.assertEqual(self.login(password="new password 1", client=other).status_code, 200)
+
+    def test_wrong_old_password_counts_towards_the_lockout(self):
+        self.signup()
+        for _ in range(5):
+            self.client.post("/api/account/password",
+                             json={"old_password": "guess guess", "new_password": "whatever1"})
+        res = self.client.post("/api/account/password",
+                               json={"old_password": PASSWORD, "new_password": "whatever1"})
+        self.assertEqual(res.status_code, 429)
+
+    def test_export(self):
+        self.signup(audience="junior")
+        self.solve()
+        self.client.post("/api/activity/focus", json={"minutes": 25})
+        res = self.client.get("/api/account/export")
+        self.assertEqual(res.status_code, 200)
+        self.assertIn('attachment; filename="tutor-data-alice_1.json"',
+                      res.headers["Content-Disposition"])
+        data = res.get_json()
+        self.assertEqual(data["account"], {"username": "alice_1", "audience": "junior",
+                                           "created_on": db.today()})
+        self.assertEqual(data["activity"], [{"date": db.today(), "kind": "solved", "value": 1},
+                                            {"date": db.today(), "kind": "focus", "value": 25}])
+        text = res.get_data(as_text=True)
+        for hidden in ("password_hash", "scrypt", "pbkdf2", PASSWORD, SECRET, PROBLEM):
+            self.assertNotIn(hidden, text)
+
+    def test_delete_account_removes_every_row(self):
+        other = app.app.test_client()
+        self.signup("bob_2", client=other)
+        self.solve(client=other)
+        self.signup()
+        self.solve()
+        self.client.post("/api/activity/focus", json={"minutes": 10})
+        uid = self.uid()
+        self.assertEqual(self.client.open("/api/account", method="DELETE",
+                                          json={"password": "not it!"}).status_code, 403)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM users WHERE id = ?", (uid,))[0][0], 1)
+        res = self.client.open("/api/account", method="DELETE", json={"password": PASSWORD})
+        self.assertEqual(res.get_json(), {"deleted": True})
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM users WHERE id = ?", (uid,))[0][0], 0)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM activity WHERE user_id = ?",
+                                   (uid,))[0][0], 0)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM users")[0][0], 1)  # bob stays
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM activity")[0][0], 1)
+        self.assertEqual(self.client.get("/api/me").get_json(), {"logged_in": False})
+        self.assertEqual(self.login().status_code, 401)
+        self.assertEqual(self.signup().status_code, 201)  # the name is free again
+        self.assertNotEqual(self.uid(), uid)  # ids are never reused
+
+    def test_old_cookie_of_a_deleted_account_is_useless(self):
+        self.signup()
+        stolen = app.app.test_client()
+        cookie = self.client.get_cookie("tutor_session")
+        stolen.set_cookie("tutor_session", cookie.value)
+        self.assertTrue(stolen.get("/api/me").get_json()["logged_in"])
+        self.client.open("/api/account", method="DELETE", json={"password": PASSWORD})
+        self.signup("someone_new")
+        self.assertEqual(stolen.get("/api/me").get_json(), {"logged_in": False})
+        self.assertEqual(stolen.get("/api/account/export").status_code, 401)
+
+    # activity log
+    def test_activity_rows_contain_no_text(self):
+        self.signup()
+        sid = self.solve()
+        self.chat(sid, "x = 7.25 again")  # solved is recorded once per session
+        msid = self.sid("memorize")
+        for _ in range(4):  # steps 1, 2, 3, 3: finishing is recorded once
+            self.assertEqual(self.chat(msid, "Tell me about glucose please").status_code, 200)
+        self.client.post("/api/activity/focus", json={"minutes": 25})
+        columns = [r[1] for r in self.rows("PRAGMA table_info(activity)")]
+        self.assertEqual(columns, ["user_id", "date", "kind", "value"])
+        rows = self.rows("SELECT user_id, date, kind, value FROM activity")
+        self.assertEqual([r[2] for r in rows], ["solved", "memorized", "focus"])
+        for user_id, date, kind, value in rows:
+            self.assertEqual(user_id, self.uid())
+            self.assertRegex(date, r"^\d{4}-\d{2}-\d{2}$")
+            self.assertIn(kind, db.ACTIVITY_KINDS)
+            self.assertIsInstance(value, int)
+        self.assertEqual([r[3] for r in rows], [1, 3, 25])
+        raw = self.db_bytes()
+        for text in (PROBLEM, SECRET, MATERIAL, "glucose", "Tell me about", "x = 7.25",
+                     "photosynthesis", "Photosynthesis"):
+            self.assertNotIn(text.encode(), raw)
+        with self.assertRaises(ValueError):
+            db.add_activity(self.uid(), "chat", 1)
+        with self.assertRaises(ValueError):
+            db.add_activity(self.uid(), "solved", "Solve 4x + 1 = 30")
+        with self.assertRaises(sqlite3.IntegrityError):
+            with db.transaction() as conn:
+                conn.execute("INSERT INTO activity VALUES (?, ?, 'solved', 'some text')",
+                             (self.uid(), db.today()))
+
+    def test_focus_activity_validation_and_today(self):
+        self.assertEqual(self.client.post("/api/activity/focus",
+                                          json={"minutes": 25}).status_code, 401)
+        self.signup()
+        for minutes in (0, 121, -5, "25", 2.5, True, None):
+            with self.subTest(minutes=minutes):
+                self.assertEqual(self.client.post("/api/activity/focus",
+                                                  json={"minutes": minutes}).status_code, 400)
+        self.client.post("/api/activity/focus", json={"minutes": 25})
+        res = self.client.post("/api/activity/focus", json={"minutes": 15})
+        expected = {"date": db.today(), "focus_sessions": 2, "focus_minutes": 40,
+                    "solved": 0, "memorized": 0}
+        self.assertEqual(res.get_json(), expected)
+        self.assertEqual(self.client.get("/api/activity/today").get_json(), expected)
+
+    def test_recording_failure_never_breaks_the_tutor(self):
+        self.signup()
+        with mock.patch("db.add_activity", side_effect=sqlite3.OperationalError("disk full")):
+            with self.assertLogs("accounts", level="WARNING") as logs:
+                self.solve()
+        self.assertNotIn(PROBLEM, " ".join(logs.output))
+
+    # guests
+    def test_guests_use_the_tutor_and_nothing_is_saved(self):
+        os.environ.pop("SECRET_KEY", None)
+        sid = self.solve()
+        self.assertEqual(self.reveal(sid, PIN).status_code, 200)
+        msid = self.sid("memorize")
+        for _ in range(3):
+            self.assertEqual(self.chat(msid).status_code, 200)
+        self.assertEqual(self.client.get("/api/me").get_json(), {"logged_in": False})
+        self.assertEqual(self.client.post("/api/activity/focus",
+                                          json={"minutes": 5}).status_code, 401)
+        self.assertEqual(list(pathlib.Path(self.instance_dir).iterdir()), [])  # no DB, no key
+
+    # isolation
+    def test_user_a_never_reads_or_changes_user_b(self):
+        a, b = app.app.test_client(), app.app.test_client()
+        self.signup("alice_1", client=a)
+        self.signup("bob_2", password="bobs password", client=b)
+        a_id, b_id = self.uid(a), self.uid(b)
+        a_sid = self.solve(client=a)
+        a.post("/api/activity/focus", json={"minutes": 30})
+        # B (and a guest) can't use A's tutor session
+        guest = app.app.test_client()
+        for client in (b, guest):
+            self.assertEqual(client.post("/api/chat", json={"session_id": a_sid,
+                                                            "message": "hi"}).status_code, 404)
+            self.assertEqual(client.post("/api/reveal", json={"session_id": a_sid,
+                                                              "pin": PIN}).status_code, 404)
+            boundary, body = encode_multipart({"session_id": a_sid, "audio": FileStorage(
+                io.BytesIO(b"OggS" + b"1" * 100), "v.ogg")})
+            self.assertEqual(client.post("/api/transcribe", data=body, headers=VOICE,
+                                         content_type=f"multipart/form-data; boundary={boundary}"
+                                         ).status_code, 404)
+        # B sees only B's data, whatever ids B sends
+        export = b.get("/api/account/export", query_string={"user_id": a_id}).get_json()
+        self.assertEqual(export["account"]["username"], "bob_2")
+        self.assertEqual(export["activity"], [])
+        self.assertEqual(b.get("/api/activity/today", query_string={"user_id": a_id}
+                               ).get_json()["focus_sessions"], 0)
+        b.post("/api/activity/focus", json={"minutes": 5, "user_id": a_id})
+        # B can't change or delete A with B's own password, or with A's
+        for body in ({"old_password": "bobs password", "new_password": "hacked pass",
+                      "user_id": a_id, "username": "alice_1"},
+                     {"old_password": PASSWORD, "new_password": "hacked pass", "user_id": a_id}):
+            b.post("/api/account/password", json=body)
+        b.open("/api/account", method="DELETE", json={"password": PASSWORD, "user_id": a_id})
+        self.assertEqual(self.login("alice_1", client=app.app.test_client()).status_code, 200)
+        self.assertEqual(self.rows("SELECT kind, value FROM activity WHERE user_id = ? "
+                                   "ORDER BY rowid", (a_id,)), [("solved", 1), ("focus", 30)])
+        self.assertEqual(self.rows("SELECT kind, value FROM activity WHERE user_id = ?",
+                                   (b_id,)), [("focus", 5)])
+        # a forged cookie for A's id is rejected (it is signed)
+        forged = app.app.test_client()
+        forged.set_cookie("tutor_session", '{"uid": %d}' % a_id)
+        self.assertEqual(forged.get("/api/me").get_json(), {"logged_in": False})
+        # A's own session still works for A
+        self.assertEqual(a.post("/api/chat", json={"session_id": a_sid,
+                                                   "message": "thanks"}).status_code, 200)
+
+    def test_login_starts_fresh_tutor_sessions(self):
+        guest_sid = self.sid()
+        self.signup()
+        self.assertEqual(self.chat(guest_sid).status_code, 404)  # a guest session isn't theirs
+        self.assertEqual(self.chat(self.sid()).status_code, 200)
+
+
+class AccountFrontendTests(AccountTestCase):
+    def test_auth_screen_and_account_menu(self):
+        page = self.frontend()
+        for needle in ('id="auth"', 'id="auth-form"', 'data-auth-tab="login"',
+                       'data-auth-tab="signup"', 'id="auth-username"', 'autocomplete="username"',
+                       'id="auth-password"', 'data-auth-audience="junior"',
+                       'data-auth-audience="senior"', ">Continue as guest<",
+                       'id="account-btn"', ">Change password<", ">Download my data<",
+                       'href="/api/account/export"', ">Delete account<", ">Log out<",
+                       'id="login-btn"', '"/api/signup"', '"/api/login"', '"/api/logout"',
+                       '"/api/me"', '"/api/account/password"', '"DELETE", "/api/account"',
+                       '"/api/activity/today"', '"/api/activity/focus"', ".auth {",
+                       ".link-btn {", ".btn-danger { color: var(--bad); }"):
+            self.assertIn(needle, page)
+        self.assertNotIn("innerHTML", page)
+        self.assertNotIn("sessionStorage", page)
+        self.assertRegex(page, r'<section id="welcome"[^>]*hidden>')  # auth decides first
+
+    def test_requests_send_json_and_the_voice_header(self):
+        page = self.frontend()
+        self.assertIn('if (body === undefined && method !== "GET") body = {};', page)
+        self.assertIn('opts.headers["Content-Type"] = "application/json";', page)
+        self.assertIn('headers: { "X-Tutor-Client": "1" }', page)
+
+    def test_logged_in_focus_stats_come_from_the_server(self):
+        page = self.frontend().replace("\r\n", "\n")
+        self.assertIn("function todayStats() { return (account.user && timer.server) || timer.data; }",
+                      page)
+        finish = re.search(r"function finishStage\(\) \{(.*?)\n  \}", page, re.S).group(1)
+        self.assertIn("if (account.user) {\n        recordFocus(minutes);", finish)
+        render = page[page.index("var stats = todayStats();"):]
+        self.assertIn("var n = stats.sessions;", render)
+        self.assertIn("stats.minutes", render)
+        # the server stats are never written to browser storage
+        record = re.search(r"function recordFocus\(minutes\) \{(.*?)\n  \}", page, re.S).group(1)
+        self.assertNotIn("saveTimerData", record)

@@ -77,6 +77,37 @@
       <button id="sw-pill" class="timer-pill sw-pill" type="button" aria-controls="focus-timer" hidden>00:00</button>
       <button id="focus-btn" class="btn btn-ghost" type="button" aria-expanded="false" aria-controls="focus-timer"><span aria-hidden="true">⏱</span> Focus</button>
       <button id="install-btn" class="btn btn-ghost" type="button" hidden><span aria-hidden="true">📲</span> Install app</button>
+      <button id="login-btn" class="btn btn-ghost" type="button" hidden><span aria-hidden="true">👤</span> Log in</button>
+      <div id="account" class="menu-wrap" hidden>
+        <button id="account-btn" class="btn btn-ghost" type="button" aria-expanded="false" aria-controls="account-panel"><span aria-hidden="true">👤</span> <span id="account-name"></span></button>
+        <div id="account-panel" class="settings-panel account-panel" role="dialog" aria-labelledby="account-title" hidden>
+          <div class="settings-head">
+            <h2 id="account-title" class="card-title">My account</h2>
+            <button id="account-close" class="btn btn-ghost btn-icon" type="button" aria-label="Close account menu">✕</button>
+          </div>
+          <p class="hint">Saved: your username, your password (scrambled) and progress numbers. Never your chats, problems or answers.</p>
+          <div class="account-actions">
+            <button id="pw-open" class="btn btn-secondary" type="button" aria-expanded="false" aria-controls="pw-form">Change password</button>
+            <a id="export-link" class="btn btn-secondary" href="/api/account/export" download>Download my data</a>
+            <button id="delete-open" class="btn btn-secondary btn-danger" type="button" aria-expanded="false" aria-controls="delete-form">Delete account</button>
+            <button id="logout-btn" class="btn btn-secondary" type="button">Log out</button>
+          </div>
+          <form id="pw-form" class="account-form" novalidate hidden>
+            <label for="pw-old">Current password</label>
+            <input id="pw-old" type="password" autocomplete="current-password" maxlength="200">
+            <label for="pw-new">New password (at least 8 characters)</label>
+            <input id="pw-new" type="password" autocomplete="new-password" maxlength="200">
+            <button class="btn btn-primary" type="submit">Save new password</button>
+          </form>
+          <form id="delete-form" class="account-form" novalidate hidden>
+            <p class="status-msg bad">This deletes your account and all your progress. It can't be undone.</p>
+            <label for="delete-pw">Your password</label>
+            <input id="delete-pw" type="password" autocomplete="current-password" maxlength="200">
+            <button class="btn btn-secondary btn-danger" type="submit">Delete my account</button>
+          </form>
+          <p id="account-msg" class="status-msg" role="status" hidden></p>
+        </div>
+      </div>
       <div class="settings">
         <button id="settings-btn" class="btn btn-ghost" type="button" aria-expanded="false" aria-controls="settings-panel"><span aria-hidden="true">⚙</span> Settings</button>
         <div id="settings-panel" class="settings-panel" role="dialog" aria-labelledby="settings-title" hidden>
@@ -120,8 +151,41 @@
 
 <main id="main" class="page" tabindex="-1">
 
+  <!-- ---------- log in / sign up (optional: guests use the tutor without an account) -->
+  <section id="auth" class="auth" aria-labelledby="auth-title" hidden>
+    <div class="card auth-card">
+      <span class="auth-mark" aria-hidden="true">🦉</span>
+      <h1 id="auth-title" class="welcome-title">Welcome to Socratic Tutor</h1>
+      <p class="welcome-sub">Log in to keep track of your progress, or start right away as a guest.</p>
+      <p id="auth-note" class="status-msg ok" role="status" hidden></p>
+      <div id="auth-tabs" class="segmented compact" role="group" aria-label="Log in or sign up">
+        <button type="button" data-auth-tab="login" aria-pressed="true">Log in</button>
+        <button type="button" data-auth-tab="signup" aria-pressed="false">Sign up</button>
+      </div>
+      <form id="auth-form" novalidate>
+        <label for="auth-username">Username</label>
+        <input id="auth-username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="20">
+        <p id="auth-username-hint" class="hint" hidden>3-20 letters, digits or underscores. Please don't use your real name.</p>
+        <label for="auth-password">Password</label>
+        <input id="auth-password" type="password" autocomplete="current-password" maxlength="200">
+        <p id="auth-password-hint" class="hint" hidden>At least 8 characters.</p>
+        <div id="auth-audience-wrap" hidden>
+          <span class="field-label" id="auth-audience-label">Who's learning?</span>
+          <div id="auth-audience" class="segmented compact" role="group" aria-labelledby="auth-audience-label">
+            <button type="button" data-auth-audience="junior" aria-pressed="false">Junior · 8-12</button>
+            <button type="button" data-auth-audience="senior" aria-pressed="true">Senior · 13+</button>
+          </div>
+        </div>
+        <p id="auth-error" class="status-msg bad" role="alert" hidden></p>
+        <button id="auth-submit" class="btn btn-primary auth-submit" type="submit">Log in</button>
+      </form>
+      <button id="guest-btn" class="link-btn" type="button">Continue as guest</button>
+      <p class="hint">No email or real name needed. As a guest, nothing is saved.</p>
+    </div>
+  </section>
+
   <!-- ---------- welcome: choose the audience -->
-  <section id="welcome" class="welcome" aria-labelledby="welcome-title">
+  <section id="welcome" class="welcome" aria-labelledby="welcome-title" hidden>
     <h1 id="welcome-title" class="welcome-title">Who's learning today?</h1>
     <p class="welcome-sub">Pick the style that fits. You can change it later from the top bar.</p>
     <div class="audience-cards">

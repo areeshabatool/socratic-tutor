@@ -10,13 +10,17 @@ are never hard-coded: set them in the environment, or locally in a .env file (se
     GROQ_MODEL      Groq chat model (default "openai/gpt-oss-20b")
     STT_PROVIDER    "local" (default: faster-whisper on this machine) or "groq"
     TUTOR_PIN       PIN that reveals a tutor-set answer (unset: reveal is off)
-    SECRET_KEY      Flask secret key (unset: a random key per process)
+    SECRET_KEY      Flask secret key (unset: made once with secrets.token_hex(32) and saved in
+                    <INSTANCE_DIR>/secret_key, never in code)
+    INSTANCE_DIR    folder for local data: the SQLite database tutor.db and secret_key
+                    (default: the instance/ folder next to this file; git-ignored)
     AI_DAILY_LIMIT  AI requests per day before the tutor rests until tomorrow (default 800)
     OLLAMA_URL, OLLAMA_MODEL, WHISPER_MODEL, MOCK_MODE: see CLAUDE.md
 """
 import logging
 import os
 import secrets
+import threading
 
 log = logging.getLogger("config")
 
@@ -89,12 +93,58 @@ def tutor_pin() -> str:
     return os.environ.get("TUTOR_PIN", "")
 
 
-_fallback_secret_key = secrets.token_hex(32)
+PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+SECRET_KEY_FILE = "secret_key"
+DATABASE_FILE = "tutor.db"
+
+
+def instance_dir() -> str:
+    """Folder for local data (database and secret key). Git-ignored: never committed."""
+    return _get("INSTANCE_DIR") or os.path.join(PROJECT_DIR, "instance")
+
+
+def database_path() -> str:
+    return os.path.join(instance_dir(), DATABASE_FILE)
+
+
+_key_cache = {}
+_key_lock = threading.Lock()
+
+
+def _read_key(path):
+    try:
+        with open(path, encoding="ascii") as fh:
+            key = fh.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return key if len(key) >= 32 else ""
 
 
 def secret_key() -> str:
-    """SECRET_KEY, or a random key made once per process (fine: the app keeps no cookie data)."""
-    return _get("SECRET_KEY") or _fallback_secret_key
+    """SECRET_KEY from the environment, else the key in <INSTANCE_DIR>/secret_key, made once
+    with secrets.token_hex(32) (file mode 600). It signs the login cookie, so it must survive
+    restarts. If the folder can't be written, a random key per process (logins then end at
+    restart)."""
+    key = _get("SECRET_KEY")
+    if key:
+        return key
+    path = os.path.join(instance_dir(), SECRET_KEY_FILE)
+    with _key_lock:
+        if path in _key_cache:
+            return _key_cache[path]
+        key = _read_key(path)
+        if not key:
+            key = secrets.token_hex(32)
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="ascii") as fh:
+                    fh.write(key)
+            except OSError:
+                log.warning("Could not save the secret key in %s; using a key for this run only",
+                            instance_dir())
+        _key_cache[path] = key
+        return key
 
 
 def ai_daily_limit() -> int:

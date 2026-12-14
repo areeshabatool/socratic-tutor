@@ -3,3 +3,7 @@ venv/
 __pycache__/
 *.pyc
 .env
+# local student database and the generated secret key: NEVER commit
+instance/
+*.db
+*.sqlite3

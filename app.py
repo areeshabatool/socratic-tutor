@@ -1,10 +1,12 @@
 """Flask server for the Socratic Hint-Ladder & Active Recall Tutor.
 
 Stage/step progression lives here and is fully deterministic; the model never decides it.
-Sessions are kept server-side only (never in Flask's cookie session).
+Tutor sessions are kept server-side only. Flask's cookie session holds ONLY the logged-in
+student's user id (accounts.py); chats, problems and answers are never stored anywhere.
 Runs the same code offline on a laptop (python app.py, Ollama + local Whisper) and online
 (gunicorn behind Render's proxy, Groq): see config.py for the settings.
 """
+import datetime
 import hmac
 import io
 import mimetypes
@@ -12,11 +14,14 @@ import secrets
 import threading
 from collections import OrderedDict
 
+from urllib.parse import urlsplit
+
 from flask import Flask, Request, jsonify, render_template, request, send_from_directory
 from flask.sessions import SecureCookieSessionInterface
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+import accounts
 import config
 import quota
 import speech
@@ -33,6 +38,10 @@ TOO_FAST = ("You're sending messages very fast. Take a short break and try again
             "in a few minutes.")
 PIN_LOCKED = "Too many wrong PIN attempts from this device. Please try again in an hour."
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1", "[::1]")
+STATE_CHANGING = ("POST", "PUT", "PATCH", "DELETE")
+# Voice uploads are multipart, so they prove they come from this page with a custom header
+# instead (a cross-site form can't set one; fetch from another site would need CORS).
+VOICE_HEADER = "X-Tutor-Client"
 
 MAX_UPLOAD_BYTES = speech.MAX_AUDIO_BYTES + 64 * 1024  # the audio plus the multipart fields
 
@@ -58,11 +67,20 @@ def is_local_host(host) -> bool:
 
 
 class TutorSessionInterface(SecureCookieSessionInterface):
-    """Cookies are Secure (HTTPS only) everywhere except on localhost. The app stores
-    nothing in cookies today; this keeps any future cookie safe by default."""
+    """The login cookie: Secure (HTTPS only) everywhere except on localhost, signed with
+    config.secret_key() read at call time (SECRET_KEY, else instance/secret_key)."""
 
     def get_cookie_secure(self, app):
         return not is_local_host(request.host)
+
+    def get_signing_serializer(self, app):
+        app.secret_key = config.secret_key()
+        return super().get_signing_serializer(app)
+
+    def open_session(self, app, request):
+        if not request.cookies.get(self.get_cookie_name(app)):
+            return self.session_class()  # a guest: no key needed, nothing to read
+        return super().open_session(app, request)
 
 
 # Windows and some servers don't know .webmanifest: browsers want this type for the PWA manifest.
@@ -75,12 +93,15 @@ app.session_interface = TutorSessionInterface()
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
 app.config.update(
     MAX_CONTENT_LENGTH=256 * 1024,
-    SECRET_KEY=config.secret_key(),
+    SESSION_COOKIE_NAME="tutor_session",
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
+    PERMANENT_SESSION_LIFETIME=datetime.timedelta(hours=12),
+    SESSION_REFRESH_EACH_REQUEST=False,  # 12 hours from login, not from the last click
     DEBUG=False,  # never on: the debugger would let anyone run code on the server
 )
 app.debug = False
+app.register_blueprint(accounts.bp)
 
 _sessions = OrderedDict()
 _lock = threading.Lock()
@@ -93,6 +114,24 @@ def _error(message, status):
 @app.errorhandler(HTTPException)
 def _http_error(exc):
     return _error(exc.description or exc.name, exc.code)
+
+
+@app.before_request
+def _basic_csrf_protection():
+    """Every state-changing /api request must send JSON (an HTML form on another site can't),
+    except the voice upload, which must send VOICE_HEADER. A request that says it comes
+    from another site (Origin) is refused too."""
+    if request.method not in STATE_CHANGING or not request.path.startswith("/api/"):
+        return None
+    origin = request.headers.get("Origin")
+    if origin and urlsplit(origin).netloc.lower() != request.host.lower():
+        return _error("Requests from other sites are not allowed", 403)
+    if request.path == "/api/transcribe":
+        if request.headers.get(VOICE_HEADER) != "1":
+            return _error(f"Voice uploads must send the {VOICE_HEADER} header", 403)
+    elif not request.is_json:
+        return _error("Requests must send JSON (Content-Type: application/json)", 415)
+    return None
 
 
 def _body():
@@ -125,8 +164,12 @@ def _unavailable(exc, secret=None):
 
 
 def _get_session(sid):
-    """Caller must hold _lock."""
-    return _sessions.get(sid) if isinstance(sid, str) else None
+    """The tutor session, only for the student who started it (a guest's session for guests,
+    a logged-in student's only for them). Caller must hold _lock."""
+    session = _sessions.get(sid) if isinstance(sid, str) else None
+    if session is None or session["user_id"] != accounts.current_user_id():
+        return None
+    return session
 
 
 @app.get("/")
@@ -224,6 +267,9 @@ def create_session():
         "solved": False,
         "history": [],
         "failed_pin_attempts": 0,
+        "turns": 0,
+        "user_id": accounts.current_user_id(),  # None for a guest: nothing is recorded
+        "finished": False,  # memorize: the last step was reached (recorded once)
     }
     with _lock:
         while len(_sessions) >= MAX_SESSIONS:
@@ -288,14 +334,26 @@ def chat():
         return _unavailable(exc, secret)  # stage is NOT advanced
 
     with _lock:
+        newly_solved = solved_now and not session["solved"]
+        newly_finished = mode == "memorize" and stage == max_stage and not session["finished"]
         session["stage"] = min(stage + 1, max_stage)
         session["solved"] = session["solved"] or solved_now
+        session["finished"] = session["finished"] or newly_finished
+        session["turns"] += 1
         session["history"].extend([
             {"role": "user", "content": message},
             {"role": "assistant", "content": reply},
         ])
         del session["history"][:-MAX_HISTORY]
         solved = session["solved"]
+        user_id, turns = session["user_id"], session["turns"]
+
+    # Progress for logged-in students: ONLY the kind, the date and a number (the messages it
+    # took). Never the chat, the problem, the answer or the material.
+    if newly_solved:
+        accounts.record(user_id, "solved", turns)
+    if newly_finished:
+        accounts.record(user_id, "memorized", turns)
 
     return jsonify({
         "reply": reply,
@@ -409,6 +467,5 @@ def start_warm_up():
 if __name__ == "__main__":
     # Local run on the laptop. Online, gunicorn imports app:app instead (see render.yaml).
     config.load_env_file()
-    app.config["SECRET_KEY"] = config.secret_key()  # .env may have set it
     start_warm_up()
     app.run(host="127.0.0.1", port=5000, debug=False)
