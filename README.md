@@ -2,6 +2,8 @@
 
 # Socratic Hint-Ladder & Active Recall Tutor
 
+**Live demo: [https://areesha1batool.pythonanywhere.com](https://areesha1batool.pythonanywhere.com)**
+
 A private AI tutor for school students that guides them to the answer with a ladder of hints and never hands out homework answers. It runs offline on a laptop (Ollama) or online as a public website (Groq on Render), with the same code.
 
 ![Screenshot of the tutor UI](docs/screenshot.png)
