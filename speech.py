@@ -57,7 +57,7 @@ def _load_model():
                 from faster_whisper import WhisperModel  # only needed for real transcription
             except ImportError as exc:
                 raise SpeechUnavailable(
-                    "Voice input needs faster-whisper. Run: pip install -r requirements.txt"
+                    "Voice input needs faster-whisper. Run: pip install -r requirements-local.txt"
                 ) from exc
             name = whisper_model_name()
             try:

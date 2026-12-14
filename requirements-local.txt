@@ -1,0 +1,7 @@
+# Local (offline) mode on a laptop: everything in requirements.txt plus offline voice input.
+# The website uses Groq for voice (STT_PROVIDER=groq), so it only needs requirements.txt.
+-r requirements.txt
+faster-whisper
+# not a new dependency: caps faster-whisper's own audio decoder. PyAV 19 removed an
+# argument that faster-whisper 1.2.1 passes, which breaks every transcription.
+av<19

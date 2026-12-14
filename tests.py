@@ -2967,3 +2967,150 @@ class PwaTests(TutorTestCase):
         self.assertIn('$("install-btn").hidden = !canPrompt;', page)
         self.assertIn("Add to Home Screen", page)
         self.assertRegex(page, r'<p id="install-ios" class="hint" hidden>')
+
+
+# ---------------------------------------------------------------- PythonAnywhere hosting
+
+# Run in a fresh interpreter: loads deploy/pythonanywhere_wsgi_example.py exactly as
+# PythonAnywhere would, with faster-whisper impossible to import and every request mocked.
+_PA_SCRIPT = r'''
+import json, runpy, sys
+from unittest import mock
+
+class BlockFasterWhisper:
+    attempts = []
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in ("faster_whisper", "ctranslate2", "av"):
+            self.attempts.append(name)
+            raise ImportError(f"{name} is not installed")
+        return None
+
+blocker = BlockFasterWhisper()
+sys.meta_path.insert(0, blocker)
+for name in list(sys.modules):
+    if name.split(".")[0] in ("faster_whisper", "ctranslate2", "av"):
+        del sys.modules[name]
+sys.path.insert(0, sys.argv[2])
+
+import requests
+urls = []
+def fake_post(url, **kw):
+    urls.append(url)
+    res = mock.Mock(status_code=200)
+    res.json.return_value = ({"text": "x equals five", "duration": 2.0} if "/audio/" in url
+                             else {"choices": [{"message": {"content": "What do you notice?"}}]})
+    return res
+def fake_get(url, **kw):
+    urls.append(url)
+    raise AssertionError("GET " + url)
+requests.post, requests.get = fake_post, fake_get
+
+wsgi = runpy.run_path(sys.argv[1])
+application = wsgi["application"]
+import app, tutor_ai
+client = application.test_client()
+health = client.get("/api/health").get_json()
+sid = client.post("/api/session", json={"mode": "socratic", "problem": "Solve 2x = 9"}
+                  ).get_json()["session_id"]
+chat = client.post("/api/chat", json={"session_id": sid, "message": "help"})
+voice = client.post("/api/transcribe", data={"session_id": sid,
+                                             "audio": (__import__("io").BytesIO(b"OggS" + b"1" * 500),
+                                                       "voice.ogg")})
+tutor_ai.warm_up()
+print(json.dumps({
+    "flask_app": application is app.app,
+    "health": health,
+    "warm_up_thread": app.start_warm_up() is not None,
+    "chat": chat.status_code,
+    "voice": [voice.status_code, voice.get_json()],
+    "urls": urls,
+    "import_attempts": blocker.attempts,
+}))
+'''
+
+
+class PythonAnywhereTests(TutorTestCase):
+    WSGI = ROOT / "deploy" / "pythonanywhere_wsgi_example.py"
+
+    def test_requirements_stay_small(self):
+        web = (ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
+        for heavy in ("faster-whisper", "faster_whisper", "av<19", "ctranslate2"):
+            self.assertNotIn(heavy, web)
+        for needed in ("flask", "requests"):
+            self.assertRegex(web, rf"(?m)^{needed}\b")
+        local = (ROOT / "requirements-local.txt").read_text(encoding="utf-8")
+        for line in ("-r requirements.txt", "faster-whisper", "av<19"):
+            self.assertRegex(local, rf"(?m)^{re.escape(line)}$")
+
+    def test_wsgi_example_has_placeholders_only(self):
+        text = self.WSGI.read_text(encoding="utf-8")
+        for key, value in (("LLM_PROVIDER", '"groq"'), ("STT_PROVIDER", '"groq"')):
+            self.assertIn(f'os.environ["{key}"] = {value}', text)
+        for key in ("GROQ_API_KEY", "TUTOR_PIN", "SECRET_KEY"):
+            self.assertRegex(text, rf'os\.environ\["{key}"\] = "PLACEHOLDER[^"]*"')
+        self.assertNotIn("gsk_", text)
+        self.assertIn("sys.path.insert(0, PROJECT_DIR)", text)
+        code = [line for line in text.splitlines() if line.strip()]
+        self.assertTrue(code[-1].startswith("from app import app as application"))
+        guide = (ROOT / "deploy" / "PYTHONANYWHERE.md").read_text(encoding="utf-8")
+        for step in ("pip install -r requirements.txt", "Manual configuration",
+                     "pythonanywhere_wsgi_example.py", "git pull", "Reload",
+                     "Run until 1 month from today"):
+            self.assertIn(step, guide)
+        self.assertIn("deploy/PYTHONANYWHERE.md", (ROOT / "README.md").read_text(encoding="utf-8"))
+
+    def test_deploy_folder_has_no_secrets(self):
+        key_re = re.compile("gsk" + r"_[A-Za-z0-9]{20,}")
+        for path in (ROOT / "deploy").iterdir():
+            with self.subTest(file=path.name):
+                self.assertIsNone(key_re.search(path.read_text(encoding="utf-8")))
+
+    def test_wsgi_app_runs_with_groq_and_without_faster_whisper(self):
+        import subprocess
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("MOCK_MODE", "TUTOR_PIN", "OLLAMA_URL", "OLLAMA_MODEL") + CLOUD_ENV}
+        out = subprocess.run([sys.executable, "-c", _PA_SCRIPT, str(self.WSGI), str(ROOT)],
+                             capture_output=True, text=True, env=env, cwd=str(ROOT), timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        result = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertTrue(result["flask_app"])
+        self.assertEqual(result["health"]["provider"], "groq")
+        self.assertEqual(result["health"]["ollama"], "skipped")
+        self.assertIs(result["health"]["mock_mode"], False)
+        self.assertFalse(result["warm_up_thread"])
+        self.assertEqual(result["chat"], 200)
+        self.assertEqual(result["voice"], [200, {"text": "x equals five"}])
+        self.assertEqual(result["import_attempts"], [])  # faster-whisper never even tried
+        self.assertTrue(result["urls"])
+        for url in result["urls"]:
+            self.assertTrue(url.startswith("https://api.groq.com/"), url)
+
+    def test_groq_mode_never_reaches_ollama(self):
+        os.environ.update(MOCK_MODE="0", LLM_PROVIDER="groq", STT_PROVIDER="groq",
+                          GROQ_API_KEY=FAKE_KEY)
+
+        def groq_only(url, **kw):
+            self.assertTrue(url.startswith("https://api.groq.com/"), url)
+            if "/audio/" in url:
+                res = mock.Mock(status_code=200)
+                res.json.return_value = {"text": "x is 4", "duration": 1.0}
+                return res
+            return _groq_chat_response("What do you notice about both sides?")
+
+        with mock.patch("tutor_ai.requests.post", side_effect=groq_only) as post, \
+                mock.patch("speech._load_model", side_effect=AssertionError("local Whisper")), \
+                mock.patch("tutor_ai._call_ollama", side_effect=AssertionError("Ollama")):
+            self.assertEqual(self.client.get("/api/health").get_json()["ollama"], "skipped")
+            self.assertIsNone(app.start_warm_up())
+            tutor_ai.warm_up()
+            for mode in ("socratic", "memorize"):
+                sid = self.sid(mode)
+                for _ in range(2):
+                    self.assertEqual(self.chat(sid).status_code, 200)
+            boundary, body = encode_multipart({"session_id": sid, "audio": FileStorage(
+                io.BytesIO(b"OggS" + b"\x03" * 500), "voice.ogg")})
+            res = self.client.post("/api/transcribe", data=body,
+                                   content_type=f"multipart/form-data; boundary={boundary}")
+            self.assertEqual(res.get_json(), {"text": "x is 4"})
+        self.assertGreaterEqual(post.call_count, 5)
+        self.assertEqual(self.net_get.call_count, 0)  # the health probe never ran

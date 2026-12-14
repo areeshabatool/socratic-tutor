@@ -18,13 +18,15 @@ Flask app that coaches school students with hints and active recall and never gi
 - `static/js/app.js`: frontend logic (intro splash, audience labels, chat, stage badge, read-aloud, voice input, Visual Story, reveal, settings, focus timer + stopwatch tabs, quotes, error toast, solved celebration)
 - `static/data/quotes.json`: original motivational lines `{senior: 120, junior: 80, roman_ur: 60}`, each <= 16 words, no duplicates, no Urdu script (`QuoteTests`)
 - `tests.py`: unittest suite
-- `requirements.txt`: flask, requests, faster-whisper, gunicorn (non-Windows only: the production server) (the only allowed third-party deps; everything else is stdlib). Plus the constraint `av<19` on faster-whisper's own decoder (PyAV 19 breaks faster-whisper 1.2.1's `decode_audio`); not a new dependency
+- `requirements.txt` (website, kept small): flask, requests, gunicorn (non-Windows only: Render's server). `requirements-local.txt` (laptop): `-r requirements.txt` + faster-whisper + the constraint `av<19` on faster-whisper's own decoder (PyAV 19 breaks faster-whisper 1.2.1's `decode_audio`; not a new dependency). These are the only allowed third-party deps; everything else is stdlib. faster-whisper NEVER goes back into `requirements.txt` (`PythonAnywhereTests`)
+- `deploy/pythonanywhere_wsgi_example.py`: PythonAnywhere WSGI file (sets `LLM_PROVIDER`/`STT_PROVIDER=groq` and PLACEHOLDER secrets, ends with `from app import app as application`); `deploy/PYTHONANYWHERE.md`: beginner hosting guide (linked from README Setup)
 
 ## Run / test
-- Install: `pip install -r requirements.txt`, then once `python speech.py` (downloads the Whisper model)
+- Install (laptop): `pip install -r requirements-local.txt`, then once `python speech.py` (downloads the Whisper model). Website: `pip install -r requirements.txt` only
 - Run locally: `ollama serve` and `ollama pull llama3.2`, then `python app.py` → http://127.0.0.1:5000
 - Offline: `MOCK_MODE=1 python app.py`
-- Online: Render blueprint `render.yaml` → `gunicorn app:app --workers 1 --threads 4 --timeout 120` (ONE worker: sessions and limits are in memory)
+- Online on PythonAnywhere (free): `deploy/PYTHONANYWHERE.md` (one web worker, outbound only to allowlisted sites such as api.groq.com). With groq providers nothing reaches Ollama or imports faster-whisper (tested in a subprocess)
+- Online on Render: blueprint `render.yaml` → `gunicorn app:app --workers 1 --threads 4 --timeout 120` (ONE worker: sessions and limits are in memory)
 - Test: `python -m unittest -v tests`
 
 ## Providers and environment variables (all in `config.py`, read at call time)
