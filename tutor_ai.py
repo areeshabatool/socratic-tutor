@@ -676,13 +676,59 @@ def _ends_in_guess_list(items, text):
     return len(values) > 1
 
 
+# English number words 0-100 in a student's answer: voice input gives "x equals five".
+_UNIT_VALUES = {w: i for i, w in enumerate(_ONES)}
+_TENS_VALUES = {w: 10 * i for i, w in enumerate(_TENS) if w}
+_NUMBER_WORDS_RE = re.compile(
+    r"(?<![\w.])(?:(?:(?:a|one)[\s-]+)?(hundred)"
+    r"|(" + "|".join(_TENS_VALUES) + r")(?:[\s-]+(" + "|".join(_ONES[1:10]) + r"))?"
+    r"|(" + "|".join(sorted(_UNIT_VALUES, key=len, reverse=True)) + r"))(?!\w)")
+# "one" alone is also an everyday word ("no one", "one more try"); it counts as a number only
+# where an answer is given: at the start, or after "=", "is", "equals", "answer" and the like.
+_ANSWER_LEAD_RE = re.compile(
+    r"(?:^|[=:]|(?<![a-z])(?:is|it'?s|equals?|equal\s+to|be|answer|was|got|get|makes?))\s*$")
+# "7 point 2 5" -> "7.25" (after the words became digits)
+_SPOKEN_POINT_RE = re.compile(r"(?<![\w.])(\d+)\s+point((?:\s+\d(?![\w.]))+)")
+# "negative 3" -> "-3"; "minus 3" only where an answer is given ("x equals minus 3", not "10 minus 3")
+_SPOKEN_SIGN_RE = re.compile(r"(?<![\w.])(negative|minus)\s+(?=\d)")
+# "x equals 5", "x is equal to 5", "x is 5" -> "x = 5"
+_SPOKEN_ASSIGN_RE = re.compile(
+    r"(?<![\w.])([a-z])\s+(?:is\s+equal\s+to|equals?(?:\s+to)?|is)\s+(?=-?(?:\d|\.\d))")
+
+
+def _spoken_numbers(text):
+    """Folded text with English number words 0-100 as digits ("seven point two five" = 7.25,
+    "x equals minus three" = -3) and "x equals" as "x =".
+    Only used to read the student's answer, never for the answer guard."""
+    def to_digits(m):
+        hundred, tens, unit_after_tens, unit = m.groups()
+        if hundred:
+            return "100"
+        if tens:
+            return str(_TENS_VALUES[tens] + (_UNIT_VALUES[unit_after_tens] if unit_after_tens else 0))
+        if unit == "one" and not _ANSWER_LEAD_RE.search(m.string[:m.start()]):
+            return m.group(0)
+        return str(_UNIT_VALUES[unit])
+
+    def to_sign(m):
+        if m.group(1) == "minus" and not _ANSWER_LEAD_RE.search(m.string[:m.start()]):
+            return m.group(0)
+        return "-"
+
+    text = _NUMBER_WORDS_RE.sub(to_digits, text)
+    text = _SPOKEN_POINT_RE.sub(lambda m: m.group(1) + "." + "".join(m.group(2).split()), text)
+    text = _SPOKEN_SIGN_RE.sub(to_sign, text)
+    return _SPOKEN_ASSIGN_RE.sub(r"\1 = ", text)
+
+
 def _final_answer(student_text):
     """(answer, is_list, all_numbers) for a student message, or (None, False, []) if no number.
 
     The answer is the last "<letter> = <number>" if there is one, otherwise the last number.
+    English number words 0-100 count as numbers ("x equals five" is x = 5).
     is_list is True when that answer is one of a list of different guesses.
     """
-    text = _THOUSANDS_RE.sub("", _fold(student_text or ""))
+    text = _THOUSANDS_RE.sub("", _spoken_numbers(_fold(student_text or "")))
     numbers = [(v, m.start(), m.end()) for m in _NUM_FIND_RE.finditer(text)
                if (v := _to_fraction(m.group(0))) is not None]
     assigned = [(v, m.start(), m.end()) for m in _ASSIGN_RE.finditer(text)

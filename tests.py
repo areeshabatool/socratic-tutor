@@ -4,15 +4,21 @@ import os
 os.environ["MOCK_MODE"] = "1"
 os.environ["TUTOR_PIN"] = "2468"
 
+import io
 import json
 import logging
+import pathlib
 import re
+import sys
 import unittest
 from unittest import mock
 
 import requests
+from werkzeug.datastructures import FileStorage
+from werkzeug.test import encode_multipart
 
 import app
+import speech
 import tutor_ai
 
 # The "reply replaced by the safe hint" warnings are expected in many tests; keep the output
@@ -2063,3 +2069,271 @@ class QuoteTests(TutorTestCase):
         block = page[page.index("@media (prefers-reduced-motion: reduce)"):]
         self.assertIn(".quote-in", block)
 
+
+
+# ---------------------------------------------------------------- voice input (offline Whisper)
+
+class _FakeSegment:
+    def __init__(self, text):
+        self.text = text
+
+
+class _FakeInfo:
+    def __init__(self, duration):
+        self.duration = duration
+
+
+class FakeWhisper:
+    """Stands in for faster_whisper.WhisperModel: records every transcribe() call."""
+
+    def __init__(self, text=" x equals five", duration=3.0, error=None):
+        self.text, self.duration, self.error = text, duration, error
+        self.calls = []
+
+    def transcribe(self, audio, **kwargs):
+        self.calls.append((audio, kwargs))
+        if self.error:
+            raise self.error
+        return iter([_FakeSegment(self.text)]), _FakeInfo(self.duration)
+
+
+class VoiceInputTests(TutorTestCase):
+    AUDIO = b"OggS" + b"\x01" * 2000
+
+    def setUp(self):
+        super().setUp()
+        model = mock.patch.object(speech, "_model", None)  # each test loads (or fakes) its own
+        model.start()
+        self.addCleanup(model.stop)
+
+    def transcribe(self, sid, audio=AUDIO, filename="voice.webm"):
+        data = {}
+        if sid is not None:
+            data["session_id"] = sid
+        if audio is not None:
+            data["audio"] = FileStorage(io.BytesIO(audio), filename)
+        return self.post_multipart(data)
+
+    def post_multipart(self, data):
+        boundary, body = encode_multipart(data)  # built in memory (the test client may spool)
+        return self.client.post("/api/transcribe", data=body,
+                                content_type=f"multipart/form-data; boundary={boundary}")
+
+    def use_fake(self, **kw):
+        os.environ["MOCK_MODE"] = "0"
+        fake = FakeWhisper(**kw)
+        speech._model = fake
+        return fake
+
+    def roman_sid(self):
+        res = self.client.post("/api/session", json={"mode": "socratic", "problem": PROBLEM,
+                                                     "language": "roman_ur"})
+        return res.get_json()["session_id"]
+
+    # endpoint validation
+    def test_unknown_session_404(self):
+        for sid in ("nope", None):
+            with self.subTest(sid=sid):
+                res = self.transcribe(sid)
+                self.assertEqual(res.status_code, 404)
+                self.assertIn("error", res.get_json())
+
+    def test_missing_or_empty_audio_400(self):
+        sid = self.sid()
+        for audio in (None, b""):
+            with self.subTest(audio=audio):
+                res = self.transcribe(sid, audio)
+                self.assertEqual(res.status_code, 400)
+                self.assertIn("error", res.get_json())
+
+    def test_too_large_audio_400(self):
+        sid = self.sid()
+        for size in (speech.MAX_AUDIO_BYTES + 1, 6 * 1024 * 1024):
+            with self.subTest(size=size):
+                res = self.transcribe(sid, b"\x00" * size)
+                self.assertEqual(res.status_code, 400)
+                self.assertIn("5 MB", res.get_json()["error"])
+
+    def test_exactly_5_mb_allowed(self):
+        res = self.transcribe(self.sid(), b"\x00" * speech.MAX_AUDIO_BYTES)
+        self.assertEqual(res.status_code, 200)
+
+    def test_longer_than_30_seconds_400(self):
+        fake = self.use_fake(duration=45.0)
+        res = self.transcribe(self.sid())
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("30 seconds", res.get_json()["error"])
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_unreadable_audio_400(self):
+        self.use_fake(error=ValueError("Invalid data found when processing input"))
+        res = self.transcribe(self.sid())
+        self.assertEqual(res.status_code, 400)
+        self.assertNotIn("Invalid data", res.get_json()["error"])
+
+    def test_other_json_routes_keep_small_limit(self):
+        res = self.client.post("/api/chat", data=b"{" + b" " * (300 * 1024) + b"}",
+                               content_type="application/json")
+        self.assertEqual(res.status_code, 413)
+
+    # MOCK_MODE
+    def test_mock_mode_text_without_loading_a_model(self):
+        with mock.patch.object(speech, "_load_model",
+                               side_effect=AssertionError("model loaded in MOCK_MODE")):
+            res = self.transcribe(self.sid())
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json(), {"text": "x equals five"})
+        self.assertIsNone(speech._model)
+
+    def test_faster_whisper_only_imported_inside_the_loader(self):
+        source = pathlib.Path(speech.__file__).read_text(encoding="utf-8")
+        self.assertNotRegex(source, r"(?m)^(?:import|from) faster_whisper")
+        self.assertIn("    from faster_whisper import WhisperModel", source)
+        self.assertNotIn("faster_whisper", pathlib.Path(app.__file__).read_text(encoding="utf-8"))
+
+    # language handling, checked with a fake model object
+    def test_english_session_transcribes_english(self):
+        fake = self.use_fake()
+        res = self.transcribe(self.sid())
+        self.assertEqual(res.get_json(), {"text": "x equals five"})
+        _, kwargs = fake.calls[0]
+        self.assertEqual(kwargs.get("language"), "en")
+        self.assertNotEqual(kwargs.get("task"), "translate")
+
+    def test_roman_urdu_session_translates(self):
+        fake = self.use_fake(text=" x is equal to five")
+        res = self.transcribe(self.roman_sid())
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json(), {"text": "x is equal to five"})
+        _, kwargs = fake.calls[0]
+        self.assertEqual(kwargs.get("task"), "translate")
+        self.assertNotIn("language", kwargs)
+
+    def test_model_loaded_lazily_once_on_cpu_int8(self):
+        os.environ["MOCK_MODE"] = "0"
+        os.environ["WHISPER_MODEL"] = "small"
+        created = []
+
+        def whisper_model(name, **kwargs):
+            created.append((name, kwargs))
+            return FakeWhisper()
+
+        module = mock.Mock(WhisperModel=whisper_model)
+        with mock.patch.dict(sys.modules, {"faster_whisper": module}):
+            self.assertEqual(created, [])  # nothing is loaded before the first request
+            sid = self.sid()
+            for _ in range(2):
+                self.assertEqual(self.transcribe(sid).status_code, 200)
+        self.assertEqual(created, [("small", {"device": "cpu", "compute_type": "int8",
+                                              "local_files_only": True})])
+
+    def test_default_model_is_base(self):
+        os.environ.pop("WHISPER_MODEL", None)
+        self.assertEqual(speech.whisper_model_name(), "base")
+
+    def test_missing_package_or_model_503(self):
+        os.environ["MOCK_MODE"] = "0"
+        with mock.patch.dict(sys.modules, {"faster_whisper": None}):  # import fails
+            res = self.transcribe(self.sid())
+        self.assertEqual(res.status_code, 503)
+        self.assertIn("pip install", res.get_json()["error"])
+        broken = mock.Mock(WhisperModel=mock.Mock(side_effect=RuntimeError("not cached")))
+        with mock.patch.dict(sys.modules, {"faster_whisper": broken}):
+            res = self.transcribe(self.sid())
+        self.assertEqual(res.status_code, 503)
+        self.assertIn("python speech.py", res.get_json()["error"])
+
+    # privacy: in memory only, never on disk, never logged
+    def test_audio_never_written_to_disk_or_logged(self):
+        fake = self.use_fake()
+        sid = self.sid()
+        audio = b"\x1aE\xdf\xa3" + os.urandom(1024 * 1024)  # over Werkzeug's 500 KB spool limit
+        boundary, body = encode_multipart({"session_id": sid,
+                                           "audio": FileStorage(io.BytesIO(audio), "voice.webm")})
+        content_type = f"multipart/form-data; boundary={boundary}"
+        disk = mock.Mock(side_effect=AssertionError("audio written to disk"))
+        patches = [mock.patch("builtins.open", disk), mock.patch("io.open", disk),
+                   mock.patch("os.open", disk),
+                   mock.patch("tempfile.SpooledTemporaryFile", disk),
+                   mock.patch("tempfile.TemporaryFile", disk),
+                   mock.patch("tempfile.NamedTemporaryFile", disk),
+                   mock.patch("tempfile.mkstemp", disk),
+                   mock.patch("werkzeug.formparser.SpooledTemporaryFile", disk)]
+        for p in patches:
+            p.start()
+        try:
+            with self.assertNoLogs(level="DEBUG"):
+                res = self.client.post("/api/transcribe", data=body, content_type=content_type)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
+        self.assertEqual(disk.call_count, 0)
+        given, _ = fake.calls[0]
+        self.assertIsInstance(given, io.BytesIO)
+        self.assertEqual(given.getvalue(), audio)
+
+    def test_uploads_are_kept_in_memory(self):
+        stream = app.app.request_class._get_file_stream(None, 6 * 1024 * 1024, "audio/webm")
+        self.assertIsInstance(stream, io.BytesIO)
+
+    # "x equals five" counts as 5
+    def test_spoken_answer_counts_as_number(self):
+        self.assertTrue(tutor_ai.check_answer("x equals five", "5"))
+        self.assertTrue(tutor_ai.check_answer("X is equal to twenty-one", "21"))
+        self.assertTrue(tutor_ai.check_answer("x equals seven point two five", SECRET))
+        self.assertTrue(tutor_ai.check_answer("x equals minus three", "-3"))
+        self.assertTrue(tutor_ai.check_answer("a hundred", "100"))
+        self.assertEqual(tutor_ai.answer_verdict("Solve 3x + 5 = 20", "x equals five"),
+                         tutor_ai.CORRECT)
+        self.assertEqual(tutor_ai.answer_verdict("Solve 3x + 5 = 20", "x equals six"),
+                         tutor_ai.INCORRECT)
+
+    def test_spoken_numbers_do_not_weaken_the_check(self):
+        self.assertFalse(tutor_ai.check_answer("x equals four or x equals five", "5"))
+        self.assertEqual(tutor_ai.answer_verdict(PROBLEM, "x equals four or x equals five", "5"),
+                         tutor_ai.UNKNOWN)
+        self.assertFalse(tutor_ai.check_answer("no one knows", "1"))
+        self.assertFalse(tutor_ai.check_answer("ten minus three", "-3"))
+        self.assertTrue(tutor_ai.check_answer("the answer is one", "1"))
+        self.assertFalse(tutor_ai.check_answer("x equals fifty", "5"))
+
+    def test_mock_transcript_solves_the_problem(self):
+        sid = self.sid(problem="Solve 3x + 5 = 20", secret=None)
+        text = self.transcribe(sid).get_json()["text"]
+        res = self.chat(sid, text)
+        self.assertTrue(res.get_json()["solved"])
+
+    # frontend
+    def test_frontend_mic_button_and_recording(self):
+        page = self.frontend()
+        for needle in ('id="mic-btn"', 'id="mic-ring"', "🎤", 'aria-pressed="false"',
+                       "navigator.mediaDevices.getUserMedia({ audio: true })",
+                       "new MediaRecorder(stream)", "createAnalyser()",
+                       "getByteTimeDomainData", '"/api/transcribe"', "var MIC_MAX_MS = 30000;",
+                       "if (elapsed >= MIC_MAX_MS) stopRecording(false);",
+                       'if (micRecording()) { evt.preventDefault(); stopRecording(true); return; }',
+                       '" / " + micClock(MIC_MAX_MS)', '"Transcribing…"',
+                       "Microphone permission was denied", "No microphone was found",
+                       'body[data-audience="junior"] .mic-btn',
+                       ".composer textarea.voice-filled", "@keyframes mic-pulse"):
+            self.assertIn(needle, page)
+        self.assertNotIn("requestAnimationFrame", page)
+
+    def test_frontend_never_sends_by_itself(self):
+        page = self.frontend()
+        body = re.search(r"function putVoiceText\(text\) \{(.*?)\n  \}", page, re.S).group(1)
+        self.assertIn("input.value =", body)
+        self.assertNotIn("sendMessage", body)
+        self.assertNotIn("/api/chat", body)
+        self.assertIn("if (tts.on || voiced) speak(reply);", page)
+
+    def test_frontend_level_meter_only_while_recording(self):
+        page = self.frontend()
+        self.assertIn("mic.timer = setInterval(tickMic, 80);", page)
+        release = re.search(r"function releaseMic\(\) \{(.*?)\n  \}", page, re.S).group(1)
+        for needle in ("clearInterval(mic.timer);", "t.stop();", "mic.audioCtx.close()"):
+            self.assertIn(needle, release)
+        block = page[page.index("@media (prefers-reduced-motion: reduce)"):]
+        self.assertIn(".mic-btn.recording .mic-ring::after { animation: none; }", block)
+        self.assertIn("if (!Ctx || !motionOK()) return;", page)

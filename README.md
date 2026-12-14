@@ -21,6 +21,7 @@ A local, private AI tutor for school students that guides them to the answer wit
 - **⏱ Focus timer (Pomodoro style)**: a "⏱ Focus" button in the top bar opens a timer card (a side panel on wide screens, a bottom sheet under 700 px). It has a large progress ring with mm:ss and the stage (Focus, Short break, Long break), session dots ("Session 2 of 4"), a big Start/Pause button, Reset and Skip. Senior presets are 25/5/15 minutes (focus choices 15, 25, 45, 60 or custom 1-120); Junior presets are 15/5/10 (focus choices 10, 15, 20); there is a long break after every 4 focus sessions. While it runs, a pill in the top bar shows the time left in the stage colour (click it to open the card) and the tab title shows it too ("17:30 · Focus"). The timer stores its end time and works out the time left from `Date.now()` every second, so it stays correct in a background tab. When a stage ends there is a soft two-note chime made on the device with the Web Audio API (with an on/off switch), a toast ("Great focus! Time for a 5 minute break.") that is also announced to screen readers and read aloud if read-aloud is on, and during breaks one rotating tip (stretch, drink water, look 20 feet away for 20 seconds). Junior earns a ⭐ for each finished focus session and the owl cheers. Space starts or pauses and R resets, once the timer is open or in use, never while typing in a text box (Space also leaves a focused button alone). Skip moves on without counting the session. The timer settings and today's stats (focus sessions, minutes) are saved under one key, `tutor.timer`, and the stats start again each new day. The ring is a `progressbar` with `aria-valuenow`, every button has a label, and the animations are switched off for `prefers-reduced-motion`.
 - **⏲ Stopwatch**: the timer card has two tabs, "Focus timer" and "Stopwatch". The stopwatch shows a big mm:ss.t display with Start/Pause, Lap and Reset. It works out the time from `Date.now()` and redraws every 100 ms, only while it runs and the page is visible. Laps are listed newest first (up to 50) with each lap time and the running total; the fastest lap is highlighted in mint and the slowest in peach, with a "Fastest"/"Slowest" label too. A "Time this problem" switch starts the stopwatch by itself when a Socratic problem starts and stops it when the problem is solved, and the chat then shows "Solved in 4:32 🎉". The switch is saved with the timer settings. Space starts or pauses, L records a lap and R resets, only while the Stopwatch tab is open and never while typing. While it runs, a pill in the top bar shows the time.
 - **💬 Motivational quotes**: 260 original short lines (written for this app, so none are misattributed) in `static/data/quotes.json`: 120 for Senior, 80 kid-friendly ones for Junior and 60 in Roman Urdu, each 16 words or fewer. One quote fades in on the welcome screen every time the app opens and one on every timer break, each with a small "↻ another" button. The list matches the audience and language (Roman Urdu sessions get the Roman Urdu list). No quote repeats until the whole list has been shown: the shuffled order and the position in it (indices only) are saved under `tutor.quotes`.
+- **🎤 Voice input, fully offline**: a microphone button next to Send (bigger in Junior). Click to start recording, click again to stop; it stops by itself at 30 seconds and Esc cancels. While recording, a pulsing ring around the mic grows with the student's voice level (read from a Web Audio `AnalyserNode` every 80 ms, only while recording) and a counter shows "0:05 / 0:30". The recording is sent to the app's own server and turned into text by [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (Whisper on the CPU, `int8`), so the voice never leaves the laptop. The text goes into the message box, briefly highlighted, for the student to check and edit; it is never sent by itself. In Roman Urdu sessions Whisper translates Urdu speech into English text for the tutor. If the student used the mic, the tutor's reply is read aloud automatically (when an on-device voice is available). Clear messages explain a denied microphone permission or a missing microphone. The answer check understands English number words from 0 to 100, so "x equals five" counts as 5 (also "seven point two five" and "x equals minus three").
 - **Tutor-only reveal**: the stored answer can be revealed with a PIN (`TUTOR_PIN`). The answer shows for 10 seconds and the panel locks after 5 wrong PINs.
 - **Runs locally**: uses Ollama with `llama3.2` on your own machine. No accounts, no cloud API.
 - **Faster on CPU-only laptops**: the model is loaded in the background when the app starts and kept in memory for 30 minutes between messages (`keep_alive`), and replies are capped at 4 short sentences (`num_predict` 300). Replies are not streamed, so each one passes the answer guard in full before the student sees it.
@@ -34,13 +35,22 @@ A local, private AI tutor for school students that guides them to the answer wit
 |  Browser  | ------------> |  Flask  app.py               | -------> |  tutor_ai.py              | -------> |  Ollama         |
 | index.html| <------------ |  - server-side session store |  calls   |  - stage prompts          | <------- |  llama3.2       |
 | (vanilla  |               |  - stage state machine       |          |  - leak guard + retry     |          |  localhost:11434|
-|  JS)      |               |  - PIN reveal (/api/reveal)  |          |  - check_answer           |          +-----------------+
-+-----------+               +------------------------------+          |  - call_model (only HTTP) |
-                                                                      +---------------------------+
+|  JS)      |  audio (form) |  - PIN reveal (/api/reveal)  |          |  - check_answer           |          +-----------------+
+|  + mic    | ------------> |  - /api/transcribe           |          |  - call_model (only HTTP) |
++-----------+               +------------------------------+          +---------------------------+
+                                           |  calls
+                                           v
+                            +------------------------------+
+                            |  speech.py                   |
+                            |  - faster-whisper, CPU int8  |
+                            |  - audio in memory only      |
+                            |  - no network (local cache)  |
+                            +------------------------------+
 ```
 
 - `app.py` owns all state: sessions, the current stage, the solved flag and PIN attempts.
 - `tutor_ai.py` turns a stage into a prompt, calls the model, and checks the reply before it goes back.
+- `speech.py` turns a recording into text with a local Whisper model, in memory only.
 - The secret answer stays in `app.py`'s memory. Only the guard in `tutor_ai.py` reads it; it is never sent to the model.
 
 ## Setup
@@ -54,6 +64,7 @@ cd socratic-tutor
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+python speech.py        # once: downloads the Whisper speech model for voice input
 ollama pull llama3.2
 ollama serve            # in a separate window, if Ollama is not already running
 $env:TUTOR_PIN = "2468" # choose your own PIN
@@ -67,6 +78,7 @@ cd socratic-tutor
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+python speech.py        # once: downloads the Whisper speech model for voice input
 ollama pull llama3.2
 ollama serve &          # if Ollama is not already running
 export TUTOR_PIN=2468   # choose your own PIN
@@ -85,11 +97,11 @@ $env:MOCK_MODE = "1"; python app.py          # Windows PowerShell
 MOCK_MODE=1 TUTOR_PIN=2468 python app.py     # macOS / Linux
 ```
 
-Optional settings: `OLLAMA_URL` (default `http://localhost:11434/api/chat`) and `OLLAMA_MODEL` (default `llama3.2`).
+Optional settings: `OLLAMA_URL` (default `http://localhost:11434/api/chat`), `OLLAMA_MODEL` (default `llama3.2`) and `WHISPER_MODEL` (default `base`; `tiny` is faster on slow laptops, `small` is more accurate). `python speech.py` downloads the model named in `WHISPER_MODEL`; that is the only time voice input needs the internet. The app itself loads the model from the local cache only, on the first recording, and keeps it loaded. In mock mode voice input always returns "x equals five" without loading a model.
 
 ## API
 
-All bodies are JSON. Errors are returned as `{"error": "..."}`.
+All bodies are JSON, except `/api/transcribe` (multipart form). Errors are returned as `{"error": "..."}`.
 
 | Method | Path | Request | Response |
 |---|---|---|---|
@@ -98,6 +110,7 @@ All bodies are JSON. Errors are returned as `{"error": "..."}`.
 | POST | `/api/session` | `{mode: "socratic" \| "memorize", language?: "en" \| "roman_ur", audience?: "junior" \| "senior", problem, secret_answer?, material}` | `{session_id, mode, language, audience, stage: 1, max_stage: 4 \| 3, stage_name, guard_active, guard_auto}` (`guard_auto`: the guard uses an answer the app worked out itself) |
 | POST | `/api/chat` | `{session_id, message}` | `{reply, stage, stage_name, max_stage, blocked, solved}` (`stage` is the stage this reply was written for) |
 | POST | `/api/visualize` | `{session_id}` | `{scenes: [{emoji, caption}]}` (3-6 scenes; Memorize sessions only: Socratic → 400; still invalid after one retry → 502) |
+| POST | `/api/transcribe` | multipart: `session_id`, `audio` (a file, at most 5 MB and 30 seconds) | `{text}`; 400 missing, empty, too large, too long or unreadable audio; 404 unknown session; 503 speech model not installed or downloaded. English sessions transcribe English; Roman Urdu sessions translate Urdu speech to English text |
 | POST | `/api/reveal` | `{session_id, pin}` | 200 `{secret_answer}`; 403 wrong PIN or `TUTOR_PIN` not set; 404 no tutor-set answer (an automatic answer is never revealed); 429 after 5 wrong PINs |
 
 Status codes: 400 for bad input (unknown mode, a `language` other than `en` (the default) or `roman_ur`, an `audience` other than `junior` or `senior` (the default), missing problem or material, empty message, message over 2000 characters); 404 for an unknown session; 503 when Ollama is unreachable (the message says "Start Ollama with: ollama serve" and the stage does not advance).
@@ -116,7 +129,9 @@ Status codes: 400 for bad input (unknown mode, a `language` other than `en` (the
 - **Lower temperature (0.2).** Fewer creative slips in numbers and facts; replies are a little more repetitive.
 - **Pastel accents with dark text, checked by a test.** Pastels are too light for white text, so every accent comes with its own dark ink (Lavender #B8A9E8 / #3B2F63, Mint #A8E6CF / #0F5A43, Peach #FFD1B8 / #7A3B1C, Sky #A7D8F5 / #0C447C). The colours are layered CSS variables (neutrals per theme, accent, audience), so one accent switch recolours buttons, chips, progress, focus rings and student bubbles together. `ThemeTests` parses `app.css`, applies the rules for each theme, accent and audience in cascade order, resolves the `var()` references and checks every text/background pair is at least 4.5:1: 3 themes × light/dark device × 4 accents × 2 audiences × 23 pairs.
 - **Theme on `<html>`, applied before first paint.** `data-theme`, `data-accent` and `data-text-size` live on `<html>`, so an inline script in `<head>` can set them from the saved choices before the stylesheet paints anything. "System" uses a `prefers-color-scheme` media query, so it follows the device live. The dark values are written twice (explicit Dark, and System on a dark device); a test checks the two copies give identical results.
-- **Storage for display preferences only.** The only things saved in the browser are `tutor.theme`, `tutor.accent`, `tutor.textSize` and `tutor.timer` (the focus timer's lengths, sound switch and today's session count and minutes), through literal keys in try/catch (private browsing or blocked storage just falls back to the defaults). Answers, PINs, problems and chats are never stored in the browser; a test checks there is no other use.
+- **Storage for display preferences only.** The only things saved in the browser are `tutor.theme`, `tutor.accent`, `tutor.textSize`, `tutor.intro`, `tutor.quotes` and `tutor.timer` (the focus timer's lengths, sound switch and today's session count and minutes), through literal keys in try/catch (private browsing or blocked storage just falls back to the defaults). Answers, PINs, problems and chats are never stored in the browser; a test checks there is no other use.
+- **Offline Whisper instead of the browser's speech recognition.** The browser's built-in `SpeechRecognition` (Web Speech API) looks free and easy, but in Chrome and Edge it sends the recording to Google's or Microsoft's servers, it needs an internet connection, Firefox does not have it, and the app can't see or control where the audio goes. These are school students, often children, so their voices are treated like their homework: they stay on the laptop. `faster-whisper` runs Whisper on the CPU with `int8` weights (the `base` model is about 150 MB and transcribes a 30-second clip in a few seconds on an ordinary laptop), works with no internet once downloaded, and can translate Urdu speech into English, which the browser API can't. The model is loaded with `local_files_only=True`, so the app never makes a network call for speech either; the one-time download is a separate setup step (`python speech.py`), like `ollama pull`. The audio is read into an `io.BytesIO` and decoded from memory. Werkzeug normally spools uploads over 500 KB to a temporary file, so the app uses a request class that keeps uploads in memory (bounded by the 5 MB limit, which applies to this route only; other routes keep 256 KB). Nothing about the audio is logged. A test uploads 1 MB with every way of opening a file patched to fail. The transcript is only put in the message box: the student checks it before sending, because speech recognition makes mistakes and a misheard number must not be marked as their answer. `faster_whisper` is imported inside the loader, so the tests and mock mode never need it. `requirements.txt` also caps PyAV (`av<19`), faster-whisper's own audio decoder: PyAV 19 removed an argument faster-whisper 1.2.1 still passes, which made every recording fail to decode.
+- **Spoken numbers in the answer check.** Whisper often writes numbers as words ("x equals five"). Before the student's final answer is read, English number words from 0 to 100 become digits, "point" joins decimal digits, "negative"/"minus" before a number gives a minus sign, and "x equals"/"x is" becomes "x =". Only the student's answer is read this way; the leak guard is unchanged. "one" alone counts only where an answer is given ("the answer is one", not "no one knows"), "minus" only after "=" or "equals" ("ten minus three" is not -3), and "x equals four or x equals five" is still a list of guesses.
 - **Local model.** Running `llama3.2` through Ollama keeps students' homework and chats on their own machine and costs nothing per request.
 
 ## Testing
@@ -125,7 +140,7 @@ Status codes: 400 for bad input (unknown mode, a `language` other than `en` (the
 python -m unittest -v tests
 ```
 
-The suite uses only the standard library (`unittest`, `unittest.mock`), forces `MOCK_MODE=1`, and passes with Ollama stopped. **Last run: `Ran 155 tests` — `OK`**.
+The suite uses only the standard library (`unittest`, `unittest.mock`), forces `MOCK_MODE=1`, and passes with Ollama stopped. **Last run: `Ran 197 tests` — `OK`**.
 
 | Group | What it covers |
 |---|---|
@@ -142,6 +157,7 @@ The suite uses only the standard library (`unittest`, `unittest.mock`), forces `
 | Accuracy | Arithmetic checker: "3 × 5 = 16" triggers a retry that names it, a second wrong reply gives the safe hint and a log entry; "15 ÷ 3 = 5", "3(5)+5=20" and rounded decimals pass; dates, variables and continued expressions are skipped; a wrong calculation containing the secret is not quoted to the model. Auto secret: "Solve 3x + 5 = 20" → 5 with `guard_active` and `guard_auto`; leaks are blocked and answers checked as with a tutor secret; the auto secret is in no prompt, API response (reveal included) or cookie; "x^2 = 9" and other non-linear problems get none. Memorize grounding: the rule is in every step prompt; a blank answer not in the material (or no answer line) triggers a retry; the answer line is hidden from the student. Temperature 0.2 |
 | Theme | WCAG AA (4.5:1) for every text/background pair in light, dark and system themes, all 4 accents and both audiences, read from the CSS variables; the exact neutral and accent colours; dark text on every accent; System matches Dark on a dark device and Light otherwise; Junior's butter and pink; the Settings panel controls and `<html>` defaults; the `<head>` script runs before the stylesheet; browser storage only with the three literal `tutor.` keys inside try/catch |
 | Focus timer | The timer card markup and header button/pill; the ring is a `progressbar` with `aria-valuenow`/`aria-valuetext` and every button has a label; the stage-end message goes to an `aria-live` region and to read-aloud; timing from a stored end time and `Date.now()`, a `visibilitychange` catch-up and the time in the tab title; Senior and Junior presets, 1-120 custom minutes, a long break after 4; the chime, break tips, Junior star and owl; Space/R skip text boxes; settings and daily stats under `tutor.timer`; the bottom sheet under 700 px, reduced motion and theme colours only. The stage colours are in the contrast test |
+| Voice input | `/api/transcribe`: unknown session 404; missing, empty, over 5 MB, over 30 seconds or unreadable audio → 400 (exactly 5 MB is allowed; other routes keep the 256 KB limit); mock mode returns "x equals five" without loading a model; with a fake model object, English sessions pass `language="en"` and Roman Urdu sessions `task="translate"`; the model is created lazily, once, with `WHISPER_MODEL`, `device="cpu"`, `compute_type="int8"` and `local_files_only=True`; a missing package or model → 503; a 1 MB upload with every file-opening function patched to fail reaches the model as an in-memory `BytesIO` and logs nothing; "x equals five" counts as 5 while "x equals four or x equals five", "no one knows" and "ten minus three" don't count; the page has the mic button, recording, 30-second stop, Esc cancel, counter, level meter (no animation loop), permission messages and never sends by itself |
 | Model client | Payload has `model: "llama3.2"`, `stream: false`, 60 s timeout; connection error, timeout and non-200 → `TutorUnavailable`; no network call in mock mode; only the last 10 history messages are sent |
 
 ## Limitations
@@ -152,6 +168,7 @@ The suite uses only the standard library (`unittest`, `unittest.mock`), forces `
 - **Replies are English or Roman Urdu only.** The answer guard and read-aloud can't handle Urdu script, so the tutor keeps to the language chosen in setup even if the student asks for another one ("in urdu"). A reply that contains Urdu/Arabic script (U+0600 to U+06FF) is retried once with a reminder; if the retry still contains it, the student gets the safe hint instead. Urdu and Arabic-Indic digits (۵, ٥) are converted to 0-9 before the leak check.
 - **Roman Urdu quality depends on `llama3.2`.** A small model writes uneven Roman Urdu: it may mix in English sentences or spell words inconsistently.
 - **The guard only knows Roman Urdu number words from 0 to 100.** Larger numbers, decimals and fractions in Roman Urdu ("ek sau paanch", "saadhe teen") are not caught, nor are unusual spellings missing from the table. Words that are also everyday English words ("do" = 2, "no" = 9, "so" = 100, "sat" = 7, "teen" = 3 and a few others) are only checked in Roman Urdu sessions, so that English replies such as "What do you do first?" are not blocked when the answer is 2. In a Roman Urdu session the same reply would be blocked.
+- **Voice input quality depends on the Whisper model.** `base` is quick but can mishear maths terms, names and accents, and it may write numbers as digits or as words. The student always checks the text before sending. Roman Urdu sessions get English text (Whisper translates Urdu speech), not Roman Urdu. The first recording after a restart is slower while the model loads.
 - **Sessions live in memory.** They are lost when the server restarts and are not shared across processes. This is fine for one local user but not suited for deployment.
 - **Quality depends on `llama3.2`.** A small local model sometimes ignores stage instructions (for example asking two questions instead of one) or explains a step wrongly. The guard stops leaks, and the arithmetic checker stops wrong pure-number calculations, but not wrong reasoning in words.
 - **The arithmetic checker only sees written-out number calculations.** Steps with a variable ("2x = 10, so x = 6"), calculations in words ("three times five is sixteen"), percentages and units are not checked. It may also retry a reply that quotes the student's own wrong working ("you wrote 3 × 5 = 16"); if the retry quotes it again, the student gets the safe hint.

@@ -494,6 +494,7 @@
     $("message").disabled = !on;
     $("send-btn").disabled = !on;
     $("hint-btn").disabled = !on;
+    renderMic();
   }
 
   function hideReveal() {
@@ -505,6 +506,9 @@
   }
 
   function resetSession(clearInputs) {
+    stopRecording(true);
+    mic.used = false;
+    setMicStatus("");
     stopwatchProblemEnded();
     closeStory();
     $("story-btn").hidden = true;
@@ -622,6 +626,241 @@
     });
   }
 
+  // ---------- voice input
+  // Recorded in the browser and turned into text by local Whisper on this laptop
+  // (/api/transcribe): the student's voice never goes to an online speech service.
+  // The text goes into the message box for the student to check; it is never sent by itself.
+  var MIC_MAX_MS = 30000;
+  var MIC_MAX_BYTES = 5 * 1024 * 1024;
+  var mic = {
+    recorder: null, stream: null, chunks: [], sid: null,
+    audioCtx: null, analyser: null, samples: null,
+    timer: null, startedAt: 0,
+    cancelled: false,
+    busy: false,   // asking for permission or transcribing
+    used: false    // the text in the box came from the mic: read the reply aloud
+  };
+
+  function micSupported() {
+    return !!(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function"
+      && typeof window.MediaRecorder === "function");
+  }
+  function micRecording() { return !!mic.recorder; }
+  function micClock(ms) {
+    var secs = Math.min(MIC_MAX_MS / 1000, Math.floor(ms / 1000));
+    return Math.floor(secs / 60) + ":" + pad2(secs % 60);
+  }
+  function setMicStatus(text) {
+    $("mic-status").textContent = text;
+    $("mic-status").hidden = !text;
+  }
+  function micSay(text) { $("mic-live").textContent = text; }
+
+  function renderMic() {
+    var btn = $("mic-btn");
+    var recording = micRecording();
+    btn.classList.toggle("recording", recording);
+    btn.setAttribute("aria-pressed", recording ? "true" : "false");
+    btn.setAttribute("aria-label", recording ? "Stop recording" : "Speak your answer");
+    // a running recording can always be stopped
+    btn.disabled = !recording && (!state.sessionId || state.busy || mic.busy);
+  }
+
+  function micErrorText(err) {
+    var name = err && err.name;
+    if (name === "NotAllowedError" || name === "SecurityError" || name === "PermissionDeniedError") {
+      return "Microphone permission was denied. Allow the microphone for this page in your browser's site settings, then try again.";
+    }
+    if (name === "NotFoundError" || name === "OverconstrainedError" || name === "DevicesNotFoundError") {
+      return "No microphone was found. Plug one in or switch it on, then try again.";
+    }
+    if (name === "NotReadableError" || name === "TrackStartError") {
+      return "The microphone is busy in another app. Close that app, then try again.";
+    }
+    return "Couldn't start the microphone. Please type your answer instead.";
+  }
+
+  // Voice level: an AnalyserNode read every 80 ms, only while recording (no animation loop).
+  function startLevelMeter(stream) {
+    var Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx || !motionOK()) return;
+    try {
+      mic.audioCtx = new Ctx();
+      mic.analyser = mic.audioCtx.createAnalyser();
+      mic.analyser.fftSize = 512;
+      mic.samples = new Uint8Array(mic.analyser.fftSize);
+      mic.audioCtx.createMediaStreamSource(stream).connect(mic.analyser);
+    } catch (e) {
+      mic.analyser = null;
+    }
+  }
+
+  function showLevel() {
+    if (!mic.analyser) return;
+    mic.analyser.getByteTimeDomainData(mic.samples);
+    var sum = 0;
+    for (var i = 0; i < mic.samples.length; i++) {
+      var v = (mic.samples[i] - 128) / 128;
+      sum += v * v;
+    }
+    var level = Math.min(1, Math.sqrt(sum / mic.samples.length) * 5);
+    $("mic-ring").style.transform = "scale(" + (1 + level * 0.5).toFixed(3) + ")";
+  }
+
+  function tickMic() {
+    var elapsed = Date.now() - mic.startedAt;
+    setMicStatus("● Recording " + micClock(elapsed) + " / " + micClock(MIC_MAX_MS)
+      + " · press 🎤 to stop, Esc to cancel");
+    showLevel();
+    if (elapsed >= MIC_MAX_MS) stopRecording(false);  // stops by itself at 30 seconds
+  }
+
+  function startRecording() {
+    if (mic.busy || micRecording() || !state.sessionId || state.busy) return;
+    if (!micSupported()) {
+      showBanner("Voice input doesn't work in this browser. Please type your answer.");
+      return;
+    }
+    stopSpeaking();
+    mic.busy = true;
+    renderMic();
+    var sid = state.sessionId;
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      mic.busy = false;
+      if (sid !== state.sessionId) {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        renderMic();
+        return;
+      }
+      var recorder;
+      try {
+        recorder = new MediaRecorder(stream);
+      } catch (e) {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        showBanner("Couldn't start recording in this browser. Please type your answer.");
+        renderMic();
+        return;
+      }
+      mic.stream = stream;
+      mic.recorder = recorder;
+      mic.chunks = [];
+      mic.sid = sid;
+      mic.cancelled = false;
+      recorder.ondataavailable = function (e) { if (e.data && e.data.size) mic.chunks.push(e.data); };
+      recorder.onstop = onRecordingStop;
+      recorder.start();
+      mic.startedAt = Date.now();
+      startLevelMeter(stream);
+      mic.timer = setInterval(tickMic, 80);
+      tickMic();
+      renderMic();
+      micSay("Recording. Press the microphone button again to stop, or Escape to cancel.");
+    }).catch(function (err) {
+      mic.busy = false;
+      renderMic();
+      showBanner(micErrorText(err));
+    });
+  }
+
+  // cancel: throw the recording away (Esc, New session).
+  function stopRecording(cancel) {
+    if (!micRecording()) return;
+    mic.cancelled = mic.cancelled || !!cancel;
+    clearInterval(mic.timer);
+    mic.timer = null;
+    if (mic.recorder.state !== "inactive") mic.recorder.stop();  // fires onstop
+    else onRecordingStop();
+  }
+
+  // Turn the microphone off and forget the recorder (the browser's mic light goes out).
+  function releaseMic() {
+    clearInterval(mic.timer);
+    mic.timer = null;
+    if (mic.stream) mic.stream.getTracks().forEach(function (t) { t.stop(); });
+    if (mic.audioCtx) mic.audioCtx.close().catch(function () {});
+    mic.stream = null;
+    mic.recorder = null;
+    mic.audioCtx = null;
+    mic.analyser = null;
+    mic.samples = null;
+    $("mic-ring").style.transform = "";
+    renderMic();
+  }
+
+  function onRecordingStop() {
+    if (!mic.recorder) return;
+    var type = mic.recorder.mimeType || "audio/webm";
+    var blob = new Blob(mic.chunks, { type: type });
+    var cancelled = mic.cancelled;
+    var sid = mic.sid;
+    mic.chunks = [];
+    releaseMic();
+    setMicStatus("");
+    if (cancelled) { micSay("Recording cancelled."); return; }
+    if (!blob.size) { showBanner("Nothing was recorded. Please try again."); return; }
+    if (blob.size > MIC_MAX_BYTES) { showBanner("That recording is too large. Please keep it under 30 seconds."); return; }
+    uploadRecording(blob, sid);
+  }
+
+  function uploadRecording(blob, sid) {
+    mic.busy = true;
+    renderMic();
+    setMicStatus("Transcribing…");
+    micSay("Transcribing…");
+    var form = new FormData();
+    form.append("session_id", sid);
+    form.append("audio", blob, /ogg/.test(blob.type) ? "voice.ogg" : /mp4/.test(blob.type) ? "voice.m4a" : "voice.webm");
+    fetch("/api/transcribe", { method: "POST", body: form }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        return { ok: res.ok, status: res.status, data: data || {} };
+      });
+    }).then(function (res) {
+      if (sid !== state.sessionId) return;
+      if (!res.ok) {
+        if (res.status === 404) showBanner("This session has expired. Press \"" + L().newSession + "\" to start again.");
+        else showBanner(errorText(res, "Couldn't turn your voice into text. Please try again, or type your answer."));
+        return;
+      }
+      var text = typeof res.data.text === "string" ? res.data.text.trim() : "";
+      if (!text) { showBanner("I didn't catch any words. Please try again a little closer to the mic."); return; }
+      putVoiceText(text);
+    }).catch(function () {
+      if (sid === state.sessionId) showBanner(MSG_NET);
+    }).then(function () {
+      mic.busy = false;
+      setMicStatus("");
+      renderMic();
+    });
+  }
+
+  // The words go into the message box, highlighted for a moment, for the student to check.
+  var voiceFlashTimer = null;
+  function putVoiceText(text) {
+    var input = $("message");
+    var before = input.value.trim();
+    input.value = (before ? before + " " + text : text).slice(0, 2000);
+    mic.used = true;
+    input.classList.add("voice-filled");
+    clearTimeout(voiceFlashTimer);
+    voiceFlashTimer = setTimeout(function () { input.classList.remove("voice-filled"); }, 1600);
+    if (!input.disabled) {
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+    }
+    micSay("Your words are in the message box. Check them, then press Send.");
+  }
+
+  function toggleRecording() {
+    if (micRecording()) stopRecording(false);
+    else startRecording();
+  }
+
+  function initMic() {
+    $("mic-btn").hidden = !micSupported();
+    $("mic-btn").addEventListener("click", toggleRecording);
+    window.addEventListener("pagehide", function () { stopRecording(true); });
+  }
+
   // ---------- sending
   function sendMessage(evt, preset) {
     if (evt) evt.preventDefault();
@@ -675,7 +914,10 @@
         ? L().finalNudge : "");
       // Visual Story becomes available once step 1 (the plain-language breakdown) is done.
       if (state.mode === "memorize") $("story-btn").hidden = false;
-      if (tts.on) speak(reply);
+      // The student spoke: answer out loud too (only if an on-device voice is available).
+      var voiced = !preset && mic.used;
+      if (!preset) mic.used = false;
+      if (tts.on || voiced) speak(reply);
     }).catch(function () {
       thinking.remove();
       if (sid !== state.sessionId) return;
@@ -1795,6 +2037,7 @@
   $("settings-close").addEventListener("click", function () { setSettingsOpen(false, true); });
   document.addEventListener("keydown", function (evt) {
     if (evt.key !== "Escape") return;
+    if (micRecording()) { evt.preventDefault(); stopRecording(true); return; }
     if (settingsOpen()) setSettingsOpen(false, true);
     else if (timerOpen()) setTimerOpen(false, true);
   });
@@ -1807,6 +2050,7 @@
   initTimer();
   initQuotes();
   initTts();
+  initMic();
   setAudience(document.body.getAttribute("data-audience"));
   setMode("socratic");
   checkHealth();

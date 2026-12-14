@@ -4,14 +4,16 @@ Stage/step progression lives here and is fully deterministic; the model never de
 Sessions are kept server-side only (never in Flask's cookie session).
 """
 import hmac
+import io
 import os
 import secrets
 import threading
 from collections import OrderedDict
 
-from flask import Flask, jsonify, render_template, request
-from werkzeug.exceptions import HTTPException
+from flask import Flask, Request, jsonify, render_template, request
+from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
+import speech
 import tutor_ai
 
 MAX_SESSIONS = 200
@@ -22,7 +24,21 @@ MAX_PIN_FAILURES = 5
 MODES = {"socratic": tutor_ai.SOCRATIC_STAGES, "memorize": tutor_ai.MEMORIZE_STEPS}
 UNAVAILABLE_FALLBACK = "The tutor model is not reachable. Start Ollama with: ollama serve"
 
+MAX_UPLOAD_BYTES = speech.MAX_AUDIO_BYTES + 64 * 1024  # the audio plus the multipart fields
+
+
+class InMemoryRequest(Request):
+    """Uploaded files stay in memory. Werkzeug's default spools files over 500 KB to a
+    temporary file on disk; a student's voice must never be written to disk. The size is
+    bounded by max_content_length (256 KB, or MAX_UPLOAD_BYTES for /api/transcribe)."""
+
+    def _get_file_stream(self, total_content_length, content_type, filename=None,
+                         content_length=None):
+        return io.BytesIO()
+
+
 app = Flask(__name__)
+app.request_class = InMemoryRequest
 app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
 
 _sessions = OrderedDict()
@@ -230,6 +246,40 @@ def visualize():
     except tutor_ai.TutorUnavailable as exc:
         return _error(tutor_ai.unavailable_message(exc), 503)  # no secret in memorize sessions
     return jsonify({"scenes": scenes})
+
+
+AUDIO_TOO_LARGE = f"The recording must be at most {speech.MAX_AUDIO_BYTES // (1024 * 1024)} MB"
+
+
+@app.post("/api/transcribe")
+def transcribe():
+    """Speech to text with local Whisper. Multipart: audio (file) + session_id.
+    The audio is read into memory only; it is never saved and never logged."""
+    request.max_content_length = MAX_UPLOAD_BYTES
+    try:
+        sid = request.form.get("session_id")
+        upload = request.files.get("audio")
+    except RequestEntityTooLarge:
+        return _error(AUDIO_TOO_LARGE, 400)
+    with _lock:
+        session = _get_session(sid)
+        if session is None:
+            return _error("unknown session", 404)
+        language = session["language"]
+    if upload is None:
+        return _error("audio is required", 400)
+    audio = upload.stream.read(speech.MAX_AUDIO_BYTES + 1)
+    if not audio:
+        return _error("audio is empty", 400)
+    if len(audio) > speech.MAX_AUDIO_BYTES:
+        return _error(AUDIO_TOO_LARGE, 400)
+    try:
+        text = speech.transcribe(audio, language)
+    except speech.AudioInvalid as exc:
+        return _error(str(exc), 400)
+    except speech.SpeechUnavailable as exc:
+        return _error(str(exc), 503)
+    return jsonify({"text": text})
 
 
 @app.post("/api/reveal")

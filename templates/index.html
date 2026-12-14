@@ -231,8 +231,14 @@
         <div class="composer-row">
           <label for="message" class="sr-only">Your message</label>
           <textarea id="message" rows="2" maxlength="2000" placeholder="Type your answer or question… (Enter to send, Shift+Enter for a new line)" disabled></textarea>
+          <button id="mic-btn" class="btn mic-btn" type="button" aria-pressed="false" aria-label="Speak your answer" title="Speak your answer (stays on this laptop)" disabled hidden>
+            <span id="mic-ring" class="mic-ring" aria-hidden="true"></span>
+            <span class="mic-icon" aria-hidden="true">🎤</span>
+          </button>
           <button id="send-btn" class="btn btn-primary" type="submit" disabled>Send</button>
         </div>
+        <p id="mic-status" class="mic-status" hidden></p>
+        <p id="mic-live" class="sr-only" aria-live="polite"></p>
       </form>
     </section>
   </div>

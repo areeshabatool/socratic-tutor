@@ -668,6 +668,30 @@ body:not(.tts-ready) .speak-btn { display: none; }
 .composer-row { display: flex; gap: var(--s1); align-items: flex-end; }
 .composer textarea { flex: 1 1 auto; min-height: var(--s6); max-height: 160px; }
 .composer .btn-primary { min-width: 88px; }
+.composer textarea { transition: background-color .6s ease, border-color .6s ease; }
+.composer textarea.voice-filled { background: var(--accent-soft); border-color: var(--accent-ink); transition: none; }
+
+/* voice input: the ring grows with the voice level (transform set from app.js) */
+.mic-btn {
+  position: relative; flex: 0 0 auto;
+  width: var(--control-h); min-width: var(--control-h); padding: 0;
+  border-radius: 50%; font-size: 1.25rem;
+}
+.mic-btn.recording { background: var(--accent-soft); border-color: var(--accent-ink); }
+.mic-ring {
+  position: absolute; inset: -5px; border-radius: 50%;
+  border: 3px solid var(--accent-ink); opacity: 0; pointer-events: none;
+  transition: transform .08s linear;
+}
+.mic-btn.recording .mic-ring { opacity: 1; }
+.mic-btn.recording .mic-ring::after {
+  content: ""; position: absolute; inset: -3px; border-radius: 50%;
+  border: 2px solid var(--accent-ink);
+  animation: mic-pulse 1.2s ease-out infinite;
+}
+@keyframes mic-pulse { from { opacity: .8; transform: scale(1); } to { opacity: 0; transform: scale(1.45); } }
+.mic-icon { position: relative; line-height: 1; }
+.mic-status { margin: 0; color: var(--muted); font-size: var(--fs-sm); font-weight: 600; font-variant-numeric: tabular-nums; }
 
 /* ================================================================ visual story */
 .story-stage {
@@ -701,6 +725,7 @@ body[data-audience="junior"] .segmented button { font-size: var(--fs-md); }
 body[data-audience="junior"] .card { border-width: 2px; }
 body[data-audience="junior"] .chat-window { border-width: 2px; }
 body[data-audience="junior"] .composer { border-width: 2px; }
+body[data-audience="junior"] .mic-btn { width: 60px; min-width: 60px; min-height: 60px; font-size: 1.7rem; }
 body[data-audience="junior"] .avatar {
   display: grid; place-items: center; flex: 0 0 auto;
   width: 44px; height: 44px; border-radius: 50%;
@@ -891,7 +916,8 @@ body[data-audience="junior"] .avatar.hop { animation: owl-hop .4s ease-out; }
   .welcome-in .welcome-title, .welcome-in .welcome-sub, .welcome-in .audience-card,
   .msg, .dots span, body[data-audience="junior"] .thinking .avatar, .step.current,
   .solved-check path, .solved-check::before, .brand-mark.hop, .avatar.hop,
-  .banner, .xfade, .quote-in { animation: none; }
+  .banner, .xfade, .quote-in, .mic-btn.recording .mic-ring::after { animation: none; }
+  .mic-ring, .composer textarea { transition: none; }
   .step::after, .banner, .segmented button, .accent-dot, .timer-pill, .speak-btn { transition: none; }
   .audience-card:focus-visible, .audience-card:active, .btn:active:not(:disabled),
   .segmented button:active, .accent-dot:active, .timer-pill:active, .speak-btn:active { transform: none; }
