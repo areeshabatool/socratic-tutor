@@ -480,6 +480,8 @@
   function chooseAudience(audience) {
     setAudience(audience);
     $("welcome").hidden = true;
+    $("today-view").hidden = true;
+    setViewSwitch("tutor");
     $("app-view").hidden = false;
     $("audience-switch").hidden = false;
     $("new-session").hidden = false;
@@ -1227,6 +1229,7 @@
     audio: null,
     // settings and today's stats, saved together under one key
     server: null,      // today's stats from the server while logged in
+    task: null,        // {id, title, minutes}: "Start focus" on a planned session (logged in)
     data: { seniorFocus: 25, juniorFocus: 15, sound: true, swAuto: false, day: "", sessions: 0, minutes: 0 }
   };
 
@@ -1281,10 +1284,13 @@
     if (!timer.server) timer.server = { sessions: 0, minutes: 0 };
     timer.server.sessions += 1;
     timer.server.minutes += minutes;
-    api("POST", "/api/activity/focus", { minutes: Math.min(120, Math.max(1, minutes)) }).then(function (res) {
+    var body = { minutes: Math.min(120, Math.max(1, minutes)) };
+    if (timer.task) body.task_id = timer.task.id;  // the minutes also count against the task
+    api("POST", "/api/activity/focus", body).then(function (res) {
       if (!res.ok || !account.user) return;
       timer.server = { sessions: res.data.focus_sessions || 0, minutes: res.data.focus_minutes || 0 };
       renderTimer();
+      if (res.data.task) loadPlanner();  // less time left on the task: plan again
     }).catch(function () { return null; });
   }
 
@@ -1299,7 +1305,10 @@
   function focusMinutes() {
     return state.audience === "junior" ? timer.data.juniorFocus : timer.data.seniorFocus;
   }
-  function stageMinutes(stage) { return stage === "focus" ? focusMinutes() : timerPreset()[stage]; }
+  function stageMinutes(stage) {
+    if (stage === "focus") return timer.task ? timer.task.minutes : focusMinutes();
+    return timerPreset()[stage];
+  }
 
   function formatTime(ms) {
     var secs = Math.max(0, Math.ceil(ms / 1000));
@@ -1369,6 +1378,8 @@
       dots[i].className = "timer-dot" + (i < timer.done ? " done" : "")
         + (timer.stage === "focus" && i === timer.done ? " current" : "");
     }
+    $("timer-task").hidden = !timer.task;
+    $("timer-task-text").textContent = timer.task ? "Working on: " + timer.task.title : "";
     $("timer-count").textContent = timer.stage === "focus"
       ? "Session " + Math.min(timer.done + 1, TIMER_CYCLE) + " of " + TIMER_CYCLE
       : timer.done + " of " + TIMER_CYCLE + " sessions done";
@@ -1425,6 +1436,7 @@
   // Skip: go to the next stage at once, without a chime and without counting a focus session.
   function skipStage() {
     if (timer.stage === "focus") {
+      timer.task = null;  // a skipped focus never counts, not even for the task
       loadStage("short");
     } else {
       if (timer.stage === "long") timer.done = 0;
@@ -1448,6 +1460,7 @@
         timer.data.minutes += minutes;
         saveTimerData();
       }
+      timer.task = null;  // the task's session is over; the next focus uses the usual length
       timer.done += 1;
       var next = timer.done >= TIMER_CYCLE ? "long" : "short";
       var breakText = stageMinutes(next) + " minute " + (next === "long" ? "long break" : "break");
@@ -1611,6 +1624,14 @@
     }
   }
 
+  // Stop counting the timer towards a task (the focus length goes back to the usual one).
+  function clearTimerTask() {
+    timer.task = null;
+    if (timer.stage === "focus" && !stageStarted()) loadStage("focus");
+    else renderTimer();
+    $("timer-start").focus();
+  }
+
   // Called by setAudience: the presets differ for junior and senior.
   function timerAudienceChanged() {
     if (!timer.ready) return;
@@ -1647,6 +1668,7 @@
     $("timer-start").addEventListener("click", toggleTimer);
     $("timer-reset").addEventListener("click", resetTimer);
     $("timer-skip").addEventListener("click", skipStage);
+    $("timer-task-clear").addEventListener("click", clearTimerTask);
     document.addEventListener("keydown", onTimerKey);
     window.addEventListener("resize", placeTimer);
     document.addEventListener("visibilitychange", function () {
@@ -1949,14 +1971,14 @@
     return list[index];
   }
 
-  // where: "welcome" or "break"
+  // where: "welcome", "today" or "break"
   function showQuote(where) {
     var text = nextQuote();
     var box = $(where + "-quote");
     var p = $(where + "-quote-text");
     p.textContent = text;
-    if (where === "welcome") box.hidden = !text;
-    else box.hidden = !text || timer.stage === "focus";
+    if (where === "break") box.hidden = !text || timer.stage === "focus";
+    else box.hidden = !text;
     if (text) replay(p, "quote-in");
   }
 
@@ -1973,12 +1995,14 @@
   function initQuotes() {
     $("welcome-quote-next").addEventListener("click", function () { showQuote("welcome"); });
     $("break-quote-next").addEventListener("click", function () { showQuote("break"); });
+    $("today-quote-next").addEventListener("click", function () { showQuote("today"); });
     fetch("/static/data/quotes.json").then(function (res) {
       return res.ok ? res.json() : null;
     }).then(function (data) {
       quotes.lists = validQuotes(data);
       if (!quotes.lists) return;
       showQuote("welcome");
+      if (!$("today-view").hidden) showQuote("today");
       if (timer.stage !== "focus") showQuote("break");
     }).catch(function () { /* no quotes: their boxes stay hidden */ });
   }
@@ -2036,6 +2060,8 @@
   function showAuth() {
     $("welcome").hidden = true;
     $("app-view").hidden = true;
+    $("today-view").hidden = true;
+    $("view-switch").hidden = true;
     $("audience-switch").hidden = true;
     $("new-session").hidden = true;
     $("login-btn").hidden = true;
@@ -2116,8 +2142,11 @@
     $("login-btn").hidden = true;
     $("auth").hidden = true;
     timer.server = null;
+    timer.task = null;
     resetSession(true);
-    chooseAudience(account.user.audience);
+    setAudience(account.user.audience);
+    $("view-switch").hidden = false;
+    showToday();  // logged in: the Today screen comes first
     renderTimer();
     loadServerStats();
   }
@@ -2126,6 +2155,7 @@
   function leaveAccount(note) {
     account.user = null;
     timer.server = null;
+    clearPlanner();
     setAccountOpen(false, false);
     $("account").hidden = true;
     $("account-name").textContent = "";

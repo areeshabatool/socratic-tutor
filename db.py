@@ -14,6 +14,7 @@ entry to MIGRATIONS (never edit an old one): every database is brought up to dat
 version at a time, each in its own transaction.
 """
 import datetime
+import json
 import os
 import sqlite3
 import threading
@@ -41,8 +42,47 @@ MIGRATIONS = [
         )""",
         "CREATE INDEX activity_user_date ON activity (user_id, date)",
     ],
+    # version 2: the planner (weekly timetable, tasks, study settings)
+    [
+        """CREATE TABLE timetable (
+            id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            day     INTEGER NOT NULL CHECK (day BETWEEN 0 AND 6),
+            start   TEXT    NOT NULL CHECK (length(start) = 5),
+            "end"   TEXT    NOT NULL CHECK (length("end") = 5 AND "end" > start),
+            title   TEXT    NOT NULL CHECK (length(title) BETWEEN 1 AND 60),
+            kind    TEXT    NOT NULL CHECK (kind IN ('school', 'tuition', 'sports', 'other'))
+        )""",
+        "CREATE INDEX timetable_user ON timetable (user_id)",
+        """CREATE TABLE tasks (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id           INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            title             TEXT    NOT NULL CHECK (length(title) BETWEEN 1 AND 80),
+            subject           TEXT    NOT NULL DEFAULT '' CHECK (length(subject) <= 40),
+            due_date          TEXT    NOT NULL CHECK (length(due_date) = 10),
+            due_time          TEXT    CHECK (due_time IS NULL OR length(due_time) = 5),
+            estimated_minutes INTEGER NOT NULL CHECK (estimated_minutes BETWEEN 5 AND 600),
+            spent_minutes     INTEGER NOT NULL DEFAULT 0
+                              CHECK (spent_minutes BETWEEN 0 AND 10000),
+            priority          TEXT    NOT NULL CHECK (priority IN ('low', 'medium', 'high')),
+            status            TEXT    NOT NULL
+                              CHECK (status IN ('todo', 'in_progress', 'done')),
+            notes             TEXT    NOT NULL DEFAULT '' CHECK (length(notes) <= 300),
+            created_on        TEXT    NOT NULL
+        )""",
+        "CREATE INDEX tasks_user ON tasks (user_id)",
+        """CREATE TABLE planner_settings (
+            user_id         INTEGER PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+            windows         TEXT    NOT NULL,  -- JSON: 7 x ({start, end} or null), Monday first
+            max_daily       INTEGER NOT NULL CHECK (max_daily BETWEEN 15 AND 600),
+            session_minutes INTEGER NOT NULL CHECK (session_minutes BETWEEN 10 AND 120),
+            break_minutes   INTEGER NOT NULL CHECK (break_minutes BETWEEN 0 AND 30)
+        )""",
+    ],
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
+# every table with a user_id column (all deleted with the account)
+USER_TABLES = ("activity", "timetable", "tasks", "planner_settings")
 
 _migrated = set()
 _migrate_lock = threading.Lock()
@@ -151,7 +191,8 @@ def set_password_hash(user_id, password_hash):
 def delete_user(user_id):
     """Delete the user and every row that belongs to them."""
     with transaction() as conn:
-        conn.execute("DELETE FROM activity WHERE user_id = ?", (user_id,))
+        for table in USER_TABLES:
+            conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
 
 
@@ -186,3 +227,145 @@ def day_totals(user_id, date=None):
     for row in rows:
         totals[row["kind"]] = {"count": row["count"], "total": row["total"]}
     return totals
+
+
+# ---------------------------------------------------------------- planner
+# Every query below is limited to one user_id (from the login cookie), so a student can
+# never see or change another student's rows: someone else's id simply finds nothing.
+
+class TooMany(Exception):
+    """The student already has the most rows allowed."""
+
+
+def _block(row):
+    return {"id": row["id"], "day": row["day"], "start": row["start"], "end": row["end"],
+            "title": row["title"], "type": row["kind"]}
+
+
+def blocks_for(user_id):
+    with transaction() as conn:
+        rows = conn.execute('SELECT * FROM timetable WHERE user_id = ? '
+                            'ORDER BY day, start, "end", id', (user_id,)).fetchall()
+    return [_block(r) for r in rows]
+
+
+def add_blocks(user_id, blocks, limit):
+    """Insert all the blocks, or none (TooMany if the total would pass limit)."""
+    with transaction() as conn:
+        count = conn.execute("SELECT COUNT(*) FROM timetable WHERE user_id = ?",
+                             (user_id,)).fetchone()[0]
+        if count + len(blocks) > limit:
+            raise TooMany()
+        ids = [conn.execute('INSERT INTO timetable (user_id, day, start, "end", title, kind) '
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (user_id, b["day"], b["start"], b["end"], b["title"], b["type"])
+                            ).lastrowid for b in blocks]
+        rows = conn.execute(f"SELECT * FROM timetable WHERE user_id = ? AND id IN "
+                            f"({','.join('?' * len(ids))}) ORDER BY id",
+                            (user_id, *ids)).fetchall() if ids else []
+    return [_block(r) for r in rows]
+
+
+def block_for(user_id, block_id):
+    with transaction() as conn:
+        row = conn.execute("SELECT * FROM timetable WHERE id = ? AND user_id = ?",
+                           (block_id, user_id)).fetchone()
+    return _block(row) if row else None
+
+
+def update_block(user_id, block_id, b):
+    with transaction() as conn:
+        conn.execute('UPDATE timetable SET day = ?, start = ?, "end" = ?, title = ?, kind = ? '
+                     "WHERE id = ? AND user_id = ?",
+                     (b["day"], b["start"], b["end"], b["title"], b["type"], block_id, user_id))
+    return block_for(user_id, block_id)
+
+
+def delete_block(user_id, block_id) -> bool:
+    with transaction() as conn:
+        return conn.execute("DELETE FROM timetable WHERE id = ? AND user_id = ?",
+                            (block_id, user_id)).rowcount > 0
+
+
+TASK_FIELDS = ("title", "subject", "due_date", "due_time", "estimated_minutes", "priority",
+               "status", "notes")
+
+
+def _task(row):
+    task = {k: row[k] for k in ("id",) + TASK_FIELDS + ("spent_minutes", "created_on")}
+    task["remaining_minutes"] = max(0, row["estimated_minutes"] - row["spent_minutes"])
+    return task
+
+
+def tasks_for(user_id):
+    with transaction() as conn:
+        rows = conn.execute("SELECT * FROM tasks WHERE user_id = ? ORDER BY due_date, "
+                            "COALESCE(due_time, '99:99'), id", (user_id,)).fetchall()
+    return [_task(r) for r in rows]
+
+
+def task_for(user_id, task_id):
+    with transaction() as conn:
+        row = conn.execute("SELECT * FROM tasks WHERE id = ? AND user_id = ?",
+                           (task_id, user_id)).fetchone()
+    return _task(row) if row else None
+
+
+def add_task(user_id, t, limit):
+    with transaction() as conn:
+        count = conn.execute("SELECT COUNT(*) FROM tasks WHERE user_id = ?",
+                             (user_id,)).fetchone()[0]
+        if count >= limit:
+            raise TooMany()
+        task_id = conn.execute(
+            f"INSERT INTO tasks (user_id, {', '.join(TASK_FIELDS)}, created_on) "
+            f"VALUES (?, {', '.join('?' * len(TASK_FIELDS))}, ?)",
+            (user_id, *(t[k] for k in TASK_FIELDS), today())).lastrowid
+    return task_for(user_id, task_id)
+
+
+def update_task(user_id, task_id, t):
+    with transaction() as conn:
+        conn.execute(f"UPDATE tasks SET {', '.join(k + ' = ?' for k in TASK_FIELDS)} "
+                     "WHERE id = ? AND user_id = ?",
+                     (*(t[k] for k in TASK_FIELDS), task_id, user_id))
+    return task_for(user_id, task_id)
+
+
+def delete_task(user_id, task_id) -> bool:
+    with transaction() as conn:
+        return conn.execute("DELETE FROM tasks WHERE id = ? AND user_id = ?",
+                            (task_id, user_id)).rowcount > 0
+
+
+def add_task_focus(user_id, task_id, minutes):
+    """Finished focus minutes count against the task (a task not started yet becomes
+    in progress). None if the task is not this user's."""
+    with transaction() as conn:
+        changed = conn.execute(
+            "UPDATE tasks SET spent_minutes = MIN(spent_minutes + ?, 10000), "
+            "status = CASE status WHEN 'todo' THEN 'in_progress' ELSE status END "
+            "WHERE id = ? AND user_id = ?", (minutes, task_id, user_id)).rowcount
+    return task_for(user_id, task_id) if changed else None
+
+
+def planner_settings_for(user_id):
+    """The saved settings dict, or None (then the audience's defaults apply)."""
+    with transaction() as conn:
+        row = conn.execute("SELECT * FROM planner_settings WHERE user_id = ?",
+                           (user_id,)).fetchone()
+    if row is None:
+        return None
+    return {"windows": json.loads(row["windows"]), "max_daily": row["max_daily"],
+            "session_minutes": row["session_minutes"], "break_minutes": row["break_minutes"]}
+
+
+def save_planner_settings(user_id, s):
+    with transaction() as conn:
+        conn.execute("INSERT INTO planner_settings (user_id, windows, max_daily, "
+                     "session_minutes, break_minutes) VALUES (?, ?, ?, ?, ?) "
+                     "ON CONFLICT (user_id) DO UPDATE SET windows = excluded.windows, "
+                     "max_daily = excluded.max_daily, session_minutes = excluded.session_minutes, "
+                     "break_minutes = excluded.break_minutes",
+                     (user_id, json.dumps(s["windows"]), s["max_daily"], s["session_minutes"],
+                      s["break_minutes"]))

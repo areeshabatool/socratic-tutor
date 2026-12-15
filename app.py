@@ -23,6 +23,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 import accounts
 import config
+import planner_api
 import quota
 import speech
 import tutor_ai
@@ -102,6 +103,7 @@ app.config.update(
 )
 app.debug = False
 app.register_blueprint(accounts.bp)
+app.register_blueprint(planner_api.bp)  # timetable, tasks and the plan (logged-in students)
 
 _sessions = OrderedDict()
 _lock = threading.Lock()

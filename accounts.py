@@ -213,6 +213,9 @@ def export():
         "account": {"username": user["username"], "audience": user["audience"],
                     "created_on": user["created_on"]},
         "activity": db.activity_for(user["id"]),
+        "timetable": db.blocks_for(user["id"]),
+        "planner_settings": db.planner_settings_for(user["id"]),
+        "tasks": db.tasks_for(user["id"]),
         "note": "This is all the tutor stores about you. Chats, problems, answers and study "
                 "material are never saved.",
     })
@@ -254,13 +257,27 @@ def activity_today():
 
 @bp.post("/api/activity/focus")
 def focus_done():
-    """A finished focus session: stores only kind 'focus', today's date and the minutes."""
+    """A finished focus session: stores only kind 'focus', today's date and the minutes.
+    With task_id (one of the student's own tasks, from "Start focus" on the Today screen)
+    the minutes also count against that task, so the planner plans less of it."""
     user = current_user()
     if user is None:
         return _error(LOGIN_REQUIRED, 401)
-    minutes = _body().get("minutes")
+    data = _body()
+    minutes = data.get("minutes")
     if (isinstance(minutes, bool) or not isinstance(minutes, int)
             or not 1 <= minutes <= MAX_FOCUS_MINUTES):
         return _error(f"minutes must be a whole number from 1 to {MAX_FOCUS_MINUTES}", 400)
+    task_id = data.get("task_id")
+    task = None
+    if task_id is not None:
+        if isinstance(task_id, bool) or not isinstance(task_id, int):
+            return _error("task_id must be a whole number", 400)
+        if db.task_for(user["id"], task_id) is None:  # someone else's, or deleted
+            return _error("unknown task", 404)
+        task = db.add_task_focus(user["id"], task_id, minutes)
     record(user["id"], "focus", minutes)
-    return jsonify(_today_stats(user["id"]))
+    stats = _today_stats(user["id"])
+    if task is not None:
+        stats["task"] = task
+    return jsonify(stats)

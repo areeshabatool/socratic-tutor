@@ -60,6 +60,10 @@
     </div>
     <span id="status-chip" class="chip neutral" role="status">Checking…</span>
     <div class="topbar-tools">
+      <div id="view-switch" class="segmented compact view-switch" role="group" aria-label="Screen" hidden>
+        <button type="button" data-view="today" aria-pressed="true"><span aria-hidden="true">📅</span> Today</button>
+        <button type="button" data-view="tutor" aria-pressed="false"><span aria-hidden="true">🦉</span> Tutor</button>
+      </div>
       <div id="audience-switch" class="segmented compact" role="group" aria-label="Who is learning (changing it starts a new session)" hidden>
         <button type="button" data-audience-choice="junior" aria-pressed="false">Junior</button>
         <button type="button" data-audience-choice="senior" aria-pressed="true">Senior</button>
@@ -85,7 +89,7 @@
             <h2 id="account-title" class="card-title">My account</h2>
             <button id="account-close" class="btn btn-ghost btn-icon" type="button" aria-label="Close account menu">✕</button>
           </div>
-          <p class="hint">Saved: your username, your password (scrambled) and progress numbers. Never your chats, problems or answers.</p>
+          <p class="hint">Saved: your username, your password (scrambled), progress numbers and your planner (timetable and tasks). Never your chats, problems or answers.</p>
           <div class="account-actions">
             <button id="pw-open" class="btn btn-secondary" type="button" aria-expanded="false" aria-controls="pw-form">Change password</button>
             <a id="export-link" class="btn btn-secondary" href="/api/account/export" download>Download my data</a>
@@ -204,6 +208,139 @@
       <p id="welcome-quote-text" class="quote-text"></p>
       <button id="welcome-quote-next" class="btn btn-ghost quote-next" type="button"><span aria-hidden="true">↻</span> another<span class="sr-only"> quote</span></button>
     </div>
+  </section>
+
+  <!-- ---------- Today: the planner for logged-in students. The plan is made by code on the
+       server (planner.py), never by the AI. Nothing here is kept in browser storage. -->
+  <section id="today-view" class="today" aria-labelledby="today-title" hidden>
+    <div class="today-head">
+      <div class="today-hello">
+        <h1 id="today-title" class="welcome-title">Hello!</h1>
+        <p id="today-date" class="welcome-sub"></p>
+      </div>
+      <button id="open-tutor" class="btn btn-primary" type="button"><span aria-hidden="true">🦉</span> Open the tutor</button>
+    </div>
+    <div id="today-quote" class="quote" hidden>
+      <p id="today-quote-text" class="quote-text"></p>
+      <button id="today-quote-next" class="btn btn-ghost quote-next" type="button"><span aria-hidden="true">↻</span> another<span class="sr-only"> quote</span></button>
+    </div>
+
+    <form id="quick-add" class="card quick-add" novalidate aria-label="Add a task">
+      <div class="quick-field grow">
+        <label for="qa-title">New task</label>
+        <input id="qa-title" type="text" maxlength="80" placeholder="e.g. Maths worksheet" autocomplete="off">
+      </div>
+      <div class="quick-field">
+        <label for="qa-date">Deadline</label>
+        <input id="qa-date" type="date">
+      </div>
+      <button id="qa-add" class="btn btn-primary" type="submit">Add</button>
+    </form>
+    <p id="planner-msg" class="status-msg" role="status" hidden></p>
+
+    <div class="today-grid">
+      <section class="card" aria-labelledby="today-blocks-title">
+        <h2 id="today-blocks-title" class="card-title"><span aria-hidden="true">🏫</span> Today's timetable</h2>
+        <ul id="today-blocks" class="plan-list"></ul>
+      </section>
+      <section class="card" aria-labelledby="today-sessions-title">
+        <h2 id="today-sessions-title" class="card-title"><span aria-hidden="true">📚</span> Today's study plan</h2>
+        <ul id="today-sessions" class="plan-list"></ul>
+      </section>
+      <section class="card" aria-labelledby="due-soon-title">
+        <h2 id="due-soon-title" class="card-title"><span aria-hidden="true">⏰</span> Due soon</h2>
+        <ul id="due-soon" class="plan-list"></ul>
+      </section>
+      <section class="card" aria-labelledby="at-risk-title">
+        <h2 id="at-risk-title" class="card-title"><span aria-hidden="true">⚠</span> At risk</h2>
+        <ul id="at-risk" class="plan-list"></ul>
+      </section>
+    </div>
+
+    <section class="card" aria-labelledby="week-title">
+      <h2 id="week-title" class="card-title"><span aria-hidden="true">🗓</span> This week</h2>
+      <div id="week-view" class="week"></div>
+    </section>
+
+    <section class="card" aria-labelledby="tasks-title">
+      <h2 id="tasks-title" class="card-title"><span aria-hidden="true">✅</span> My tasks</h2>
+      <ul id="task-list" class="task-list"></ul>
+      <form id="task-form" class="planner-form" novalidate hidden>
+        <h3 class="form-title">Edit task</h3>
+        <div class="form-grid">
+          <div class="span-2"><label for="tf-title">Title</label><input id="tf-title" type="text" maxlength="80"></div>
+          <div><label for="tf-subject">Subject</label><input id="tf-subject" type="text" maxlength="40"></div>
+          <div><label for="tf-minutes">Minutes needed (5-600)</label><input id="tf-minutes" type="number" min="5" max="600" step="5" inputmode="numeric"></div>
+          <div><label for="tf-date">Due date</label><input id="tf-date" type="date"></div>
+          <div><label for="tf-time">Due time (optional)</label><input id="tf-time" type="time"></div>
+          <div><label for="tf-priority">Priority</label>
+            <select id="tf-priority"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></div>
+          <div><label for="tf-status">Status</label>
+            <select id="tf-status"><option value="todo">To do</option><option value="in_progress">In progress</option><option value="done">Done</option></select></div>
+          <div class="span-2"><label for="tf-notes">Short notes</label><textarea id="tf-notes" rows="2" maxlength="300"></textarea></div>
+        </div>
+        <p id="task-form-msg" class="status-msg bad" role="alert" hidden></p>
+        <div class="row end">
+          <button id="tf-delete" class="btn btn-secondary btn-danger" type="button">Delete</button>
+          <button id="tf-cancel" class="btn btn-secondary" type="button">Cancel</button>
+          <button class="btn btn-primary" type="submit">Save task</button>
+        </div>
+      </form>
+    </section>
+
+    <details class="card planner-details" id="timetable-card">
+      <summary><span aria-hidden="true">🏫</span> My weekly timetable</summary>
+      <p class="hint">School, tuition, sports and other fixed times. Study sessions are never planned over them.</p>
+      <ul id="block-list" class="plan-list"></ul>
+      <form id="block-form" class="planner-form" novalidate>
+        <h3 class="form-title">Add a block</h3>
+        <div class="form-grid">
+          <div><label for="bf-day">Day</label><select id="bf-day" class="day-select"></select></div>
+          <div><label for="bf-type">Type</label>
+            <select id="bf-type" class="type-select"><option value="school">School</option><option value="tuition">Tuition</option><option value="sports">Sports</option><option value="other">Other</option></select></div>
+          <div><label for="bf-start">Start</label><input id="bf-start" type="time"></div>
+          <div><label for="bf-end">End</label><input id="bf-end" type="time"></div>
+          <div class="span-2"><label for="bf-title">Title</label><input id="bf-title" type="text" maxlength="60" placeholder="e.g. School"></div>
+        </div>
+        <p id="block-form-msg" class="status-msg bad" role="alert" hidden></p>
+        <div class="row end"><button class="btn btn-primary" type="submit">Add block</button></div>
+      </form>
+
+      <div class="schedule-ai">
+        <h3 class="form-title"><span aria-hidden="true">✨</span> Type your schedule in words</h3>
+        <label for="schedule-text">Your week, in your own words</label>
+        <textarea id="schedule-text" rows="3" maxlength="500" placeholder="school 8 to 2 Monday to Friday, tuition 4 to 6 Tuesday and Thursday"></textarea>
+        <div class="row end"><button id="schedule-read" class="btn btn-secondary" type="button">Read my schedule</button></div>
+        <div id="schedule-preview" class="schedule-preview" hidden>
+          <p class="hint">Check these blocks and fix anything that's wrong. Nothing is saved until you press Save.</p>
+          <ul id="schedule-problems" class="problem-list"></ul>
+          <ol id="schedule-rows" class="schedule-rows"></ol>
+          <div class="row end">
+            <button id="schedule-cancel" class="btn btn-secondary" type="button">Cancel</button>
+            <button id="schedule-save" class="btn btn-primary" type="button">Save these blocks</button>
+          </div>
+        </div>
+        <p id="schedule-msg" class="status-msg" role="status" hidden></p>
+      </div>
+    </details>
+
+    <details class="card planner-details" id="study-card">
+      <summary><span aria-hidden="true">⚙</span> Study settings</summary>
+      <form id="study-form" novalidate>
+        <p class="hint">When you can study each day. Untick a day to keep it free.</p>
+        <div id="study-days" class="study-days"></div>
+        <div class="form-grid">
+          <div><label for="set-max">Most study per day (minutes)</label><input id="set-max" type="number" min="15" max="600" step="5" inputmode="numeric"></div>
+          <div><label for="set-session">Session length (minutes)</label><input id="set-session" type="number" min="10" max="120" step="5" inputmode="numeric"></div>
+          <div><label for="set-break">Break after each session (minutes)</label><input id="set-break" type="number" min="0" max="30" step="5" inputmode="numeric"></div>
+        </div>
+        <p id="study-msg" class="status-msg" role="status" hidden></p>
+        <div class="row end">
+          <button id="study-defaults" class="btn btn-secondary" type="button">Use defaults</button>
+          <button class="btn btn-primary" type="submit">Save settings</button>
+        </div>
+      </form>
+    </details>
   </section>
 
   <!-- ---------- the tutor -->
@@ -352,6 +489,11 @@
       <span id="timer-stage" class="timer-stage">Focus</span>
     </div>
   </div>
+
+  <p id="timer-task" class="timer-task" hidden>
+    <span id="timer-task-text"></span>
+    <button id="timer-task-clear" class="btn btn-ghost btn-icon" type="button" aria-label="Stop timing this task">✕</button>
+  </p>
 
   <div class="timer-session">
     <span id="timer-dots" class="timer-dots" aria-hidden="true"></span>
