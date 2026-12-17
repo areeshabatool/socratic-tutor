@@ -32,9 +32,9 @@
     <li><strong>Nothing about guests.</strong> "Continue as guest" needs no account and saves nothing. There is no tracking and no analytics.</li>
     <li><strong>Student accounts are optional.</strong> An account stores only a username (please not your real name), the password in scrambled (hashed) form, Junior or Senior, the sign-up date, and progress numbers: for each solved problem, finished memorize session or focus session, just its kind, the date and one number. We never ask for a real name, email, age or birthday.</li>
     <li><strong>Your journal is private and locked.</strong> Journal pages (your mood and everything you write) are encrypted with a key made from your password, so nobody else can read them, not even whoever owns the computer or runs the website. Only the dates you wrote on are stored in plain form, for the calendar and your streak. The key is kept only in the server's memory while you are logged in; it is never saved and is removed when you log out. If you forget your password, your journal can't be recovered. Journal pages are never sent to any AI.</li>
-    <li><strong>Chats are never saved</strong>, not even for accounts: no messages, problems, answers or study material go into the database.</li>
+    <li><strong>Chats are never saved</strong>, not even for accounts: no messages, problems, answers, study material or "Teach me" lessons and topics go into the database.</li>
     <li>The account data is kept in a small database file on the computer that runs the app. The login cookie holds only your account number and a random code for this login, and ends after 12 hours. You can download all your data or delete your account (and everything in it) from the account menu at any time.</li>
-    <li>While you study, your problem or study material and your chat are kept in the server's memory for your session only, so the tutor can follow the conversation. They are never written to disk and disappear when the server restarts (older sessions are dropped sooner).</li>
+    <li>While you study, your problem or study material and your chat are kept in the server's memory for your session only, so the tutor can follow the conversation (in "Teach me", the current lesson). They are never written to disk and disappear when the server restarts (older sessions are dropped sooner).</li>
     <li>Display settings (theme, colour, text size, focus timer, quote order) are saved in this browser only and are never sent to the server.</li>
     <li>To protect the free AI allowance, the server counts requests per IP address in memory for up to one hour, and how many AI requests were made today. These counts hold no messages and are never saved or shared.</li>
     <li>Voice recordings are turned into text in memory and are never saved.</li>
@@ -42,7 +42,7 @@
 
   <h2>Who processes your messages</h2>
   <ul>
-    <li><strong>Online:</strong> when this app runs as a website, your tutor messages (with the problem or study material) are processed by <strong>Groq</strong>, an AI service, to write the tutor's replies. If online voice input is on, your recording is also sent to Groq to turn it into text.</li>
+    <li><strong>Online:</strong> when this app runs as a website, your tutor messages (with the problem or study material) and your "Teach me" topics are processed by <strong>Groq</strong>, an AI service, to write the tutor's replies. If online voice input is on, your recording is also sent to Groq to turn it into text.</li>
     <li><strong>Offline:</strong> when the app runs on a laptop, everything stays on that laptop (Ollama and local speech recognition).</li>
   </ul>
 

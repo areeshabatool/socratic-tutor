@@ -42,8 +42,13 @@
       newSession: "New session",
       send: "Send",
       placeholder: "Type your answer or question… (Enter to send, Shift+Enter for a new line)",
-      hint: { socratic: "Ask for a hint", memorize: "Explain it another way" },
-      hintMessage: { socratic: "Can I have a hint?", memorize: "Can you explain that another way?" },
+      hint: { socratic: "Ask for a hint", memorize: "Explain it another way", teach: "" },
+      hintMessage: { socratic: "Can I have a hint?", memorize: "Can you explain that another way?", teach: "" },
+      teachSend: "Teach me",
+      teachPlaceholder: "Type or say any topic or question… (Enter to start the lesson)",
+      teachEmpty: "What would you like to learn? Type a topic below, or press 🎤 and say it.",
+      teachLoading: "Getting your lesson ready…",
+      teachTitle: "Teach me",
       thinking: "Thinking…",
       tutorName: "Tutor",
       emptySetup: "Choose a mode, fill in the setup and press Start to begin.",
@@ -61,8 +66,13 @@
       newSession: "Start over",
       send: "Send",
       placeholder: "Type your idea here…",
-      hint: { socratic: "Need a hint?", memorize: "Explain it again?" },
-      hintMessage: { socratic: "I need a hint, please.", memorize: "Can you explain it again in a simpler way?" },
+      hint: { socratic: "Need a hint?", memorize: "Explain it again?", teach: "" },
+      hintMessage: { socratic: "I need a hint, please.", memorize: "Can you explain it again in a simpler way?", teach: "" },
+      teachSend: "Teach me!",
+      teachPlaceholder: "What do you want to learn? Type it or press 🎤",
+      teachEmpty: "Hi! I'm Professor Hoot. What shall we learn today? Type it below or press 🎤 and tell me! 🦉",
+      teachLoading: "Professor Hoot is getting ready…",
+      teachTitle: "Professor Hoot's class 🦉",
       thinking: "Hoot is thinking…",
       tutorName: "Hoot the owl",
       emptySetup: "Pick a mode, type your question and press \"Let's go!\" 🚀",
@@ -75,8 +85,8 @@
   function L() { return LABELS[state.audience] || LABELS.senior; }
 
   // ---------- read aloud (Web Speech API, on-device voices ONLY)
-  // Only tutor replies from /api/chat and Visual Story captions from /api/visualize are
-  // ever spoken: both were checked by the server. The Tutor-only reveal panel is never spoken.
+  // Only tutor replies from /api/chat, Visual Story captions from /api/visualize and Teach me
+  // lessons from /api/lesson are ever spoken: all were checked by the server. The Tutor-only reveal panel is never spoken.
   // If no voice has localService === true, nothing is spoken and the controls stay hidden.
   var synth = ("speechSynthesis" in window && typeof window.SpeechSynthesisUtterance === "function")
     ? window.speechSynthesis : null;
@@ -450,15 +460,18 @@
     $("material-label").textContent = l.materialLabel;
     $("start-btn").textContent = l.start;
     $("new-session").textContent = l.newSession;
-    $("send-btn").textContent = l.send;
-    $("message").placeholder = l.placeholder;
-    $("hint-btn").textContent = l.hint[state.mode];
+    var teach = state.mode === "teach";
+    $("send-btn").textContent = teach ? l.teachSend : l.send;
+    $("message").placeholder = teach ? l.teachPlaceholder : l.placeholder;
+    $("hint-btn").textContent = l.hint[state.mode] || "";
+    $("hint-btn").hidden = teach;
     var empty = $("empty-state");
     if (empty) {
       empty.textContent = !state.sessionId ? l.emptySetup
         : (state.mode === "socratic" ? l.emptySocratic : l.emptyMemorize);
     }
-    if (state.sessionId) renderBadge();
+    if (state.sessionId && !teach) renderBadge();
+    if (teach) renderTeacher();
   }
 
   function setAudience(audience) {
@@ -474,7 +487,8 @@
   }
 
   function focusSetup() {
-    ($("problem").offsetParent ? $("problem") : $("material")).focus();
+    var box = state.mode === "teach" ? $("topic") : $("problem").offsetParent ? $("problem") : $("material");
+    box.focus();
   }
 
   // Welcome card: choose the audience and open the tutor.
@@ -524,6 +538,7 @@
     stopwatchProblemEnded();
     closeStory();
     $("story-btn").hidden = true;
+    resetLesson();
     stopSpeaking();
     state.sessionId = null;
     state.solved = false;
@@ -544,6 +559,7 @@
       $("secret-answer").value = "";
       $("problem").value = "";
       $("material").value = "";
+      $("topic").value = "";
     }
     updateSecretTip();
     $("message").value = "";
@@ -563,7 +579,9 @@
     }
     $("socratic-fields").hidden = mode !== "socratic";
     $("memorize-fields").hidden = mode !== "memorize";
+    $("teach-fields").hidden = mode !== "teach";
     $("tutor-reveal").hidden = mode !== "socratic";
+    $("chat-window").hidden = mode === "teach";
     // After a session the secret field is already empty: clear the problem too.
     resetSession(!!state.sessionId);
     applyLabels();
@@ -587,6 +605,8 @@
       body.problem = $("problem").value.trim();
       body.secret_answer = $("secret-answer").value.trim();
       if (!body.problem) { errEl.textContent = "Please type the problem first."; errEl.hidden = false; $("problem").focus(); return; }
+    } else if (state.mode === "teach") {
+      body.topic = $("topic").value.trim();  // optional: it can be typed or said afterwards
     } else {
       body.material = $("material").value.trim();
       if (!body.material) { errEl.textContent = "Please paste some study material first."; errEl.hidden = false; $("material").focus(); return; }
@@ -619,12 +639,17 @@
       chip.textContent = d.guard_active
         ? (d.guard_auto ? "🔒 Answer guard on (auto)" : "🔒 Answer guard on")
         : "🔓 No secret answer: guard off";
+      $("setup-panel").hidden = true;
+      $("session-summary").hidden = false;
+      if (state.mode === "teach") {
+        $("session-summary").hidden = true;  // no stages in a lesson
+        openTeachView(body.topic);
+        return;
+      }
       var source = state.mode === "socratic" ? body.problem : body.material;
       $("summary-line").textContent = (state.mode === "socratic" ? "Problem: " : "Material: ")
         + (source.length > 160 ? source.slice(0, 160) + "…" : source);
       renderBadge();
-      $("setup-panel").hidden = true;
-      $("session-summary").hidden = false;
 
       resetChat(state.mode === "socratic" ? L().emptySocratic : L().emptyMemorize);
       if (state.mode === "socratic") stopwatchProblemStarted(d.session_id);
@@ -880,6 +905,7 @@
     var typed = input.value;
     var text = (preset || typed).trim();
     if (!text || state.busy || !state.sessionId) return;
+    if (state.mode === "teach") { teachFromComposer(text); return; }
 
     stopSpeaking();
     state.busy = true;
@@ -953,6 +979,648 @@
       evt.preventDefault();
       sendMessage();
     }
+  }
+
+  // ---------- Teach me (an animated lesson)
+  // The lesson comes from /api/lesson, already checked by the server (its JSON shape, Urdu
+  // script, arithmetic and, for a homework problem, that its answer never appears). It is
+  // built with createElement + textContent only and never saved. The teacher's moves are CSS
+  // classes and a data-pose attribute; under prefers-reduced-motion the teacher stays still
+  // while the spoken words, captions and board work exactly the same.
+  // Lip-sync: the mouth moves on each speechSynthesis utterance.onboundary word event. If a
+  // voice sends no word events (or there is no sound), a simple timer moves the captions on.
+  var LESSON_WORD_MS = 380;            // timed captions: one word per 380 ms at 1.0x
+  var LESSON_BOUNDARY_WAIT_MS = 900;   // no word event by then: use the timed captions
+  var LESSON_SCENE_GAP_MS = 1200;      // a short pause between scenes while playing
+  var LESSON_LETTERS = "ABCD";
+  var lesson = {
+    data: null, topic: "", index: 0, playing: true, sound: true, rate: 1,
+    token: 0, timers: [], words: [], wordAt: -1, shown: 0, sceneDone: false,
+    loading: false, quiz: null, missed: []
+  };
+
+  function teachKeysActive() {
+    return state.mode === "teach" && !$("app-view").hidden && !$("teach-view").hidden;
+  }
+
+  function teacherEl() { return $("teacher-character"); }
+  function setPose(pose) { teacherEl().setAttribute("data-pose", pose); }
+
+  // Restart a one-shot animation class on an SVG part (no offsetWidth on SVG elements).
+  function restartClass(el, cls) {
+    if (!el || !motionOK()) return;
+    el.classList.remove(cls);
+    void el.getBoundingClientRect();
+    el.classList.add(cls);
+  }
+
+  function moveMouth() {
+    var mouths = teacherEl().querySelectorAll(".t-mouth");
+    for (var i = 0; i < mouths.length; i++) restartClass(mouths[i], "say");
+  }
+
+  function teacherJump() {
+    restartClass(teacherEl(), "jump");
+    setTimeout(function () { teacherEl().classList.remove("jump"); }, 800);
+  }
+
+  function lessonLater(fn, ms) {
+    lesson.timers.push(setTimeout(fn, ms));
+  }
+
+  // Stop talking: speech and word timers end, and the token makes late speech events harmless.
+  function hushLesson() {
+    lesson.token++;
+    lesson.timers.forEach(clearTimeout);
+    lesson.timers = [];
+    stopSpeaking();
+    teacherEl().classList.remove("speaking");
+  }
+
+  function setPlaying(on) {
+    lesson.playing = on;
+    $("lesson-play").textContent = on ? "⏸ Pause" : "▶ Play";
+    $("lesson-play").setAttribute("aria-label", (on ? "Pause" : "Play") + " (Space)");
+  }
+
+  function boardMessage(title, text, emoji) {
+    $("board-title").textContent = title || "";
+    $("board-emoji").textContent = emoji || "";
+    var list = $("board-points");
+    clearChildren(list);
+    list.hidden = false;
+    if (text) {
+      var li = document.createElement("li");
+      li.className = "board-point board-note";
+      li.textContent = text;
+      list.appendChild(li);
+    }
+    $("lesson-quiz").hidden = true;
+    $("quiz-end").hidden = true;
+    clearChildren($("lesson-caption"));
+    lesson.words = [];
+    lesson.wordAt = -1;
+  }
+
+  // The welcome board, before the first lesson.
+  function renderTeacher() {
+    if (lesson.data || lesson.loading) return;
+    boardMessage(L().teachTitle, L().teachEmpty, "");
+    renderLessonBar();
+  }
+
+  function renderLessonBar() {
+    var n = lesson.data ? lesson.data.scenes.length : 0;
+    var pct = !n ? 0 : lesson.quiz ? 100 : Math.round((lesson.index + 1) / (n + 1) * 100);
+    $("lesson-progress-bar").style.transform = "scaleX(" + (pct / 100) + ")";
+    $("lesson-progress").setAttribute("aria-valuenow", String(pct));
+    $("lesson-step").textContent = !n ? "" : lesson.quiz ? "Quiz" : "Scene " + (lesson.index + 1) + " of " + n;
+    var off = !n || lesson.loading;
+    $("lesson-prev").disabled = off || (!lesson.quiz && lesson.index === 0);
+    $("lesson-next").disabled = off || !!lesson.quiz;
+    $("lesson-play").disabled = off || !!lesson.quiz;
+    $("lesson-replay").disabled = off || !!lesson.quiz;
+    $("quiz-start").disabled = off || !!lesson.quiz;
+    var follow = $("lesson-followups").querySelectorAll("button");
+    for (var i = 0; i < follow.length; i++) follow[i].disabled = off || !!lesson.quiz;
+  }
+
+  // ----- captions: one span per word, the spoken one highlighted
+  function buildCaption(text) {
+    var cap = $("lesson-caption");
+    clearChildren(cap);
+    lesson.words = [];
+    lesson.wordAt = -1;
+    var re = /\S+/g, m;
+    while ((m = re.exec(text))) {
+      var span = document.createElement("span");
+      span.className = "cap-word";
+      span.textContent = m[0];
+      cap.appendChild(span);
+      cap.appendChild(document.createTextNode(" "));
+      lesson.words.push({ start: m.index, el: span });
+    }
+  }
+
+  function wordIndexAt(charIndex) {
+    var w = lesson.words, i = 0;
+    while (i + 1 < w.length && w[i + 1].start <= charIndex) i++;
+    return i;
+  }
+
+  function markWord(i) {
+    if (i < 0 || i >= lesson.words.length || i === lesson.wordAt) return;
+    if (lesson.wordAt >= 0) lesson.words[lesson.wordAt].el.classList.remove("now");
+    lesson.wordAt = i;
+    lesson.words[i].el.classList.add("now");
+    moveMouth();
+    // Point k of n appears once the teacher is k/n of the way through the narration.
+    var n = $("board-points").children.length;
+    showPoints(1 + Math.floor((i + 1) * n / lesson.words.length), true);
+  }
+
+  function showPoints(count, point) {
+    var points = $("board-points").children;
+    var grew = false;
+    for (var i = lesson.shown; i < Math.min(count, points.length); i++) {
+      points[i].hidden = false;
+      grew = true;
+    }
+    lesson.shown = Math.max(lesson.shown, Math.min(count, points.length));
+    if (grew && point) {
+      setPose("point");  // the teacher points at the new line on the board
+      lessonLater(function () {
+        if (teacherEl().getAttribute("data-pose") === "point") setPose("talk");
+      }, 1200);
+    }
+  }
+
+  // ----- scenes
+  function showLessonScene(i, play) {
+    if (!lesson.data) return;
+    var scenes = lesson.data.scenes;
+    i = Math.max(0, Math.min(scenes.length - 1, i));
+    hushLesson();
+    lesson.quiz = null;
+    lesson.index = i;
+    lesson.sceneDone = false;
+    var scene = scenes[i];
+    $("lesson-quiz").hidden = true;
+    $("quiz-end").hidden = true;
+    $("board-title").textContent = scene.title;
+    $("board-emoji").textContent = scene.emoji || "";
+    var list = $("board-points");
+    clearChildren(list);
+    list.hidden = false;
+    scene.board.forEach(function (text) {
+      var li = document.createElement("li");
+      li.className = "board-point";
+      li.textContent = text;
+      li.hidden = true;
+      list.appendChild(li);
+    });
+    lesson.shown = 0;
+    buildCaption(scene.narration);
+    replay($("lesson-board"), "board-in");
+    if (play !== undefined) setPlaying(play);
+    renderLessonBar();
+    if (lesson.playing) {
+      narrate(0);
+    } else {
+      showPoints(scene.board.length, false);
+      setPose("idle");
+    }
+  }
+
+  function narrate(fromWord) {
+    if (!lesson.data || !lesson.words.length) return;
+    hushLesson();
+    var token = lesson.token;
+    fromWord = Math.max(0, Math.min(lesson.words.length - 1, fromWord));
+    var narration = lesson.data.scenes[lesson.index].narration;
+    var base = lesson.words[fromWord].start;
+    setPose("talk");
+    teacherEl().classList.add("speaking");
+    lesson.wordAt = -1;
+    var cap = $("lesson-caption").querySelectorAll(".now");
+    for (var c = 0; c < cap.length; c++) cap[c].classList.remove("now");
+    markWord(fromWord);
+    showPoints(1, true);
+    if (!(lesson.sound && speakLesson(narration.slice(base), base, token))) {
+      walkWords(fromWord + 1, token, true);  // no sound: the captions move on a timer
+    }
+  }
+
+  function wordDelay(i) {
+    var before = lesson.words[i - 1];
+    var pause = before && /[.!?;:]$/.test(before.el.textContent) ? 250 : 0;
+    return (LESSON_WORD_MS + pause) / lesson.rate;
+  }
+
+  // Timed captions. ends: nothing is being spoken, so this walker also ends the scene.
+  function walkWords(i, token, ends) {
+    if (token !== lesson.token) return;
+    if (i >= lesson.words.length) {
+      if (ends) lessonLater(function () { sceneDone(token); }, 500 / lesson.rate);
+      return;
+    }
+    lessonLater(function () {
+      if (token !== lesson.token) return;
+      markWord(i);
+      walkWords(i + 1, token, ends);
+    }, wordDelay(i));
+  }
+
+  // Speak with an on-device voice (same rule as read-aloud: never an online voice). Each
+  // sentence is one utterance (some browsers cut long ones off); word events move the mouth
+  // and the captions. Returns false if nothing will be spoken.
+  function speakLesson(text, base, token) {
+    if (!synth || !tts.ready) return false;
+    var voice = pickVoice();
+    if (!voice) return false;
+    stopSpeaking();
+    var parts = [], re = /[^.!?\n]+[.!?]*|[.!?]+/g, m;
+    while ((m = re.exec(text))) if (m[0].trim()) parts.push({ text: m[0], at: m.index });
+    if (!parts.length) return false;
+    var heard = false, timed = false;
+    function useTimer() {
+      if (token !== lesson.token || heard || timed) return;
+      timed = true;  // this voice sends no word events: move the captions on a timer
+      walkWords(lesson.wordAt + 1, token, false);
+    }
+    parts.forEach(function (part, i) {
+      var u = new SpeechSynthesisUtterance(part.text);
+      u.voice = voice;
+      u.lang = voice.lang;
+      u.rate = lesson.rate;
+      u.onboundary = function (e) {
+        if (token !== lesson.token || timed) return;
+        if (e.name && e.name !== "word") return;
+        heard = true;
+        markWord(wordIndexAt(base + part.at + (e.charIndex || 0)));
+      };
+      if (i === 0) u.onstart = function () { lessonLater(useTimer, LESSON_BOUNDARY_WAIT_MS); };
+      if (i === parts.length - 1) {
+        u.onend = function () { sceneDone(token); };
+        u.onerror = u.onend;
+      }
+      synth.speak(u);
+    });
+    lessonLater(useTimer, LESSON_BOUNDARY_WAIT_MS + 2000);  // in case onstart never fires
+    // Some browsers never report the end of speech: don't let the lesson hang.
+    lessonLater(function () { sceneDone(token); },
+      lesson.words.length * LESSON_WORD_MS * 2.5 / lesson.rate + 8000);
+    return true;
+  }
+
+  function sceneDone(token) {
+    if (token !== lesson.token || !lesson.data || lesson.quiz) return;
+    hushLesson();
+    if (lesson.wordAt >= 0) lesson.words[lesson.wordAt].el.classList.remove("now");
+    lesson.wordAt = -1;
+    lesson.sceneDone = true;
+    showPoints(Infinity, false);
+    setPose("idle");
+    if (!lesson.playing) return;
+    var next = lesson.token;
+    lessonLater(function () {
+      if (next !== lesson.token || !lesson.playing) return;
+      advanceLesson();
+    }, LESSON_SCENE_GAP_MS);
+  }
+
+  function advanceLesson() {
+    if (!lesson.data || lesson.quiz) return;
+    if (lesson.index < lesson.data.scenes.length - 1) showLessonScene(lesson.index + 1);
+    else startQuiz();
+  }
+
+  function prevLesson() {
+    if (!lesson.data || lesson.loading) return;
+    if (lesson.quiz) showLessonScene(lesson.data.scenes.length - 1);
+    else if (lesson.index > 0) showLessonScene(lesson.index - 1);
+  }
+
+  function toggleLessonPlay() {
+    if (!lesson.data || lesson.loading || lesson.quiz) return;
+    if (lesson.playing) {
+      hushLesson();
+      setPlaying(false);
+      setPose("idle");
+      return;
+    }
+    setPlaying(true);
+    if (lesson.sceneDone) advanceLesson();
+    else narrate(lesson.wordAt >= 0 ? lesson.wordAt : 0);
+  }
+
+  function pauseLesson() {
+    if (!lesson.data || lesson.quiz) { hushLesson(); return; }
+    if (lesson.playing) toggleLessonPlay();
+  }
+
+  // A new speed or sound setting takes effect from the word being spoken.
+  function restartNarration() {
+    if (lesson.data && lesson.playing && !lesson.quiz && !lesson.loading && !lesson.sceneDone) {
+      narrate(lesson.wordAt >= 0 ? lesson.wordAt : 0);
+    }
+  }
+
+  function setLessonSound(on) {
+    lesson.sound = on;
+    $("lesson-sound").setAttribute("aria-pressed", on ? "true" : "false");
+    $("lesson-sound").textContent = on ? "🔊 Sound on" : "🔇 Sound off";
+    $("lesson-sound").title = on && !tts.ready ? "No on-device voice found: captions only" : "";
+    if (!on) stopSpeaking();
+    restartNarration();
+  }
+
+  // ----- the quiz: one question at a time, instant feedback, a score
+  function startQuiz() {
+    if (!lesson.data || !lesson.data.quiz.length || lesson.loading) return;
+    hushLesson();
+    setPose("idle");
+    lesson.quiz = { i: 0, score: 0, missed: [], answered: false };
+    $("board-points").hidden = true;
+    clearChildren($("lesson-caption"));
+    lesson.words = [];
+    lesson.wordAt = -1;
+    $("board-title").textContent = state.audience === "junior" ? "Quiz time! 🌟" : "Check your understanding";
+    $("board-emoji").textContent = "✏️";
+    $("quiz-end").hidden = true;
+    $("lesson-quiz").hidden = false;
+    renderLessonBar();
+    showQuestion();
+  }
+
+  function showQuestion() {
+    var quiz = lesson.quiz;
+    var q = lesson.data.quiz[quiz.i];
+    quiz.answered = false;
+    $("quiz-count").textContent = "Question " + (quiz.i + 1) + " of " + lesson.data.quiz.length;
+    $("quiz-question").textContent = q.question;
+    var box = $("quiz-options");
+    clearChildren(box);
+    q.options.forEach(function (text, k) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "quiz-option";
+      var letter = document.createElement("span");
+      letter.className = "quiz-letter";
+      letter.setAttribute("aria-hidden", "true");
+      letter.textContent = LESSON_LETTERS.charAt(k);
+      var label = document.createElement("span");
+      label.textContent = text;
+      b.appendChild(letter);
+      b.appendChild(label);
+      b.addEventListener("click", function () { answerQuestion(k); });
+      box.appendChild(b);
+    });
+    $("quiz-feedback").textContent = "";
+    $("quiz-feedback").className = "quiz-feedback";
+    $("quiz-next").hidden = true;
+    replay($("lesson-quiz"), "board-in");
+    if (box.firstChild) box.firstChild.focus();
+  }
+
+  function answerQuestion(k) {
+    var quiz = lesson.quiz;
+    if (!quiz || quiz.answered) return;
+    quiz.answered = true;
+    var q = lesson.data.quiz[quiz.i];
+    var right = k === q.answer;
+    var buttons = $("quiz-options").children;
+    for (var j = 0; j < buttons.length; j++) {
+      buttons[j].disabled = true;
+      if (j === q.answer || j === k) {
+        buttons[j].classList.add(j === q.answer ? "correct" : "wrong");
+        var mark = document.createElement("span");
+        mark.className = "quiz-mark";
+        mark.textContent = j === q.answer ? " ✓ right answer" : " ✗ your answer";
+        buttons[j].appendChild(mark);
+      }
+    }
+    var junior = state.audience === "junior";
+    var fb = $("quiz-feedback");
+    if (right) {
+      quiz.score++;
+      fb.textContent = (junior ? "Yes! Great job! 🎉 " : "Correct! ") + q.explanation;
+      fb.className = "quiz-feedback ok";
+      teacherJump();
+    } else {
+      quiz.missed.push(quiz.i);
+      fb.textContent = (junior ? "Good try! " : "Not quite. ") + "The answer is "
+        + LESSON_LETTERS.charAt(q.answer) + ": " + q.options[q.answer] + ". " + q.explanation;
+      fb.className = "quiz-feedback bad";
+    }
+    var last = quiz.i >= lesson.data.quiz.length - 1;
+    $("quiz-next").textContent = last ? "See my score ▶" : "Next question ▶";
+    $("quiz-next").hidden = false;
+    $("quiz-next").focus();
+    if (lesson.sound) speak(fb.textContent);
+  }
+
+  function nextQuestion() {
+    var quiz = lesson.quiz;
+    if (!quiz || !quiz.answered) return;
+    stopSpeaking();
+    if (quiz.i < lesson.data.quiz.length - 1) {
+      quiz.i++;
+      showQuestion();
+    } else {
+      finishQuiz();
+    }
+  }
+
+  function finishQuiz() {
+    var quiz = lesson.quiz, total = lesson.data.quiz.length;
+    var junior = state.audience === "junior";
+    $("lesson-quiz").hidden = true;
+    $("quiz-end").hidden = false;
+    var text = "You got " + quiz.score + " of " + total + "!";
+    if (quiz.score === total) {
+      text += junior ? " Perfect! You're a star! ⭐" : " A perfect score.";
+      teacherJump();
+    } else {
+      text += junior ? " Great try! Let's learn the tricky ones again."
+        : " Press \"Teach me again\" to go over the ideas you missed.";
+    }
+    $("quiz-score").textContent = text;
+    lesson.missed = quiz.missed.slice();
+    $("teach-again").hidden = !lesson.missed.length;
+    replay($("quiz-end"), "board-in");
+    ($("teach-again").hidden ? $("lesson-restart") : $("teach-again")).focus();
+    if (lesson.sound) speak(text);
+  }
+
+  // ----- asking for a lesson
+  function lessonFailed(res) {
+    if (res.status === 404) showBanner("This session has expired. Press \"" + L().newSession + "\" to start again.");
+    else showBanner(errorText(res, res.status === 503 ? MSG_503 : "Something went wrong. Please try again."));
+  }
+
+  function validLesson(d) {
+    return Array.isArray(d.scenes) && d.scenes.length > 0 && Array.isArray(d.quiz)
+      && d.scenes.every(function (s) {
+        return s && typeof s.title === "string" && typeof s.narration === "string" && Array.isArray(s.board);
+      });
+  }
+
+  function lessonBusy(on) {
+    lesson.loading = on;
+    state.busy = on;
+    setComposerEnabled(!on);
+    renderLessonBar();
+  }
+
+  function requestLesson(topic, missed) {
+    if (!topic || lesson.loading || !state.sessionId || state.mode !== "teach") return;
+    var sid = state.sessionId;
+    var before = lesson.data;
+    hushLesson();
+    lesson.quiz = null;
+    lessonBusy(true);
+    setPose("think");
+    boardMessage(L().teachLoading, "", "");
+    $("lesson-homework").hidden = true;
+    var body = { session_id: sid, topic: topic };
+    if (missed && missed.length) body.missed = missed;
+    api("POST", "/api/lesson", body).then(function (res) {
+      if (sid !== state.sessionId) return;
+      var d = res.data;
+      if (!res.ok || (!d.refused && !validLesson(d))) {
+        setPose("idle");
+        lessonFailed(res.ok ? { status: 502, data: {} } : res);
+        if (!$("message").value) $("message").value = topic;
+        lesson.loading = false;
+        if (before) showLessonScene(lesson.index, false);
+        else renderTeacher();
+        return;
+      }
+      lesson.loading = false;
+      if (d.refused) {
+        lesson.data = null;
+        lesson.topic = "";
+        setPose("idle");
+        boardMessage(state.audience === "junior" ? "Let's pick another topic 🦉" : "Let's choose another topic",
+          d.message, "💬");
+        buildCaption(d.message);
+        if (lesson.sound) speak(d.message);
+        return;
+      }
+      lesson.data = { scenes: d.scenes, quiz: d.quiz };
+      lesson.topic = d.topic || topic;
+      lesson.missed = [];
+      $("lesson-homework").hidden = !d.homework;
+      showLessonScene(0, true);
+      $("lesson-play").focus();  // so Space and the arrow keys work straight away
+    }).catch(function () {
+      if (sid !== state.sessionId) return;
+      setPose("idle");
+      showBanner(MSG_NET);
+      lesson.loading = false;
+      if (before) showLessonScene(lesson.index, false);
+      else renderTeacher();
+    }).then(function () {
+      if (sid === state.sessionId) lessonBusy(false);
+    });
+  }
+
+  function teachFromComposer(text) {
+    if (text.length > 300) {
+      showBanner("Please keep the topic or question under 300 characters.");
+      return;
+    }
+    $("message").value = "";
+    mic.used = false;
+    requestLesson(text, null);
+  }
+
+  // "Explain it differently", "Give me another example", "Why does this work?"
+  function askFollowup(kind) {
+    if (!lesson.data || lesson.loading || lesson.quiz || !state.sessionId) return;
+    var sid = state.sessionId, index = lesson.index, data = lesson.data;
+    hushLesson();
+    lessonBusy(true);
+    setPose("think");
+    $("lesson-step").textContent = L().teachLoading;
+    api("POST", "/api/lesson/followup", { session_id: sid, scene: index, kind: kind }).then(function (res) {
+      if (sid !== state.sessionId || data !== lesson.data) return;
+      var scene = res.data.scene;
+      if (!res.ok || !scene || typeof scene.narration !== "string" || !Array.isArray(scene.board)) {
+        setPose("idle");
+        lessonFailed(res.ok ? { status: 502, data: {} } : res);
+        renderLessonBar();
+        return;
+      }
+      data.scenes[index] = scene;
+      showLessonScene(index, true);
+    }).catch(function () {
+      if (sid !== state.sessionId) return;
+      setPose("idle");
+      showBanner(MSG_NET);
+    }).then(function () {
+      if (sid === state.sessionId) lessonBusy(false);
+    });
+  }
+
+  // Homework: open Socratic Hints with the student's own problem.
+  function solveMine() {
+    var topic = lesson.topic;
+    if (!topic) return;
+    setMode("socratic");
+    $("problem").value = topic;
+    startSession({ preventDefault: function () {} });
+  }
+
+  function openTeachView(topic) {
+    $("teach-view").hidden = false;
+    setPlaying(true);
+    renderTeacher();
+    setComposerEnabled(true);
+    crossFade($("teach-view"));
+    if (topic) requestLesson(topic, null);
+    else $("message").focus();
+  }
+
+  function resetLesson() {
+    hushLesson();
+    lesson.data = null;
+    lesson.quiz = null;
+    lesson.loading = false;
+    lesson.topic = "";
+    lesson.missed = [];
+    lesson.index = 0;
+    lesson.shown = 0;
+    lesson.sceneDone = false;
+    setPlaying(true);
+    setPose("idle");
+    boardMessage("", "", "");
+    $("teach-view").hidden = true;
+    $("lesson-homework").hidden = true;
+    renderLessonBar();
+  }
+
+  function onLessonKey(evt) {
+    if (evt.ctrlKey || evt.metaKey || evt.altKey || evt.defaultPrevented) return;
+    if (!teachKeysActive() || !lesson.data || isTextBox(evt.target)) return;
+    if (settingsOpen() || accountOpen() || timerOpen()) return;
+    if (evt.key === " " || evt.key === "Spacebar") {
+      if (usesSpace(evt.target) || evt.repeat) return;
+      evt.preventDefault();
+      toggleLessonPlay();
+    } else if (evt.key === "ArrowLeft" || evt.key === "ArrowRight") {
+      if (evt.target && evt.target.closest && evt.target.closest("input, select, [role=group] .quiz-option")) return;
+      evt.preventDefault();
+      if (evt.key === "ArrowLeft") prevLesson();
+      else if (!lesson.quiz) advanceLesson();
+    }
+  }
+
+  function initLesson() {
+    $("lesson-play").addEventListener("click", toggleLessonPlay);
+    $("lesson-prev").addEventListener("click", prevLesson);
+    $("lesson-next").addEventListener("click", advanceLesson);
+    $("lesson-replay").addEventListener("click", function () {
+      if (lesson.data) showLessonScene(lesson.index, true);
+    });
+    $("lesson-rate").addEventListener("input", function () {
+      var r = parseFloat(this.value);
+      lesson.rate = isFinite(r) ? Math.min(1.2, Math.max(0.8, r)) : 1;
+      $("lesson-rate-value").textContent = lesson.rate.toFixed(1) + "x";
+      restartNarration();
+    });
+    $("lesson-sound").addEventListener("click", function () { setLessonSound(!lesson.sound); });
+    $("quiz-start").addEventListener("click", startQuiz);
+    $("quiz-next").addEventListener("click", nextQuestion);
+    $("teach-again").addEventListener("click", function () { requestLesson(lesson.topic, lesson.missed); });
+    $("lesson-restart").addEventListener("click", function () {
+      if (lesson.data) showLessonScene(0, true);
+    });
+    $("solve-mine").addEventListener("click", solveMine);
+    onEach("#lesson-followups button", function () { askFollowup(this.getAttribute("data-followup")); });
+    document.addEventListener("keydown", onLessonKey);
+    window.addEventListener("pagehide", hushLesson);
   }
 
   // ---------- visual story (Memorize mode)
@@ -1611,6 +2279,7 @@
   function onTimerKey(evt) {
     if (evt.ctrlKey || evt.metaKey || evt.altKey || evt.defaultPrevented || evt.repeat) return;
     if (isTextBox(evt.target)) return;
+    if (!timerOpen() && teachKeysActive()) return;  // Space and arrows go to the lesson
     // With the panel open, keys go to the open tab only. The stopwatch keys need it open.
     if (timerOpen() && timerTab === "stopwatch") {
       onStopwatchKey(evt);
@@ -2115,6 +2784,7 @@
 
   function showToday() {
     if (!account.user) return;
+    pauseLesson();
     hideJournal();
     $("welcome").hidden = true;
     $("app-view").hidden = true;
@@ -2843,6 +3513,7 @@
   }
 
   function showJournal() {
+    pauseLesson();
     if (!account.user) return;
     $("welcome").hidden = true;
     $("app-view").hidden = true;
@@ -3141,6 +3812,7 @@
   }
 
   function showProgress() {
+    pauseLesson();
     if (!account.user) return;
     hideJournal();
     $("welcome").hidden = true;
@@ -3558,6 +4230,7 @@
   initQuotes();
   initTts();
   initMic();
+  initLesson();
   initInstall();
   initPlanner();
   initJournal();

@@ -465,6 +465,7 @@
       <div id="mode-select" class="segmented" role="group" aria-label="Tutor mode">
         <button type="button" data-mode="socratic" aria-pressed="true"><span aria-hidden="true">🧩</span> Socratic Hints</button>
         <button type="button" data-mode="memorize" aria-pressed="false"><span aria-hidden="true">🧠</span> Understand &amp; Memorize</button>
+        <button type="button" data-mode="teach" aria-pressed="false"><span aria-hidden="true">📚</span> Teach me</button>
       </div>
 
       <section id="setup-panel" class="card" aria-labelledby="setup-title">
@@ -486,6 +487,11 @@
           <div id="memorize-fields" hidden>
             <label for="material" id="material-label">Study material</label>
             <textarea id="material" rows="6" maxlength="10000" placeholder="Paste the paragraph or notes you want to understand and remember."></textarea>
+          </div>
+          <div id="teach-fields" hidden>
+            <label for="topic" id="topic-label">Topic or question</label>
+            <textarea id="topic" rows="3" maxlength="300" placeholder="e.g. How do fractions work? or Why is the sky blue?"></textarea>
+            <p class="hint">Or press Start and say it with 🎤. Homework problems are taught by their method, with a different example.</p>
           </div>
           <p id="setup-error" class="status-msg bad" role="alert" hidden></p>
           <div class="row end">
@@ -550,6 +556,108 @@
             </select>
           </label>
         </div>
+      </section>
+
+      <!-- ---------- Teach me: the teacher speaks each scene while the board fills in. The
+           lesson comes from /api/lesson, already checked by the server; it is built with
+           createElement + textContent only and is never saved. -->
+      <section id="teach-view" class="card teach" aria-labelledby="teach-heading" hidden>
+        <h2 id="teach-heading" class="sr-only">Teach me lesson</h2>
+        <div class="teach-split">
+          <div class="teacher-side">
+            <div id="teacher-character" class="teacher" data-pose="idle" aria-hidden="true">
+              <svg class="teacher-svg" viewBox="0 0 200 220" focusable="false">
+                <g class="t-thought">
+                  <circle cx="160" cy="50" r="4"></circle><circle cx="172" cy="34" r="6"></circle><circle cx="186" cy="14" r="9"></circle>
+                </g>
+                <g class="t-figure t-senior">
+                  <path class="t-sweater" d="M38 220 C38 166 66 142 100 142 C134 142 162 166 162 220 Z"></path>
+                  <path class="t-collar" d="M86 143 L100 164 L114 143 Z"></path>
+                  <rect class="t-sleeve" x="42" y="158" width="18" height="52" rx="9"></rect>
+                  <g class="t-arm">
+                    <rect class="t-sleeve" x="140" y="152" width="18" height="54" rx="9"></rect>
+                    <circle class="t-skin" cx="149" cy="208" r="9"></circle>
+                  </g>
+                  <rect class="t-skin" x="92" y="122" width="16" height="24" rx="6"></rect>
+                  <ellipse class="t-skin" cx="62" cy="96" rx="6" ry="9"></ellipse>
+                  <ellipse class="t-skin" cx="138" cy="96" rx="6" ry="9"></ellipse>
+                  <ellipse class="t-skin" cx="100" cy="90" rx="38" ry="42"></ellipse>
+                  <path class="t-hair" d="M62 88 C58 54 84 40 104 44 C128 46 144 62 138 90 C130 72 114 62 96 64 C82 66 70 76 62 88 Z"></path>
+                  <circle class="t-cheek" cx="76" cy="108" r="6"></circle><circle class="t-cheek" cx="124" cy="108" r="6"></circle>
+                  <g class="t-eyes"><circle class="t-ink" cx="86" cy="94" r="3.5"></circle><circle class="t-ink" cx="114" cy="94" r="3.5"></circle></g>
+                  <g class="t-glasses"><circle cx="86" cy="94" r="11"></circle><circle cx="114" cy="94" r="11"></circle><path d="M97 93 h6 M75 91 l-11 -3 M125 91 l11 -3"></path></g>
+                  <path class="t-brow" d="M77 78 q9 -5 18 0 M105 78 q9 -5 18 0"></path>
+                  <g class="t-mouth"><path class="t-mouth-shape" d="M90 112 q10 9 20 0 q-10 4 -20 0 Z"></path></g>
+                </g>
+                <g class="t-figure t-junior">
+                  <path class="o-wing" d="M44 134 C26 156 30 190 52 204 C54 182 52 158 44 134 Z"></path>
+                  <ellipse class="o-body" cx="100" cy="150" rx="60" ry="64"></ellipse>
+                  <ellipse class="o-belly" cx="100" cy="168" rx="38" ry="42"></ellipse>
+                  <path class="o-feather" d="M86 160 q6 6 12 0 M102 160 q6 6 12 0 M94 176 q6 6 12 0"></path>
+                  <g class="t-arm"><path class="o-wing" d="M156 134 C174 156 170 190 148 204 C146 182 148 158 156 134 Z"></path></g>
+                  <circle class="o-eye" cx="79" cy="122" r="19"></circle><circle class="o-eye" cx="121" cy="122" r="19"></circle>
+                  <g class="t-eyes"><circle class="t-ink" cx="81" cy="123" r="8"></circle><circle class="t-ink" cx="119" cy="123" r="8"></circle><circle class="o-shine" cx="84" cy="120" r="2.5"></circle><circle class="o-shine" cx="122" cy="120" r="2.5"></circle></g>
+                  <g class="t-mouth"><path class="o-beak" d="M92 140 L108 140 L100 154 Z"></path></g>
+                  <path class="o-feet" d="M80 212 l-6 8 M86 212 v8 M92 212 l6 8 M108 212 l-6 8 M114 212 v8 M120 212 l6 8"></path>
+                  <g class="o-cap">
+                    <rect class="o-cap-base" x="80" y="86" width="40" height="14" rx="3"></rect>
+                    <path class="o-cap-top" d="M56 84 L100 66 L144 84 L100 102 Z"></path>
+                    <path class="o-tassel" d="M100 84 L140 88 L140 108"></path>
+                    <circle class="o-tassel-end" cx="140" cy="110" r="4"></circle>
+                  </g>
+                </g>
+              </svg>
+            </div>
+            <p id="lesson-caption" class="lesson-caption"></p>
+          </div>
+          <div id="lesson-board" class="lesson-board">
+            <div class="board-head">
+              <h3 id="board-title" class="board-title" aria-live="polite"></h3>
+              <span id="board-emoji" class="board-emoji" aria-hidden="true"></span>
+            </div>
+            <ul id="board-points" class="board-points"></ul>
+            <div id="lesson-quiz" class="lesson-quiz" hidden>
+              <p id="quiz-count" class="quiz-count"></p>
+              <p id="quiz-question" class="quiz-question"></p>
+              <div id="quiz-options" class="quiz-options" role="group" aria-labelledby="quiz-question"></div>
+              <p id="quiz-feedback" class="quiz-feedback" role="status"></p>
+              <div class="row end">
+                <button id="quiz-next" class="btn btn-primary" type="button" hidden>Next question ▶</button>
+              </div>
+            </div>
+            <div id="quiz-end" class="quiz-end" hidden>
+              <p id="quiz-score" class="quiz-score" role="status"></p>
+              <div class="row">
+                <button id="teach-again" class="btn btn-primary" type="button" hidden>Teach me again</button>
+                <button id="lesson-restart" class="btn btn-secondary" type="button">↺ Watch the lesson again</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div id="lesson-progress" class="lesson-progress" role="progressbar" aria-label="Lesson progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="lesson-progress-bar" class="lesson-progress-bar"></span></div>
+        <p id="lesson-step" class="story-progress" aria-live="polite"></p>
+        <div id="lesson-controls" class="lesson-controls">
+          <button id="lesson-prev" class="btn btn-secondary" type="button" aria-label="Previous scene (Left arrow)">◀ Previous</button>
+          <button id="lesson-play" class="btn btn-primary" type="button" aria-label="Pause (Space)">⏸ Pause</button>
+          <button id="lesson-next" class="btn btn-secondary" type="button" aria-label="Next scene (Right arrow)">Next ▶</button>
+          <button id="lesson-replay" class="btn btn-ghost" type="button">↺ Replay scene</button>
+          <label for="lesson-rate" class="lesson-rate">Speed
+            <input id="lesson-rate" type="range" min="0.8" max="1.2" step="0.1" value="1">
+            <span id="lesson-rate-value">1.0x</span>
+          </label>
+          <button id="lesson-sound" class="btn btn-ghost" type="button" aria-pressed="true">🔊 Sound on</button>
+          <button id="quiz-start" class="btn btn-secondary" type="button">✏ Quiz</button>
+        </div>
+        <div id="lesson-followups" class="lesson-followups" role="group" aria-label="Ask about this scene">
+          <button type="button" class="btn btn-chip" data-followup="simpler">Explain it differently</button>
+          <button type="button" class="btn btn-chip" data-followup="example">Give me another example</button>
+          <button type="button" class="btn btn-chip" data-followup="why">Why does this work?</button>
+        </div>
+        <div id="lesson-homework" class="lesson-homework" hidden>
+          <p>This looks like your own homework problem, so I taught the <strong>method</strong> with a different example. Now try yours!</p>
+          <button id="solve-mine" class="btn btn-primary" type="button"><span aria-hidden="true">🧩</span> Solve mine step by step</button>
+        </div>
+        <p class="hint">Space plays or pauses, ← and → change the scene (not while typing). Captions are always on.</p>
       </section>
 
       <div id="chat-window" class="chat-window" aria-live="polite" aria-label="Conversation" role="log">

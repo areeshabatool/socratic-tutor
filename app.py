@@ -37,6 +37,7 @@ MAX_TEXT_CHARS = 10000
 MAX_HISTORY = 50
 MAX_PIN_FAILURES = 5
 MODES = {"socratic": tutor_ai.SOCRATIC_STAGES, "memorize": tutor_ai.MEMORIZE_STEPS}
+TEACH = "teach"  # "Teach me": an animated lesson (/api/lesson), no stages and no chat
 UNAVAILABLE_FALLBACK = "The tutor model is not reachable. Start Ollama with: ollama serve"
 TOO_FAST = ("You're sending messages very fast. Take a short break and try again "
             "in a few minutes.")
@@ -223,8 +224,8 @@ def health():
 def create_session():
     data = _body()
     mode = data.get("mode")
-    if mode not in MODES:
-        return _error("mode must be 'socratic' or 'memorize'", 400)
+    if mode not in MODES and mode != TEACH:
+        return _error("mode must be 'socratic', 'memorize' or 'teach'", 400)
     language = data.get("language", tutor_ai.ENGLISH)
     if language not in tutor_ai.LANGUAGES:
         return _error("language must be 'en' or 'roman_ur'", 400)
@@ -245,6 +246,8 @@ def create_session():
         if len(secret) > 200:
             return _error("secret_answer is too long", 400)
         material = ""
+    elif mode == TEACH:
+        problem, secret, material = "", "", ""  # the topic comes with each /api/lesson
     else:
         material = _text(data, "material")
         if not material:
@@ -277,13 +280,14 @@ def create_session():
         "turns": 0,
         "user_id": accounts.current_user_id(),  # None for a guest: nothing is recorded
         "finished": False,  # memorize: the last step was reached (recorded once)
+        "lesson": None,  # teach: {topic, scenes, quiz} of the current lesson (memory only)
     }
     with _lock:
         while len(_sessions) >= MAX_SESSIONS:
             _sessions.popitem(last=False)
         _sessions[sid] = session
 
-    stages = MODES[mode]
+    stages = MODES.get(mode, {1: ("Lesson", "")})
     return jsonify({
         "session_id": sid,
         "mode": mode,
@@ -311,6 +315,8 @@ def chat():
         session = _get_session(data.get("session_id"))
         if session is None:
             return _error("unknown session", 404)
+        if session["mode"] == TEACH:
+            return _error("Teach me sessions use /api/lesson, not the chat", 400)
         mode = session["mode"]
         language = session["language"]
         audience = session["audience"]
@@ -398,6 +404,111 @@ def visualize():
     except tutor_ai.TutorUnavailable as exc:
         return _unavailable(exc)  # no secret in memorize sessions
     return jsonify({"scenes": scenes})
+
+
+LESSON_FAILED = ("Sorry, the teacher couldn't prepare that lesson this time. "
+                 "Please try again in a moment, or ask in a slightly different way.")
+FOLLOWUP_FAILED = ("Sorry, the teacher couldn't redo that part this time. "
+                   "Please press the button again in a moment.")
+
+
+def _teach_session(data):
+    """(session, None) for the caller's own Teach me session, else (None, error response).
+    Caller must hold _lock."""
+    session = _get_session(data.get("session_id"))
+    if session is None:
+        return None, _error("unknown session", 404)
+    if session["mode"] != TEACH:
+        return None, _error("Lessons are only available in Teach me mode", 400)
+    return session, None
+
+
+@app.post("/api/lesson")
+def lesson():
+    """An animated lesson on any school topic: 4-7 scenes {title, narration, board, emoji}
+    and 3 quiz questions, made by the model as JSON and checked in code (tutor_ai.
+    teach_lesson). A specific homework problem is taught by its method only (homework:
+    true, so the page offers "Solve mine step by step"). An unsafe topic is refused kindly.
+    Optional missed: indices of the last lesson's quiz questions the student got wrong."""
+    data = _body()
+    topic = _text(data, "topic")
+    if not topic:
+        return _error("topic is required", 400)
+    if len(topic) > tutor_ai.LESSON_MAX_TOPIC_CHARS:
+        return _error(f"topic must be at most {tutor_ai.LESSON_MAX_TOPIC_CHARS} characters", 400)
+    missed = data.get("missed", [])
+    if not isinstance(missed, list) or len(missed) > tutor_ai.LESSON_QUIZ_QUESTIONS or any(
+            isinstance(i, bool) or not isinstance(i, int) for i in missed):
+        return _error("missed must be a list of quiz question numbers", 400)
+    with _lock:
+        session, error = _teach_session(data)
+        if error:
+            return error
+        language, audience = session["language"], session["audience"]
+        previous = session["lesson"]
+    missed_questions = []
+    if missed and previous:
+        quiz = previous["quiz"]
+        missed_questions = [quiz[i]["question"] for i in sorted(set(missed))
+                            if 0 <= i < len(quiz)]
+
+    if not quota.extra_limiter.hit(_client_ip()):
+        return _too_many(quota.extra_limiter, TOO_FAST)
+    try:
+        result = tutor_ai.teach_lesson(topic, language, audience, missed_questions)
+    except tutor_ai.LessonInvalid:
+        return _error(LESSON_FAILED, 502)
+    except tutor_ai.TutorUnavailable as exc:
+        return _unavailable(exc)
+    if result["refused"]:
+        return jsonify({"refused": True, "message": result["message"], "topic": topic})
+
+    with _lock:
+        session["lesson"] = {"topic": topic, "scenes": result["scenes"], "quiz": result["quiz"]}
+    return jsonify({
+        "refused": False,
+        "topic": topic,
+        "homework": result["homework"],
+        "scenes": result["scenes"],
+        "quiz": result["quiz"],
+    })
+
+
+@app.post("/api/lesson/followup")
+def lesson_followup():
+    """One replacement scene for the current lesson: kind "simpler" (Explain it
+    differently), "example" (Give me another example) or "why" (Why does this work?)."""
+    data = _body()
+    kind = data.get("kind")
+    if kind not in tutor_ai.FOLLOWUP_KINDS:
+        return _error("kind must be 'simpler', 'example' or 'why'", 400)
+    index = data.get("scene")
+    if isinstance(index, bool) or not isinstance(index, int):
+        return _error("scene must be the number of a scene in the lesson", 400)
+    with _lock:
+        session, error = _teach_session(data)
+        if error:
+            return error
+        current = session["lesson"]
+        if current is None:
+            return _error("Start a lesson first", 400)
+        if not 0 <= index < len(current["scenes"]):
+            return _error("scene must be the number of a scene in the lesson", 400)
+        topic, scene = current["topic"], dict(current["scenes"][index])
+        language, audience = session["language"], session["audience"]
+
+    if not quota.extra_limiter.hit(_client_ip()):
+        return _too_many(quota.extra_limiter, TOO_FAST)
+    try:
+        new_scene = tutor_ai.lesson_followup(topic, scene, kind, language, audience)
+    except tutor_ai.LessonInvalid:
+        return _error(FOLLOWUP_FAILED, 502)
+    except tutor_ai.TutorUnavailable as exc:
+        return _unavailable(exc)
+    with _lock:
+        if session["lesson"] is current:  # not replaced by a new lesson meanwhile
+            current["scenes"][index] = new_scene
+    return jsonify({"scene": new_scene, "index": index, "kind": kind})
 
 
 AUDIO_TOO_LARGE = f"The recording must be at most {speech.MAX_AUDIO_BYTES // (1024 * 1024)} MB"

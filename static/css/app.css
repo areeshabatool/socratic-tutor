@@ -343,6 +343,10 @@ label, .field-label {
 }
 .segmented button:hover { color: var(--text); }
 .segmented button[aria-pressed="true"] { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
+/* three tutor modes: small tiles with the icon above the name */
+#mode-select { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+#mode-select button { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; padding: 6px var(--s-half); line-height: 1.25; }
+#mode-select button > span[aria-hidden] { font-size: 1.25em; }
 .segmented.compact { max-width: 340px; }
 .segmented.compact button { min-height: calc(var(--control-h) - 8px); }
 .beta {
@@ -782,6 +786,136 @@ body:not(.tts-ready) .speak-btn { display: none; }
   to { opacity: 1; transform: scale(1); }
 }
 
+/* ================================================================ Teach me (animated lesson) */
+/* The teacher is inline SVG; one figure per audience. Every move is a CSS animation of
+   transform or opacity, switched off under prefers-reduced-motion (see the motion block). */
+.teach { display: flex; flex-direction: column; gap: 12px; }
+.teach-split { display: grid; grid-template-columns: minmax(150px, 34%) minmax(0, 1fr); gap: var(--s2); align-items: start; }
+.teacher-side { display: flex; flex-direction: column; align-items: center; gap: 12px; min-width: 0; }
+.teacher { width: 100%; max-width: 220px; }
+.teacher-svg { display: block; width: 100%; height: auto; overflow: visible; }
+body:not([data-audience="junior"]) .t-junior, body[data-audience="junior"] .t-senior { display: none; }
+.lesson-caption {
+  width: 100%; min-height: 3.2em; margin: 0; padding: 12px; border-radius: var(--radius-sm);
+  background: var(--surface-2); color: var(--text); line-height: 1.6; overflow-wrap: anywhere;
+}
+.cap-word { padding: 0 2px; border-radius: 4px; transition: background-color .15s; }
+.cap-word.now { background: var(--accent-soft); color: var(--accent-ink); font-weight: 700; }
+
+.lesson-board {
+  min-width: 0; min-height: 260px; padding: var(--s2) var(--s3);
+  border: 2px solid var(--border-strong); border-radius: var(--radius);
+  background: var(--surface); color: var(--text); box-shadow: inset 0 0 0 6px var(--surface-2);
+}
+body[data-audience="junior"] .lesson-board { border: 3px solid var(--butter); }
+.board-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin-bottom: 12px; padding-bottom: 12px; border-bottom: 2px dashed var(--border-strong);
+}
+.board-title { margin: 0; font-size: var(--fs-xl); color: var(--accent-ink); overflow-wrap: anywhere; }
+.board-emoji { font-size: 2.4rem; line-height: 1; }
+.board-points { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.board-point {
+  position: relative; padding: var(--s1) 12px var(--s1) 36px; border-radius: var(--radius-sm);
+  background: var(--surface-2); color: var(--text); font-size: var(--fs-lg); font-weight: 600;
+  overflow-wrap: anywhere; animation: point-in .45s ease-out both;
+}
+.board-point::before { content: "✎"; position: absolute; left: 12px; top: var(--s1); color: var(--muted); }
+.board-point.board-note { padding-left: 12px; font-weight: 500; }
+.board-point.board-note::before { content: none; }
+.board-in { animation: board-in .35s ease-out; }
+@keyframes point-in { from { opacity: 0; transform: translateX(-10px); } to { opacity: 1; transform: none; } }
+@keyframes board-in { from { opacity: .4; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+.lesson-progress { height: 8px; overflow: hidden; border-radius: var(--radius-pill); background: var(--surface-2); }
+.lesson-progress-bar {
+  display: block; height: 100%; background: var(--accent);
+  transform: scaleX(0); transform-origin: left; transition: transform .4s ease-out;
+}
+.lesson-controls, .lesson-followups { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1); }
+.lesson-rate { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-weight: 500; }
+.lesson-homework {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px var(--s2); border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--text);
+}
+.lesson-homework p { margin: 0; }
+
+.quiz-count { margin: 0 0 var(--s-half); color: var(--muted); font-size: var(--fs-sm); font-weight: 600; }
+.quiz-question { margin: 0 0 12px; font-size: var(--fs-lg); font-weight: 700; overflow-wrap: anywhere; }
+.quiz-options { display: grid; gap: var(--s1); }
+.quiz-option {
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: var(--control-h);
+  padding: var(--s1) 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+  background: var(--surface); color: var(--text); font: inherit; text-align: left; cursor: pointer;
+}
+.quiz-option:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-soft); }
+.quiz-option:disabled { cursor: default; }
+.quiz-letter {
+  display: inline-grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 50%;
+  background: var(--accent); color: var(--on-accent); font-weight: 700;
+}
+.quiz-option.correct { border-color: var(--ok); background: var(--ok-bg); color: var(--ok); font-weight: 600; }
+.quiz-option.wrong { border-color: var(--bad); background: var(--bad-bg); color: var(--bad); }
+.quiz-mark { margin-left: auto; font-weight: 700; }
+.quiz-feedback { min-height: 1.5em; margin: 12px 0 0; font-weight: 600; }
+.quiz-feedback.ok { color: var(--ok); }
+.quiz-feedback.bad { color: var(--bad); }
+.quiz-score { margin: 0 0 12px; font-size: var(--fs-xl); font-weight: 700; }
+
+/* the teacher: colours (decorative, no text on them) */
+.t-skin { fill: #F1CFAF; }
+.t-hair { fill: #5A4334; }
+.t-sweater, .t-sleeve { fill: var(--accent); }
+.t-collar { fill: #FFFFFF; }
+.t-cheek { fill: #F4A9A0; opacity: .45; }
+.t-ink { fill: #2E2A3A; }
+.t-glasses { fill: none; stroke: #2E2A3A; stroke-width: 2.5; stroke-linecap: round; }
+.t-brow { fill: none; stroke: #5A4334; stroke-width: 3; stroke-linecap: round; }
+.t-mouth-shape { fill: #9C4A4A; }
+.o-body { fill: #B98C63; }
+.o-belly { fill: #F6E4C8; }
+.o-feather { fill: none; stroke: #C9A47E; stroke-width: 2.5; stroke-linecap: round; }
+.o-wing { fill: #9C7350; }
+.o-eye { fill: #FFFFFF; stroke: #9C7350; stroke-width: 3; }
+.o-shine { fill: #FFFFFF; }
+.o-beak { fill: #F3A45B; }
+.o-feet { fill: none; stroke: #F3A45B; stroke-width: 4; stroke-linecap: round; }
+.o-cap-top, .o-cap-base { fill: #2E2A3A; }
+.o-tassel { fill: none; stroke: var(--accent); stroke-width: 3; stroke-linecap: round; }
+.o-tassel-end { fill: var(--accent); }
+.t-thought circle { fill: var(--surface-2); stroke: var(--border-strong); stroke-width: 2; }
+
+/* the teacher: idle breathing and blinking, talking, pointing, thinking, a happy jump */
+.t-figure { transform-box: fill-box; transform-origin: 50% 100%; animation: t-breathe 4.5s ease-in-out infinite; }
+.t-eyes { transform-box: fill-box; transform-origin: center; animation: t-blink 5s infinite; }
+.t-mouth { transform-box: fill-box; transform-origin: 50% 30%; }
+.t-mouth.say { animation: t-say .24s ease-out; }
+.t-arm { transform-box: fill-box; transform-origin: 50% 6%; transition: transform .35s ease-out; }
+.teacher[data-pose="point"] .t-senior .t-arm { transform: rotate(-115deg); }
+.teacher[data-pose="point"] .t-junior .t-arm { transform: rotate(-40deg); }
+.t-thought { opacity: 0; transition: opacity .3s; }
+.teacher[data-pose="think"] .t-thought { opacity: 1; }
+.teacher[data-pose="think"] .t-thought circle { animation: t-dot 1.2s ease-in-out infinite; }
+.teacher[data-pose="think"] .t-thought circle:nth-child(2) { animation-delay: .2s; }
+.teacher[data-pose="think"] .t-thought circle:nth-child(3) { animation-delay: .4s; }
+.teacher[data-pose="think"] .t-figure { animation: t-think 2.4s ease-in-out infinite; }
+.teacher.jump .t-figure { animation: t-jump .7s ease-out; }
+@keyframes t-breathe { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.012, 1.025); } }
+@keyframes t-blink { 0%, 92%, 100% { transform: scaleY(1); } 95% { transform: scaleY(.1); } }
+@keyframes t-say { 0% { transform: scaleY(1); } 40% { transform: scale(1.1, 2.2); } 100% { transform: scaleY(1); } }
+@keyframes t-think { 0%, 100% { transform: rotate(-3deg); } 50% { transform: rotate(3deg); } }
+@keyframes t-jump { 0%, 100% { transform: translateY(0); } 40% { transform: translateY(-22px) scale(1.03); } 70% { transform: translateY(0) scale(1.04, .96); } }
+@keyframes t-dot { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+
+/* narrow screens: the teacher sits small above the board, next to the captions */
+@media (max-width: 640px) {
+  .teach-split { grid-template-columns: minmax(0, 1fr); }
+  .teacher-side { flex-direction: row; align-items: center; }
+  .teacher { flex: none; width: 96px; }
+  .lesson-caption { flex: 1 1 auto; }
+  .lesson-board { min-height: 200px; padding: 12px; }
+}
+
 /* ================================================================ junior touches */
 body[data-audience="junior"] .topbar { border-bottom: 4px solid var(--butter); }
 body[data-audience="junior"] .brand-mark { background: var(--butter); box-shadow: 0 0 0 3px var(--pink); }
@@ -988,6 +1122,11 @@ body[data-audience="junior"] .avatar.hop { animation: owl-hop .4s ease-out; }
   .mic-ring, .composer textarea { transition: none; }
   .pg-ring-bar { transition: none; }
   .pg-bar { animation: none; }
+  /* Teach me: the teacher stays still; the captions and the board still work */
+  .teacher .t-figure, .teacher[data-pose] .t-figure, .teacher.jump .t-figure, .teacher .t-eyes,
+  .teacher .t-mouth.say, .teacher[data-pose] .t-thought circle, .board-point, .board-in { animation: none; }
+  .teacher[data-pose] .t-figure .t-arm { transform: none; }
+  .t-arm, .t-thought, .lesson-progress-bar, .cap-word { transition: none; }
   .step::after, .banner, .segmented button, .accent-dot, .timer-pill, .speak-btn { transition: none; }
   .audience-card:focus-visible, .audience-card:active, .btn:active:not(:disabled),
   .segmented button:active, .accent-dot:active, .timer-pill:active, .speak-btn:active { transform: none; }

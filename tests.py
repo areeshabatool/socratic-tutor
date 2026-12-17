@@ -5110,3 +5110,564 @@ class ProgressFrontendTests(TutorTestCase):
         self.assertIn('$("demo-section").hidden = !d.mock_mode;', page)
         leave = re.search(r"function leaveAccount\(note\) \{(.*?)\n  \}", page, re.S).group(1)
         self.assertIn("clearProgress();", leave)
+
+
+# ---------------------------------------------------------------- Teach me (animated lessons)
+
+def _scene(title="Why it matters", narration="Fractions are everywhere. You share a pizza "
+           "with friends. Each friend gets a fair part.", board=("A fraction is a part of a "
+           "whole", "Top: parts taken"), emoji="🍕"):
+    scene = {"title": title, "narration": narration, "board": list(board)}
+    if emoji is not None:
+        scene["emoji"] = emoji
+    return scene
+
+
+def _question(answer=1, options=("Half", "A part of a whole", "A whole number", "Zero")):
+    return {"question": "What is a fraction?", "options": list(options), "answer": answer,
+            "explanation": "A fraction names a part of a whole."}
+
+
+def _lesson(scenes=None, quiz=None, suitable=True):
+    return {"suitable": suitable,
+            "scenes": [_scene(title=f"Scene {i}") for i in range(5)] if scenes is None else scenes,
+            "quiz": [_question()] * 3 if quiz is None else quiz}
+
+
+GOOD_LESSON = json.dumps(_lesson(), ensure_ascii=False)
+
+
+class TeachTests(TutorTestCase):
+    def teach_sid(self, **kw):
+        body = {"mode": "teach"}
+        body.update(kw)
+        res = self.client.post("/api/session", json=body)
+        self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
+        data = res.get_json()
+        self.assertEqual((data["mode"], data["max_stage"], data["guard_active"]),
+                         ("teach", 1, False))
+        return data["session_id"]
+
+    def lesson(self, sid, topic="fractions", **kw):
+        body = {"session_id": sid, "topic": topic}
+        body.update(kw)
+        return self.client.post("/api/lesson", json=body)
+
+    def followup(self, sid, scene=0, kind="simpler"):
+        return self.client.post("/api/lesson/followup",
+                                json={"session_id": sid, "scene": scene, "kind": kind})
+
+    # --- the mock lesson
+    def test_mock_lesson_has_five_scenes_and_a_quiz_without_network(self):
+        sid = self.teach_sid()
+        res = self.lesson(sid)
+        self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
+        data = res.get_json()
+        self.assertFalse(data["refused"])
+        self.assertFalse(data["homework"])
+        self.assertEqual(data["topic"], "fractions")
+        self.assertEqual(len(data["scenes"]), 5)
+        self.assertEqual(len(data["quiz"]), 3)
+        self.assertEqual(data["scenes"], tutor_ai.MOCK_LESSON["scenes"])
+        self.assertIsNone(tutor_ai.lesson_error(tutor_ai.MOCK_LESSON))
+        for scene in data["scenes"]:
+            self.assertEqual(set(scene), {"title", "narration", "board", "emoji"})
+        for q in data["quiz"]:
+            self.assertIn(q["answer"], range(4))
+            self.assertEqual(len(q["options"]), 4)
+        self.assertEqual(quota.daily.used(), 0)  # mock mode is never counted
+
+    def test_mock_followups(self):
+        sid = self.teach_sid()
+        self.lesson(sid)
+        for kind in tutor_ai.FOLLOWUP_KINDS:
+            with self.subTest(kind=kind):
+                res = self.followup(sid, 2, kind)
+                self.assertEqual(res.status_code, 200)
+                self.assertEqual(res.get_json()["scene"], tutor_ai.MOCK_FOLLOWUPS[kind])
+                self.assertEqual(res.get_json()["index"], 2)
+                self.assertIsNone(tutor_ai.scene_error(tutor_ai.MOCK_FOLLOWUPS[kind]))
+
+    # --- the session and the endpoints
+    def test_teach_session_needs_no_problem_and_has_no_chat(self):
+        sid = self.teach_sid(language="roman_ur", audience="junior")
+        self.assertEqual(self.chat(sid, "hello").status_code, 400)
+        self.assertEqual(self.client.post("/api/visualize", json={"session_id": sid}).status_code,
+                         400)
+        self.assertEqual(self.reveal(sid, PIN).status_code, 404)
+        bad = self.client.post("/api/session", json={"mode": "lecture"})
+        self.assertEqual(bad.status_code, 400)
+        self.assertIn("'teach'", bad.get_json()["error"])
+
+    def test_lesson_input_validation(self):
+        sid = self.teach_sid()
+        with mock.patch("tutor_ai.call_model") as cm:
+            for body, status in (({"session_id": sid}, 400),
+                                 ({"session_id": sid, "topic": "   "}, 400),
+                                 ({"session_id": sid, "topic": 5}, 400),
+                                 ({"session_id": sid, "topic": "x" * 301}, 400),
+                                 ({"session_id": sid, "topic": "fractions", "missed": "1"}, 400),
+                                 ({"session_id": sid, "topic": "fractions", "missed": [True]}, 400),
+                                 ({"session_id": "nope", "topic": "fractions"}, 404),
+                                 ({"topic": "fractions"}, 404),
+                                 ({"session_id": self.sid(), "topic": "fractions"}, 400),
+                                 ({"session_id": self.sid("memorize"), "topic": "x"}, 400)):
+                with self.subTest(body=body):
+                    res = self.client.post("/api/lesson", json=body)
+                    self.assertEqual(res.status_code, status)
+                    self.assertIn("error", res.get_json())
+        cm.assert_not_called()
+        res = self.client.post("/api/lesson", data="topic=fractions",
+                               content_type="application/x-www-form-urlencoded")
+        self.assertEqual(res.status_code, 415)
+
+    def test_followup_input_validation(self):
+        sid = self.teach_sid()
+        with mock.patch("tutor_ai.call_model") as cm:
+            self.assertEqual(self.followup(sid).status_code, 400)  # no lesson yet
+        cm.assert_not_called()
+        self.lesson(sid)
+        with mock.patch("tutor_ai.call_model") as cm:
+            for scene, kind in ((0, "louder"), (0, None), (5, "why"), (-1, "why"),
+                                (True, "why"), ("0", "why"), (None, "why")):
+                with self.subTest(scene=scene, kind=kind):
+                    self.assertEqual(self.followup(sid, scene, kind).status_code, 400)
+            self.assertEqual(self.followup("nope").status_code, 404)
+        cm.assert_not_called()
+
+    def test_session_belongs_to_its_student(self):
+        sid = self.teach_sid()
+        self.lesson(sid)
+        self.client.post("/api/signup", json={"username": "teach_kid",
+                                              "password": "pass-word-1", "audience": "junior"})
+        self.assertEqual(self.lesson(sid).status_code, 404)
+        self.assertEqual(self.followup(sid).status_code, 404)
+
+    # --- validation of the model's lesson JSON
+    def test_lesson_validation_rules(self):
+        three = [_scene()] * 3
+        valid = [
+            _lesson(),
+            _lesson(scenes=[_scene()] * 4), _lesson(scenes=[_scene()] * 7),
+            _lesson(scenes=[_scene(emoji=None)] * 4), _lesson(scenes=[_scene(emoji="")] * 4),
+            _lesson(scenes=[_scene(board=("a", "b", "c", "d"))] * 4),
+            _lesson(quiz=[_question(0), _question(3), _question(2)]),
+            {"suitable": False, "scenes": [], "quiz": []},
+            {"suitable": False},
+        ]
+        invalid = [
+            None, [], "x", {}, {"scenes": [_scene()] * 5, "quiz": [_question()] * 3},
+            _lesson(suitable="yes"),
+            _lesson(scenes=three), _lesson(scenes=[_scene()] * 8), _lesson(scenes=[]),
+            _lesson(scenes="scenes"), _lesson(scenes=[1, 2, 3, 4]),
+            _lesson(scenes=[_scene(title="")] + three),
+            _lesson(scenes=[_scene(title="t" * 61)] + three),
+            _lesson(scenes=[_scene(narration="")] + three),
+            _lesson(scenes=[_scene(narration=" ".join(["word"] * 91))] + three),
+            _lesson(scenes=[_scene(board=("only one",))] + three),
+            _lesson(scenes=[_scene(board=("a", "b", "c", "d", "e"))] + three),
+            _lesson(scenes=[_scene(board=("a", ""))] + three),
+            _lesson(scenes=[_scene(board=("a", "b" * 121))] + three),
+            _lesson(scenes=[_scene(emoji="Pizza")] + three),
+            _lesson(scenes=[_scene(emoji="🍕🍕🍕🍕")] + three),
+            _lesson(quiz=[_question()] * 2), _lesson(quiz=[_question()] * 4), _lesson(quiz=[]),
+            _lesson(quiz=[_question(4)] * 3), _lesson(quiz=[_question(-1)] * 3),
+            _lesson(quiz=[_question("1")] * 3), _lesson(quiz=[_question(True)] * 3),
+            _lesson(quiz=[_question(1.0)] * 3),
+            _lesson(quiz=[_question(options=("a", "b", "c"))] * 3),
+            _lesson(quiz=[_question(options=("a", "b", "c", "d", "e"))] * 3),
+            _lesson(quiz=[_question(options=("a", "b", "c", "A"))] * 3),
+            _lesson(quiz=[_question(options=("a", "b", "c", ""))] * 3),
+            _lesson(quiz=[dict(_question(), explanation="")] * 3),
+            _lesson(quiz=[dict(_question(), question="q" * 221)] * 3),
+        ]
+        for data in valid:
+            with self.subTest(valid=str(data)[:80]):
+                self.assertIsNone(tutor_ai.lesson_error(data))
+        for data in invalid:
+            with self.subTest(invalid=str(data)[:80]):
+                self.assertIsNotNone(tutor_ai.lesson_error(data))
+
+    def test_valid_model_lesson_uses_schema_and_is_cleaned(self):
+        messy = _lesson()
+        messy["scenes"][0]["narration"] = "  Fractions   are\neverywhere.  "
+        with mock.patch("tutor_ai.call_model", return_value=json.dumps(messy)) as cm:
+            res = self.lesson(self.teach_sid(), "How do fractions work?")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json()["scenes"][0]["narration"], "Fractions are everywhere.")
+        self.assertEqual(cm.call_count, 1)
+        self.assertIs(cm.call_args.kwargs["fmt"], tutor_ai.LESSON_SCHEMA)
+        self.assertIn("How do fractions work?", cm.call_args.args[0][-1]["content"])
+
+    def test_lesson_request_uses_ollama_format_schema(self):
+        os.environ["MOCK_MODE"] = "0"
+        response = mock.Mock(status_code=200)
+        response.json.return_value = {"message": {"role": "assistant", "content": GOOD_LESSON}}
+        with mock.patch("tutor_ai.requests.post", return_value=response) as post:
+            lesson = tutor_ai.teach_lesson("fractions")
+        self.assertEqual(len(lesson["scenes"]), 5)
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["format"], tutor_ai.LESSON_SCHEMA)
+        scene = payload["format"]["properties"]["scenes"]["items"]
+        self.assertEqual(scene["required"], ["title", "narration", "board", "emoji"])
+
+    def test_lesson_request_uses_groq_json_mode(self):
+        os.environ.update(MOCK_MODE="0", LLM_PROVIDER="groq", GROQ_API_KEY=FAKE_KEY)
+        with mock.patch("tutor_ai.requests.post",
+                        return_value=_groq_chat_response(GOOD_LESSON)) as post:
+            tutor_ai.teach_lesson("fractions")
+        self.assertEqual(post.call_args.kwargs["json"]["response_format"],
+                         {"type": "json_object"})
+
+    # --- retry, then a friendly error
+    def test_invalid_json_retried_then_friendly_502(self):
+        bad_lessons = ("not json at all", '{"scenes": [', "[]", '{"lesson": []}',
+                       json.dumps(_lesson(scenes=[_scene()] * 2)),
+                       json.dumps(_lesson(quiz=[_question(7)] * 3)))
+        for bad in bad_lessons:
+            with self.subTest(bad=bad[:40]):
+                with mock.patch("tutor_ai.call_model", return_value=bad) as cm:
+                    res = self.lesson(self.teach_sid())
+                self.assertEqual(res.status_code, 502)
+                self.assertEqual(res.get_json()["error"], app.LESSON_FAILED)
+                self.assertEqual(cm.call_count, 2)
+                retry = cm.call_args_list[1].args[0][0]["content"]
+                self.assertIn("previous answer was discarded", retry)
+                self.assertNotIn(bad, retry)
+
+    def test_invalid_then_valid_returns_lesson(self):
+        with mock.patch("tutor_ai.call_model", side_effect=["oops", GOOD_LESSON]) as cm:
+            res = self.lesson(self.teach_sid())
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.get_json()["scenes"]), 5)
+        self.assertEqual(cm.call_count, 2)
+
+    def test_invalid_followup_retried_then_friendly_502(self):
+        sid = self.teach_sid()
+        self.lesson(sid)
+        with mock.patch("tutor_ai.call_model", return_value='{"scene": {"title": ""}}') as cm:
+            res = self.followup(sid, 1, "example")
+        self.assertEqual(res.status_code, 502)
+        self.assertEqual(res.get_json()["error"], app.FOLLOWUP_FAILED)
+        self.assertEqual(cm.call_count, 2)
+        self.assertIs(cm.call_args.kwargs["fmt"], tutor_ai.LESSON_SCENE_SCHEMA)
+
+    def test_unavailable_model_503(self):
+        with mock.patch("tutor_ai.call_model", side_effect=tutor_ai.TutorUnavailable("down")):
+            res = self.lesson(self.teach_sid())
+        self.assertEqual(res.status_code, 503)
+        self.assertIn("ollama serve", res.get_json()["error"])
+
+    # --- follow-ups replace one scene
+    def test_followup_replaces_the_scene_and_names_its_kind(self):
+        sid = self.teach_sid(audience="junior")
+        self.lesson(sid, "photosynthesis")
+        new = _scene(title="Another way", narration="Plants are like little kitchens.",
+                     board=("Leaves catch light", "Light becomes food"))
+        for kind in tutor_ai.FOLLOWUP_KINDS:
+            with self.subTest(kind=kind):
+                with mock.patch("tutor_ai.call_model",
+                                return_value=json.dumps({"scene": new})) as cm:
+                    res = self.followup(sid, 3, kind)
+                self.assertEqual(res.status_code, 200)
+                self.assertEqual(res.get_json()["scene"]["title"], "Another way")
+                self.assertEqual(res.get_json()["kind"], kind)
+                system, user = (m["content"] for m in cm.call_args.args[0])
+                self.assertIn(tutor_ai.FOLLOWUP_INSTRUCTIONS[kind], system)
+                self.assertIn(tutor_ai.LESSON_JUNIOR, system)
+                self.assertIn(tutor_ai.LESSON_SAFETY_RULE, system)
+                self.assertIn("photosynthesis", user)
+                self.assertIn("The scene to redo", user)
+        # the replacement is kept: the next follow-up redoes the new scene
+        self.assertIn("Title: Another way", user)
+
+    def test_followup_buttons_in_frontend(self):
+        page = self.frontend()
+        for needle in ('data-followup="simpler">Explain it differently',
+                       'data-followup="example">Give me another example',
+                       'data-followup="why">Why does this work?', "/api/lesson/followup"):
+            self.assertIn(needle, page)
+
+    # --- the prompt: teaching style, homework rule, safety, accuracy, audience
+    def _prompt(self, topic="fractions", language="en", audience="senior"):
+        with mock.patch("tutor_ai.call_model", return_value=GOOD_LESSON) as cm:
+            tutor_ai.teach_lesson(topic, language, audience)
+        return cm.call_args.args[0][0]["content"]
+
+    def test_prompt_has_teaching_homework_safety_and_accuracy_rules(self):
+        prompt = self._prompt()
+        for needle in ("hook (why it matters", "everyday analogy", "worked example",
+                       "common mistake", "recap", "exactly 3 multiple-choice",
+                       tutor_ai.LESSON_HOMEWORK_RULE, "teach the METHOD", "twin example",
+                       "NEVER solve the student's own problem",
+                       tutor_ai.LESSON_SAFETY_RULE, "age-appropriate", "\"suitable\" to false",
+                       "gently redirect", tutor_ai.LESSON_ACCURACY_RULE, "I'm not sure",
+                       tutor_ai.AUDIENCE_SAFETY, tutor_ai.LESSON_SENIOR):
+            self.assertIn(needle, prompt)
+        self.assertNotIn(tutor_ai.LESSON_HOMEWORK_DETECTED, prompt)
+        self.assertNotIn(tutor_ai.LESSON_JUNIOR, prompt)
+
+    def test_junior_and_roman_urdu_prompts(self):
+        junior = self._prompt(audience="junior")
+        self.assertIn(tutor_ai.LESSON_JUNIOR, junior)
+        self.assertIn("very simple words", junior)
+        self.assertIn("encouragement", junior)
+        self.assertNotIn(tutor_ai.LESSON_SENIOR, junior)
+        roman = self._prompt(language="roman_ur")
+        self.assertIn(tutor_ai.ROMAN_URDU_INSTRUCTION, roman)
+        self.assertIn(tutor_ai.LESSON_ROMAN_URDU, roman)
+        self.assertIn("Never use Urdu or Arabic script", roman)
+        self.assertNotIn(tutor_ai.ROMAN_URDU_INSTRUCTION, self._prompt())
+
+    def test_unsafe_topic_refused_kindly(self):
+        refusal = json.dumps({"suitable": False, "scenes": [], "quiz": []})
+        sid = self.teach_sid()
+        with mock.patch("tutor_ai.call_model", return_value=refusal) as cm:
+            res = self.lesson(sid, "how do I make a weapon")
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertTrue(data["refused"])
+        self.assertEqual(data["message"], tutor_ai.LESSON_REFUSAL)
+        self.assertIn("parent or teacher", data["message"])
+        self.assertNotIn("scenes", data)
+        self.assertEqual(cm.call_count, 1)
+        with mock.patch("tutor_ai.call_model") as cm:  # nothing to follow up on
+            self.assertEqual(self.followup(sid).status_code, 400)
+        cm.assert_not_called()
+
+    # --- the homework rule
+    def test_homework_detection(self):
+        for topic in ("solve 3x + 5 = 20", "Solve 4x + 1 = 30", "what is 23 x 47",
+                      "calculate 12 * 3", "2+2", "Find x: 2x - 4 = 10", "simplify 3(2 + 5)"):
+            with self.subTest(topic=topic):
+                self.assertTrue(tutor_ai.homework_problem(topic))
+        for topic in ("fractions", "photosynthesis", "How do I solve equations?",
+                      "Explain the 3 states of matter", "World War 2", "Why is the sky blue?"):
+            with self.subTest(topic=topic):
+                self.assertFalse(tutor_ai.homework_problem(topic))
+        self.assertEqual(tutor_ai.homework_secret("solve 3x + 5 = 20"), "5")
+        self.assertEqual(tutor_ai.homework_secret("what is 23 x 47"), "1081")
+        self.assertIsNone(tutor_ai.homework_secret("fractions"))
+
+    def test_homework_problem_taught_by_method_with_solve_mine(self):
+        with mock.patch("tutor_ai.call_model", return_value=GOOD_LESSON) as cm:
+            res = self.lesson(self.teach_sid(), "solve 3x + 5 = 20")
+        data = res.get_json()
+        self.assertTrue(data["homework"])
+        self.assertEqual(data["topic"], "solve 3x + 5 = 20")
+        system = cm.call_args.args[0][0]["content"]
+        self.assertIn(tutor_ai.LESSON_HOMEWORK_DETECTED, system)
+        self.assertIn(tutor_ai.LESSON_HOMEWORK_RULE, system)
+        self.assertNotIn("x = 5", json.dumps(cm.call_args.args[0]))  # the answer is never sent
+        page = self.frontend()
+        for needle in ('id="solve-mine"', "Solve mine step by step", 'setMode("socratic");',
+                       '$("problem").value = topic;'):
+            self.assertIn(needle, page)
+
+    def test_lesson_that_solves_the_homework_is_retried_then_refused(self):
+        leaky = _lesson()
+        leaky["scenes"][3]["board"] = ["3x = 15", "So x = 5"]
+        good = _lesson()
+        good["scenes"][3]["board"] = ["2x + 3 = 11", "2x = 8, so x = 4"]
+        with mock.patch("tutor_ai.call_model",
+                        side_effect=[json.dumps(leaky), json.dumps(good)]) as cm:
+            res = self.lesson(self.teach_sid(), "solve 3x + 5 = 20")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(cm.call_count, 2)
+        retry = cm.call_args_list[1].args[0][0]["content"]
+        self.assertIn(tutor_ai.LESSON_LEAK_REMINDER, retry)
+        self.assertNotIn("x = 5", retry)
+        with mock.patch("tutor_ai.call_model", return_value=json.dumps(leaky)):
+            with self.assertLogs("tutor_ai", "WARNING") as logs:
+                res = self.lesson(self.teach_sid(), "solve 3x + 5 = 20")
+        self.assertEqual(res.status_code, 502)
+        self.assertNotIn("5", res.get_json()["error"])
+        self.assertIn("leak", logs.output[0])
+        self.assertNotIn("x = 5", logs.output[0])
+
+    def test_same_numbers_are_fine_when_the_topic_is_not_a_problem(self):
+        lesson = _lesson()
+        lesson["scenes"][3]["board"] = ["3x = 15", "So x = 5"]
+        with mock.patch("tutor_ai.call_model", return_value=json.dumps(lesson)):
+            res = self.lesson(self.teach_sid(), "linear equations")
+        self.assertEqual(res.status_code, 200)
+        self.assertFalse(res.get_json()["homework"])
+
+    # --- accuracy: the arithmetic checker runs on lessons
+    def test_arithmetic_checker_runs_on_narration_and_board(self):
+        for where in ("narration", "board"):
+            with self.subTest(where=where):
+                wrong = _lesson()
+                if where == "narration":
+                    wrong["scenes"][1]["narration"] = "We multiply. 3 × 5 = 16 is the total."
+                else:
+                    wrong["scenes"][1]["board"] = ["Multiply", "3 × 5 = 16"]
+                with mock.patch("tutor_ai.call_model",
+                                side_effect=[json.dumps(wrong), GOOD_LESSON]) as cm:
+                    res = self.lesson(self.teach_sid())
+                self.assertEqual(res.status_code, 200)
+                retry = cm.call_args_list[1].args[0][0]["content"]
+                self.assertIn('"3 × 5 = 16"', retry)
+                self.assertIn("Work out every calculation again", retry)
+        wrong = _lesson()
+        wrong["scenes"][2]["board"] = ["1/2 + 1/4 = 2/6", "Add the parts"]
+        with mock.patch("tutor_ai.call_model", return_value=json.dumps(wrong)):
+            self.assertEqual(self.lesson(self.teach_sid()).status_code, 502)
+        right = _lesson()
+        right["scenes"][2]["board"] = ["1/2 + 1/4 = 3/4", "10 ÷ 3 = 3.33"]
+        with mock.patch("tutor_ai.call_model", return_value=json.dumps(right)):
+            self.assertEqual(self.lesson(self.teach_sid()).status_code, 200)
+
+    def test_arithmetic_checker_runs_on_followups(self):
+        sid = self.teach_sid()
+        self.lesson(sid)
+        wrong = {"scene": _scene(board=("Example", "4 × 6 = 26"))}
+        with mock.patch("tutor_ai.call_model", return_value=json.dumps(wrong)) as cm:
+            self.assertEqual(self.followup(sid, 0, "example").status_code, 502)
+        self.assertIn('"4 × 6 = 26"', cm.call_args_list[1].args[0][0]["content"])
+
+    # --- Roman Urdu: never Urdu script
+    def test_no_urdu_script_in_roman_urdu_lessons(self):
+        urdu = _lesson()
+        urdu["scenes"][0]["narration"] = URDU_REPLY
+        urdu_quiz = _lesson(quiz=[dict(_question(), explanation=URDU_REPLY)] * 3)
+        sid = self.teach_sid(language="roman_ur")
+        for bad in (urdu, urdu_quiz):
+            with mock.patch("tutor_ai.call_model", return_value=json.dumps(bad)) as cm:
+                res = self.lesson(sid)
+            self.assertEqual(res.status_code, 502)
+            self.assertFalse(tutor_ai.has_arabic_script(res.get_data(as_text=True)))
+            retry = cm.call_args_list[1].args[0][0]["content"]
+            self.assertIn(tutor_ai.SCRIPT_REMINDER.format(
+                language=tutor_ai.LANGUAGE_NAMES["roman_ur"]), retry)
+        roman = _lesson()
+        roman["scenes"][0]["narration"] = "Fraction ek whole ka hissa hai. Pizza ko socho."
+        with mock.patch("tutor_ai.call_model", return_value=json.dumps(roman)):
+            res = self.lesson(sid)
+        self.assertEqual(res.status_code, 200)
+        self.assertFalse(tutor_ai.has_arabic_script(res.get_data(as_text=True)))
+        mock_text = json.dumps([tutor_ai.MOCK_LESSON, tutor_ai.MOCK_FOLLOWUPS], ensure_ascii=False)
+        self.assertFalse(tutor_ai.has_arabic_script(mock_text))
+
+    # --- "Teach me again" for the ideas the student missed
+    def test_teach_again_sends_the_missed_questions(self):
+        sid = self.teach_sid()
+        self.lesson(sid)
+        with mock.patch("tutor_ai.call_model", return_value=GOOD_LESSON) as cm:
+            res = self.lesson(sid, "fractions", missed=[0, 2, 9])
+        self.assertEqual(res.status_code, 200)
+        user = cm.call_args.args[0][-1]["content"]
+        quiz = tutor_ai.MOCK_LESSON["quiz"]
+        self.assertIn(quiz[0]["question"], user)
+        self.assertIn(quiz[2]["question"], user)
+        self.assertNotIn(quiz[1]["question"], user)
+        page = self.frontend()
+        for needle in ('id="teach-again"', "Teach me again",
+                       "requestLesson(lesson.topic, lesson.missed)"):
+            self.assertIn(needle, page)
+
+    # --- limits
+    def test_lessons_and_followups_count_towards_the_rate_limit(self):
+        sid = self.teach_sid()
+        for i in range(quota.EXTRA_LIMIT - 1):
+            self.assertEqual(self.lesson(sid).status_code, 200, i)
+        self.assertEqual(self.followup(sid).status_code, 200)
+        with mock.patch("tutor_ai.call_model") as cm:
+            res = self.lesson(sid)
+            self.assertEqual(res.status_code, 429)
+            self.assertGreater(int(res.headers["Retry-After"]), 0)
+            self.assertEqual(self.followup(sid).status_code, 429)
+        cm.assert_not_called()
+        other = self.client.post("/api/lesson", json={"session_id": sid, "topic": "fractions"},
+                                 environ_base={"REMOTE_ADDR": "10.0.0.9"})
+        self.assertEqual(other.status_code, 200)
+
+    def test_lessons_count_towards_the_daily_limit(self):
+        os.environ.update(MOCK_MODE="0", AI_DAILY_LIMIT="1", LLM_PROVIDER="groq",
+                          GROQ_API_KEY=FAKE_KEY)
+        sid = self.teach_sid()
+        with mock.patch("tutor_ai.requests.post",
+                        return_value=_groq_chat_response(GOOD_LESSON)) as post:
+            self.assertEqual(self.lesson(sid).status_code, 200)
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(quota.daily.used(), 1)
+        with mock.patch("tutor_ai.requests.post") as post:
+            res = self.lesson(sid)
+            self.assertEqual(res.status_code, 429)
+            self.assertEqual(res.get_json()["error"], tutor_ai.RESTING_MESSAGE)
+            self.assertEqual(self.followup(sid).status_code, 429)
+        post.assert_not_called()
+
+    # --- privacy: lessons are never stored
+    def test_lessons_never_reach_the_database_or_the_cookie(self):
+        self.client.post("/api/signup", json={"username": "teach_kid",
+                                              "password": "pass-word-1", "audience": "senior"})
+        sid = self.teach_sid()
+        res = self.lesson(sid, "volcanoes")
+        self.assertEqual(res.status_code, 200)
+        self.assertNotIn("volcano", res.headers.get("Set-Cookie", ""))
+        raw = pathlib.Path(self.instance_dir, "tutor.db").read_bytes()
+        self.assertNotIn(b"volcanoes", raw)
+        self.assertNotIn(b"Mock lesson", raw)
+
+    # --- the Teach screen
+    def test_teach_screen_markup(self):
+        page = self.frontend()
+        for needle in ('data-mode="teach"', "Teach me", 'id="teach-view"',
+                       'id="teacher-character"', 'id="lesson-board"', 'id="lesson-caption"',
+                       'id="lesson-progress"', 'id="lesson-play"', "◀ Previous", "Next ▶",
+                       "↺ Replay scene", 'id="lesson-rate" type="range" min="0.8" max="1.2"',
+                       'id="lesson-sound"', 'id="lesson-quiz"', 'id="quiz-score"',
+                       'id="topic"', "/api/lesson"):
+            self.assertIn(needle, page)
+        # an original character: inline SVG for both audiences, no images or libraries
+        teacher = re.search(r'<div id="teacher-character".*?</svg>', page, re.S).group(0)
+        for needle in ("<svg", "t-senior", "t-junior", "t-glasses", "o-cap", "t-mouth",
+                       "t-eyes", "t-arm", 'aria-hidden="true"'):
+            self.assertIn(needle, teacher)
+        self.assertNotRegex(teacher, r"<img|<image|href=")
+        self.assertNotIn("innerHTML", page)
+        self.assertNotRegex(page, r"(src=|href=|url\()\W?(https?:)?//")
+
+    def test_voice_and_lip_sync(self):
+        page = self.frontend()
+        for needle in ("new SpeechSynthesisUtterance(part.text)", "u.onboundary = function (e)",
+                       'e.name !== "word"', "markWord(wordIndexAt(", "walkWords(",
+                       "LESSON_BOUNDARY_WAIT_MS", "u.rate = lesson.rate",
+                       "var voice = pickVoice();", "if (!voice) return false;",
+                       'restartClass(mouths[i], "say")', 'setPose("point")', 'setPose("think")',
+                       "teacherJump();", 'classList.add("now")'):
+            self.assertIn(needle, page)
+
+    def test_keyboard_controls_not_while_typing(self):
+        page = self.frontend().replace("\r\n", "\n")
+        key = re.search(r"function onLessonKey\(evt\) \{(.*?)\n  \}", page, re.S).group(1)
+        for needle in ("isTextBox(evt.target)", 'evt.key === " "', '"ArrowLeft"',
+                       '"ArrowRight"', "toggleLessonPlay();", "prevLesson();",
+                       "teachKeysActive()"):
+            self.assertIn(needle, key)
+        self.assertIn('document.addEventListener("keydown", onLessonKey);', page)
+        self.assertIn("if (!timerOpen() && teachKeysActive()) return;", page)
+
+    def test_reduced_motion_keeps_the_teacher_still(self):
+        res = self.client.get("/static/css/app.css")
+        css = res.get_data(as_text=True)
+        res.close()
+        block = css[css.index("@media (prefers-reduced-motion: reduce)"):]
+        for needle in (".teacher .t-figure", ".teacher .t-eyes", ".teacher .t-mouth.say",
+                       ".teacher.jump .t-figure",
+                       ".teacher[data-pose] .t-figure .t-arm { transform: none; }",
+                       ".board-point"):
+            self.assertIn(needle, block)
+        page = self.frontend().replace("\r\n", "\n")
+        self.assertIn("function restartClass(el, cls) {\n    if (!el || !motionOK()) return;",
+                      page)
+        for name in ("t-breathe", "t-blink", "t-say", "t-think", "t-jump", "point-in"):
+            self.assertIn("@keyframes " + name, css)
+
+    def test_service_worker_cache_bumped(self):
+        res = self.client.get("/sw.js")
+        sw = res.get_data(as_text=True)
+        res.close()
+        self.assertNotIn('var CACHE_VERSION = "v5";', sw)
+        self.assertRegex(sw, r'var CACHE_VERSION = "v\d+";')
