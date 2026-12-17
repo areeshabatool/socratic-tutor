@@ -15,12 +15,17 @@ are never hard-coded: set them in the environment, or locally in a .env file (se
     INSTANCE_DIR    folder for local data: the SQLite database tutor.db and secret_key
                     (default: the instance/ folder next to this file; git-ignored)
     AI_DAILY_LIMIT  AI requests per day before the tutor rests until tomorrow (default 800)
+    APP_TIMEZONE    the students' time zone (default "Asia/Karachi"): "today" everywhere
+                    (exams, planner, progress, streaks) is the date THERE, never the server's
+                    own local date (a website usually runs in UTC)
     OLLAMA_URL, OLLAMA_MODEL, WHISPER_MODEL, MOCK_MODE: see CLAUDE.md
 """
+import datetime
 import logging
 import os
 import secrets
 import threading
+import zoneinfo
 
 log = logging.getLogger("config")
 
@@ -35,6 +40,7 @@ DEFAULT_OLLAMA_MODEL = "llama3.2"
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
 DEFAULT_WHISPER_MODEL = "base"
 DEFAULT_AI_DAILY_LIMIT = 800
+DEFAULT_APP_TIMEZONE = "Asia/Karachi"
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_TRANSCRIBE_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
@@ -156,6 +162,38 @@ def ai_daily_limit() -> int:
                     DEFAULT_AI_DAILY_LIMIT)
         return DEFAULT_AI_DAILY_LIMIT
     return max(limit, 0)
+
+
+def app_timezone_name() -> str:
+    return _get("APP_TIMEZONE") or DEFAULT_APP_TIMEZONE
+
+
+def app_timezone() -> datetime.tzinfo:
+    """APP_TIMEZONE as a zoneinfo zone (the tzdata package supplies the zone files on
+    Windows). An unknown name logs a warning and uses Asia/Karachi; if even that is missing
+    (tzdata not installed), Pakistan's fixed UTC+05:00 (it has no daylight saving)."""
+    name = app_timezone_name()
+    for candidate in (name, DEFAULT_APP_TIMEZONE):
+        try:
+            return zoneinfo.ZoneInfo(candidate)
+        except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+            log.warning("APP_TIMEZONE=%r is not a known time zone", candidate)
+    return datetime.timezone(datetime.timedelta(hours=5), "PKT")
+
+
+def utc_now() -> datetime.datetime:
+    """The real time, in UTC (tests patch this to stand just after midnight in Pakistan)."""
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def local_now() -> datetime.datetime:
+    """The wall-clock time in APP_TIMEZONE, as a naive datetime (like the browser's ?now=)."""
+    return utc_now().astimezone(app_timezone()).replace(tzinfo=None)
+
+
+def local_today() -> datetime.date:
+    """Today's date in APP_TIMEZONE. Use this, never datetime.date.today()."""
+    return local_now().date()
 
 
 def load_env_file(path=".env") -> None:

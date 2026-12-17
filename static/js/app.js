@@ -716,7 +716,8 @@
   var MIC_TARGETS = {
     chat: { btn: "mic-btn", input: "message" },
     plan: { btn: "plan-mic", input: "plan-text" },
-    wizard: { btn: "wiz-mic", input: "wiz-text" }
+    wizard: { btn: "wiz-mic", input: "wiz-text" },
+    exam: { btn: "exam-mic", input: "exam-text" }
   };
   var MIC_MAX_BYTES = 5 * 1024 * 1024;
   var mic = {
@@ -739,13 +740,15 @@
     return Math.floor(secs / 60) + ":" + pad2(secs % 60);
   }
   function setMicStatus(text) {
+    if (mic.target === "exam") { plannerMsg("exam-msg", text, true); return; }
     if (mic.target !== "chat") { plannerMsg("plan-msg", text, true); return; }
     $("mic-status").textContent = text;
     $("mic-status").hidden = !text;
   }
   function micSay(text) { $("mic-live").textContent = text; }
 
-  var MIC_LABELS = { chat: "Speak your answer", plan: "Speak your tasks", wizard: "Speak your answer" };
+  var MIC_LABELS = { chat: "Speak your answer", plan: "Speak your tasks", wizard: "Speak your answer",
+                     exam: "Speak your exams" };
 
   function renderMic() {
     Object.keys(MIC_TARGETS).forEach(function (key) {
@@ -916,7 +919,7 @@
       form.append("session_id", sid);
     } else {  // the planner: no tutor session, only the logged-in student
       form.append("purpose", "planner");
-      form.append("language", planLanguage());
+      form.append("language", target === "exam" ? examLanguage() : planLanguage());
     }
     form.append("audio", blob, /ogg/.test(blob.type) ? "voice.ogg" : /mp4/.test(blob.type) ? "voice.m4a" : "voice.webm");
     fetch("/api/transcribe", { method: "POST", body: form, headers: { "X-Tutor-Client": "1" } }).then(function (res) {
@@ -3214,13 +3217,15 @@
   // Every Today section draws itself from the /api/today answer on its own: a problem in one
   // shows "Something went wrong loading this section" there and never blanks the others.
   var TODAY_SECTIONS = [
+    { id: "exam-countdown", name: "Next exam", draw: drawExamCountdown },
     { id: "today-blocks", name: "Today's timetable", draw: drawTodayBlocks },
     { id: "today-sessions", name: "Today's study plan", draw: drawTodaySessions },
     { id: "due-soon", name: "Due soon", draw: drawDueSoon },
     { id: "at-risk", name: "At risk", draw: drawAtRisk },
     { id: "week-view", name: "This week", draw: drawPlannerWeek },
     { id: "task-list", name: "My tasks", draw: renderTasks },
-    { id: "block-list", name: "Timetable", draw: renderBlocks }
+    { id: "block-list", name: "Timetable", draw: renderBlocks },
+    { id: "exam-timetable", name: "My exam timetable", draw: drawExamTimetable }
   ];
 
   // A one-line note inside a section (a list gets an <li>, the week box a <p>).
@@ -3288,8 +3293,11 @@
     planner.data = null; planner.res = null; planner.tasks = []; planner.blocks = [];
     planner.settings = null; planner.defaults = null; planner.editing = null; planner.studyDirty = false;
     ["today-blocks", "today-sessions", "due-soon", "at-risk", "week-view", "task-list",
-     "block-list", "schedule-rows", "schedule-problems"].forEach(function (id) { clearChildren($(id)); });
-    ["planner-msg", "task-form-msg", "block-form-msg", "schedule-msg", "study-msg"].forEach(function (id) {
+     "block-list", "schedule-rows", "schedule-problems", "exam-countdown", "exam-timetable"
+    ].forEach(function (id) { clearChildren($(id)); });
+    closeExamAdd();
+    ["planner-msg", "task-form-msg", "block-form-msg", "schedule-msg", "study-msg", "exam-msg",
+     "exam-countdown-msg"].forEach(function (id) {
       plannerMsg(id, "");
     });
     $("task-form").hidden = true;
@@ -3770,6 +3778,245 @@
     document.addEventListener("visibilitychange", function () {
       if (!document.hidden && account.user && !$("today-view").hidden) loadPlanner();
     });
+  }
+
+  // ---------- Exams on the Today screen: the next exam's countdown and the exam timetable,
+  // drawn from /api/today's "exams" (exams.py counts the days in the school's time zone,
+  // APP_TIMEZONE, skips the student's days off and picks the bar's colour). Junior words have
+  // stars; Roman Urdu words use English letters only.
+  var EXAM_WORDS = {
+    en: {
+      heading: "Next exam", timetable: "My exam timetable", add: "Add exams",
+      addFirst: "Add your exam dates", none: "No exams yet. Add them and I'll count down the days with you.",
+      empty: "No exams yet.",
+      days: function (n) { return n + " days left"; }, tomorrow: "Tomorrow!", today: "Today, good luck! 🍀",
+      studyDays: function (n) { return n === 1 ? "1 study day left" : n + " study days left"; },
+      noStudyDays: "No study days left before it. Rest well and do your best!",
+      since: function (date, pct) { return "Getting ready since " + date + " · " + pct + "% of the way"; },
+      bar: "How close the exam is",
+      chipDays: function (n) { return "in " + n + " days"; }, chipTomorrow: "Tomorrow", chipToday: "Today",
+      done: "Done ✓", clash: function (other) { return "Clash: same time as " + other; },
+      planRevision: "Plan revision", edit: "Edit", del: "Delete", sure: "Sure? Delete",
+      hours: "Total hours of revision", difficulty: "How hard is it for you?",
+      diff: { hard: "Hard", medium: "Medium", light: "Light" }, make: "Make my revision plan", cancel: "Cancel",
+      formAdd: "Add an exam", formEdit: "Edit exam", save: "Save exam",
+      aiTitle: "Type, say or paste your exam timetable", textLabel: "One exam per line is easiest",
+      read: "Make a preview", addAll: "Add all",
+      hint: "Check every exam and fix what's wrong. Nothing is saved until you press Add all.",
+      labels: { subject: "Subject", paper: "Paper or component (optional)", date: "Date",
+                time: "Start time (optional)", duration: "Duration in minutes (optional)",
+                place: "Place (optional)", revise: "Start revising from (optional)", notes: "Notes (optional)" },
+      revisionAdded: function (h, date) { return "Added " + h + (h === 1 ? " hour" : " hours") + " of revision, due " + date + ". Your study plan now includes it."; },
+      added: function (n) { return "Added " + n + (n === 1 ? " exam." : " exams."); },
+      saved: "Exam saved.", deleted: "Exam deleted.", reading: "Reading your exams…",
+      needSubject: "Please type the subject.", needDate: "Please pick the exam date.",
+      badDuration: "Duration: a whole number of minutes from 10 to 600.",
+      badHours: "Hours: a whole number from 1 to 60.",
+      nothingFound: "I couldn't find any exams in that. Try one per line, like \"Chemistry Paper 2, 12 May 2027, AM\".",
+      typeFirst: "Type, say or paste your exams first.", nothingSaved: "Nothing was saved."
+    },
+    enJ: {
+      heading: "Your next big test ⭐", timetable: "My test calendar", add: "Add tests",
+      addFirst: "Add your test dates ⭐", none: "No tests yet! Add them and Hoot will count down with you 🦉",
+      empty: "No tests yet!",
+      days: function (n) { return n + " days to go! ⭐"; }, tomorrow: "Tomorrow! You've got this ⭐",
+      today: "Today! Good luck, superstar! 🍀",
+      studyDays: function (n) { return n + (n === 1 ? " practice day" : " practice days") + " to get ready"; },
+      noStudyDays: "No practice days left. Sleep well, you can do it! ⭐",
+      planRevision: "Plan my practice ⭐", hours: "How many hours of practice?", difficulty: "Is it tricky for you?",
+      diff: { hard: "Tricky", medium: "Okay", light: "Easy" }, make: "Make my practice plan ⭐",
+      done: "Done ✓ ⭐", formAdd: "Add a test", formEdit: "Change test", save: "Save test",
+      revisionAdded: function (h, date) { return "Yay! " + h + (h === 1 ? " hour" : " hours") + " of practice added, ready by " + date + " ⭐"; },
+      added: function (n) { return "Yay! Added " + n + (n === 1 ? " test ⭐" : " tests ⭐"); }
+    },
+    ur: {
+      heading: "Agla exam", timetable: "Mera exam timetable", add: "Exams add karein",
+      addFirst: "Apni exam dates add karein", none: "Abhi koi exam nahi. Add karein, hum mil kar din ginenge.",
+      empty: "Abhi koi exam nahi.",
+      days: function (n) { return n + " din baqi"; }, tomorrow: "Kal hai!", today: "Aaj hai, good luck! 🍀",
+      studyDays: function (n) { return n + " parhai ke din baqi"; },
+      noStudyDays: "Ab parhai ka koi din nahi bacha. Aaram karein aur achha karein!",
+      since: function (date, pct) { return date + " se tayyari · " + pct + "% rasta tay"; },
+      bar: "Exam kitna qareeb hai",
+      chipDays: function (n) { return n + " din"; }, chipTomorrow: "Kal", chipToday: "Aaj",
+      done: "Ho gaya ✓", clash: function (other) { return "Takraao: isi waqt " + other + " bhi hai"; },
+      planRevision: "Revision plan karein", edit: "Badlein", del: "Hata dein", sure: "Pakka? Hata dein",
+      hours: "Revision ke kul ghante", difficulty: "Ye aap ke liye kitna mushkil hai?",
+      diff: { hard: "Mushkil", medium: "Theek", light: "Aasan" }, make: "Revision plan banayein", cancel: "Cancel",
+      formAdd: "Exam add karein", formEdit: "Exam badlein", save: "Exam save karein",
+      aiTitle: "Apna exam timetable likhein, bolein ya paste karein", textLabel: "Har line mein ek exam sab se aasan hai",
+      read: "Preview banayein", addAll: "Sab add karein",
+      hint: "Har exam check karein. Jab tak aap \"Sab add karein\" nahi dabate, kuch save nahi hota.",
+      labels: { subject: "Mazmoon (subject)", paper: "Paper (zaroori nahi)", date: "Tareekh",
+                time: "Shuru ka waqt (zaroori nahi)", duration: "Kitne minute (zaroori nahi)",
+                place: "Jagah (zaroori nahi)", revise: "Revision kab se shuru (zaroori nahi)", notes: "Notes (zaroori nahi)" },
+      revisionAdded: function (h, date) { return h + " ghante ki revision add ho gayi, " + date + " tak. Aap ka study plan update ho gaya."; },
+      added: function (n) { return n + " exam add ho gaye."; },
+      saved: "Exam save ho gaya.", deleted: "Exam hata diya.", reading: "Aap ke exams parh raha hoon…",
+      needSubject: "Mazmoon likhein.", needDate: "Exam ki tareekh chunein.",
+      badDuration: "Minute: 10 se 600 tak poora number.", badHours: "Ghante: 1 se 60 tak poora number.",
+      nothingFound: "Is mein koi exam nahi mila. Har line mein ek likhein, jaise \"Chemistry Paper 2, 12 May 2027, AM\".",
+      typeFirst: "Pehle apne exams likhein, bolein ya paste karein.", nothingSaved: "Kuch save nahi hua."
+    },
+    urJ: {
+      heading: "Agla test ⭐", timetable: "Mera test calendar", add: "Tests add karein",
+      addFirst: "Apne test ki dates add karein ⭐", none: "Abhi koi test nahi! Add karein, Hoot din ginega 🦉",
+      days: function (n) { return n + " din baqi! ⭐"; }, tomorrow: "Kal hai! Aap kar sakte ho ⭐",
+      today: "Aaj hai! Good luck, superstar! 🍀", planRevision: "Practice plan karein ⭐",
+      make: "Practice plan banayein ⭐", done: "Ho gaya ✓ ⭐"
+    }
+  };
+
+  function examLanguage() { return state.language === "roman_ur" ? "roman_ur" : "en"; }
+
+  // The words for this language and audience (a junior word where there is one).
+  function examWords() {
+    var ur = examLanguage() === "roman_ur";
+    var base = EXAM_WORDS[ur ? "ur" : "en"];
+    var junior = state.audience === "junior" ? EXAM_WORDS[ur ? "urJ" : "enJ"] : {};
+    var out = {};
+    Object.keys(base).forEach(function (k) { out[k] = junior[k] !== undefined ? junior[k] : base[k]; });
+    return out;
+  }
+
+  function examName(e) { return e.subject + (e.paper ? " · " + e.paper : ""); }
+  function examDate(iso) {
+    var p = String(iso || "").split("-");
+    if (p.length !== 3) return String(iso || "");
+    return new Date(+p[0], +p[1] - 1, +p[2]).toLocaleDateString(undefined,
+      { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+  }
+  function examWhen(e) {
+    var parts = [examDate(e.date)];
+    if (e.start_time) parts.push(e.start_time);
+    if (e.duration) parts.push(e.duration + " min");
+    if (e.place) parts.push(e.place);
+    return parts.join(" · ");
+  }
+  function examDaysText(w, n) { return n === 0 ? w.today : n === 1 ? w.tomorrow : w.days(n); }
+  function examChipText(w, c) {
+    if (c.past) return w.done;
+    return c.days_left === 0 ? w.chipToday : c.days_left === 1 ? w.chipTomorrow : w.chipDays(c.days_left);
+  }
+  function examById(list, id) {
+    for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
+    return null;
+  }
+  function examClashText(w, exam, list) {
+    var names = exam.clashes_with.map(function (id) {
+      var other = examById(list, id);
+      return other ? examName(other) : "";
+    }).filter(Boolean);
+    return names.length ? w.clash(names.join(", ")) : "";
+  }
+  function needExams(d) {
+    var x = d.exams;
+    if (!x || !Array.isArray(x.exams)) throw new Error("/api/today sent no exams");
+    return x;
+  }
+
+  function drawExamCountdown(box, d) {
+    var x = needExams(d), w = examWords();
+    $("exam-countdown-heading").textContent = w.heading;
+    if (!x.next) {
+      box.appendChild(make("p", "hint", w.none));
+      var add = make("button", "btn btn-primary", w.addFirst);
+      add.type = "button";
+      add.addEventListener("click", function () { openExamAdd(); });
+      box.appendChild(add);
+      return;
+    }
+    var e = x.next, c = e.countdown;
+    var wrap = make("div", "exam-next");
+    wrap.setAttribute("data-tone", c.tone);
+    wrap.appendChild(make("p", "exam-subject", examName(e)));
+    wrap.appendChild(make("p", "exam-days", examDaysText(w, c.days_left)));
+    wrap.appendChild(make("p", "exam-when", examWhen(e)));
+    var bar = make("div", "exam-bar");
+    bar.setAttribute("role", "progressbar");
+    bar.setAttribute("aria-valuemin", "0");
+    bar.setAttribute("aria-valuemax", "100");
+    bar.setAttribute("aria-valuenow", String(c.progress));
+    bar.setAttribute("aria-label", w.bar);
+    var fill = make("div", "exam-bar-fill");
+    fill.style.width = c.progress + "%";
+    bar.appendChild(fill);
+    wrap.appendChild(bar);
+    wrap.appendChild(make("p", "exam-since", w.since(niceDate(c.start), c.progress)));
+    if (state.audience === "junior") {  // a star for every fifth of the way
+      var stars = make("p", "exam-stars");
+      stars.setAttribute("aria-hidden", "true");
+      for (var i = 0; i < 5; i++) {
+        stars.appendChild(make("span", i < Math.round(c.progress / 20) ? "star on" : "star", "★"));
+      }
+      wrap.appendChild(stars);
+    }
+    wrap.appendChild(make("p", "exam-study-days",
+      c.days_left > 0 && c.study_days_left > 0 ? w.studyDays(c.study_days_left) : w.noStudyDays));
+    var clash = examClashText(w, e, x.exams);
+    if (clash) wrap.appendChild(make("p", "chip bad exam-clash", clash));
+    var actions = make("div", "row exam-actions");
+    if (c.days_left >= 1) {
+      var plan = make("button", "btn btn-secondary", w.planRevision);
+      plan.type = "button";
+      plan.addEventListener("click", function () { openRevision(e, wrap, "exam-countdown-msg"); });
+      actions.appendChild(plan);
+    }
+    wrap.appendChild(actions);
+    box.appendChild(wrap);
+  }
+
+  function drawExamTimetable(box, d) {
+    var x = needExams(d), w = examWords();
+    applyExamWords(w);
+    if (!x.exams.length) { box.appendChild(make("p", "plan-empty", w.empty)); return; }
+    var month = null, list = null;
+    x.exams.forEach(function (e) {
+      if (e.month !== month) {
+        month = e.month;
+        var p = month.split("-");
+        box.appendChild(make("h3", "exam-month", new Date(+p[0], +p[1] - 1, 1).toLocaleDateString(undefined,
+          { month: "long", year: "numeric" })));
+        list = make("ul", "exam-list");
+        box.appendChild(list);
+      }
+      list.appendChild(examRow(e, x.exams, w));
+    });
+  }
+
+  function examRow(e, all, w) {
+    var c = e.countdown;
+    var li = make("li", "exam-row" + (c.past ? " past" : "") + (e.clashes_with.length ? " clash" : ""));
+    var main = make("div", "exam-row-main");
+    main.appendChild(make("span", "exam-row-title", examName(e)));
+    main.appendChild(make("span", "exam-row-meta", examWhen(e)));
+    if (e.notes) main.appendChild(make("span", "exam-row-meta", e.notes));
+    var clash = examClashText(w, e, all);
+    if (clash) main.appendChild(make("span", "chip bad exam-clash", clash));
+    li.appendChild(main);
+    var chip = make("span", "exam-chip", examChipText(w, c));
+    chip.setAttribute("data-tone", c.tone);
+    li.appendChild(chip);
+    var actions = make("div", "exam-row-actions");
+    if (c.days_left >= 1) {
+      var plan = make("button", "btn btn-ghost plan-btn", w.planRevision);
+      plan.type = "button";
+      plan.setAttribute("aria-label", w.planRevision + ": " + examName(e));
+      plan.addEventListener("click", function () { openRevision(e, li, "exam-msg"); });
+      actions.appendChild(plan);
+    }
+    var edit = make("button", "btn btn-ghost plan-btn", w.edit);
+    edit.type = "button";
+    edit.setAttribute("aria-label", w.edit + ": " + examName(e));
+    edit.addEventListener("click", function () { editExam(e); });
+    var del = make("button", "btn btn-ghost plan-btn", w.del);
+    del.type = "button";
+    del.setAttribute("aria-label", w.del + ": " + examName(e));
+    del.addEventListener("click", function () { deleteExam(e, del); });
+    actions.appendChild(edit);
+    actions.appendChild(del);
+    li.appendChild(actions);
+    return li;
   }
 
   // ---------- Journal: a private diary (logged-in students only). The server encrypts every
@@ -5337,6 +5584,282 @@
       if (cell) cell.focus();
     });
     $("setup-done").addEventListener("click", finishSetup);
+    initExams();
+  }
+
+  // ---------- Exams: adding (a form, or typed / said / pasted text read into a PREVIEW that is
+  // saved only by "Add all"), editing, deleting and "Plan revision" (a task due the day
+  // before the exam, which the planner spreads over the student's productive hours).
+  var examForm = { editing: null };
+
+  function applyExamWords(w) {
+    $("exam-timetable-heading").textContent = w.timetable;
+    $("exam-add-btn").textContent = w.add;
+    $("exam-form-title").textContent = examForm.editing ? w.formEdit : w.formAdd;
+    $("ef-save").textContent = w.save;
+    $("ef-cancel").textContent = w.cancel;
+    $("exam-ai-title").textContent = w.aiTitle;
+    $("exam-text-label").textContent = w.textLabel;
+    $("exam-read").textContent = w.read;
+    $("exam-add-all").textContent = w.addAll;
+    $("exam-cancel").textContent = w.cancel;
+    $("exam-preview-hint").textContent = w.hint;
+    Object.keys(w.labels).forEach(function (k) { $("ef-" + k + "-label").textContent = w.labels[k]; });
+  }
+
+  function openExamAdd() {
+    applyExamWords(examWords());
+    $("exam-add").hidden = false;
+    $("exam-add-btn").setAttribute("aria-expanded", "true");
+    $("exam-card").scrollIntoView({ block: "start" });
+    $("ef-subject").focus();
+  }
+
+  function closeExamAdd() {
+    examForm.editing = null;
+    $("exam-form").reset();
+    plannerMsg("exam-form-msg", "");
+    hideExamPreview();
+    $("exam-text").value = "";
+    $("exam-add").hidden = true;
+    $("exam-add-btn").setAttribute("aria-expanded", "false");
+  }
+
+  function editExam(e) {
+    openExamAdd();
+    examForm.editing = e.id;
+    $("exam-form-title").textContent = examWords().formEdit;
+    $("ef-subject").value = e.subject;
+    $("ef-paper").value = e.paper || "";
+    $("ef-date").value = e.date;
+    $("ef-time").value = e.start_time || "";
+    $("ef-duration").value = e.duration || "";
+    $("ef-place").value = e.place || "";
+    $("ef-revise").value = e.revise_from || "";
+    $("ef-notes").value = e.notes || "";
+    $("ef-subject").focus();
+  }
+
+  // The form's exam, or a problem to show (the server checks everything again).
+  function examFromForm(w) {
+    var duration = $("ef-duration").value.trim();
+    var exam = { subject: $("ef-subject").value.trim(), paper: $("ef-paper").value.trim(),
+                 date: $("ef-date").value, start_time: $("ef-time").value || null,
+                 duration: duration ? Number(duration) : null, place: $("ef-place").value.trim(),
+                 notes: $("ef-notes").value.trim(), revise_from: $("ef-revise").value || null };
+    if (!exam.subject) return { problem: w.needSubject, field: "ef-subject" };
+    if (!exam.date) return { problem: w.needDate, field: "ef-date" };
+    if (exam.duration !== null && (!Number.isInteger(exam.duration) || exam.duration < 10 || exam.duration > 600)) {
+      return { problem: w.badDuration, field: "ef-duration" };
+    }
+    return { exam: exam };
+  }
+
+  function saveExam(evt) {
+    evt.preventDefault();
+    var w = examWords(), got = examFromForm(w);
+    if (got.problem) { plannerMsg("exam-form-msg", got.problem, false); $(got.field).focus(); return; }
+    var editing = examForm.editing;
+    $("ef-save").disabled = true;
+    api(editing ? "PUT" : "POST", editing ? "/api/exams/" + editing : "/api/exams", got.exam).then(function (res) {
+      if (!res.ok) { plannerFailed(res, "exam-form-msg", "Couldn't save that exam."); return; }
+      closeExamAdd();
+      plannerMsg("exam-msg", w.saved, true);
+      loadPlanner();
+    }).catch(function (err) {
+      plannerMsg("exam-form-msg", failText("saveExam", err), false);
+    }).then(function () { $("ef-save").disabled = false; });
+  }
+
+  // Delete needs two presses: the first one asks "Sure?".
+  function deleteExam(e, button) {
+    var w = examWords();
+    if (button.getAttribute("data-armed") !== "1") {
+      button.setAttribute("data-armed", "1");
+      button.textContent = w.sure;
+      return;
+    }
+    button.disabled = true;
+    api("DELETE", "/api/exams/" + e.id).then(function (res) {
+      if (!res.ok) { plannerFailed(res, "exam-msg", "Couldn't delete that exam."); return; }
+      if (examForm.editing === e.id) closeExamAdd();
+      plannerMsg("exam-msg", w.deleted, true);
+      loadPlanner();
+    }).catch(function (err) {
+      plannerMsg("exam-msg", failText("deleteExam", err), false);
+    }).then(function () { button.disabled = false; });
+  }
+
+  // "Plan revision": total hours and difficulty -> task(s) due the day before the exam.
+  function openRevision(e, holder, msgId) {
+    var old = document.getElementById("revision-form");
+    if (old) old.parentNode.removeChild(old);
+    var w = examWords();
+    var form = make("form", "revision-form");
+    form.id = "revision-form";
+    form.noValidate = true;
+    form.setAttribute("aria-label", w.planRevision + ": " + examName(e));
+    var grid = make("div", "form-grid");
+    var hoursBox = make("div");
+    var hoursLabel = make("label", "", w.hours);
+    hoursLabel.htmlFor = "rev-hours";
+    var hours = make("input");
+    hours.id = "rev-hours"; hours.type = "number"; hours.min = "1"; hours.max = "60"; hours.step = "1";
+    hours.inputMode = "numeric";
+    hours.value = state.audience === "junior" ? "5" : "10";
+    hoursBox.appendChild(hoursLabel);
+    hoursBox.appendChild(hours);
+    var diffBox = make("div");
+    var diffLabel = make("label", "", w.difficulty);
+    diffLabel.htmlFor = "rev-difficulty";
+    var diff = make("select");
+    diff.id = "rev-difficulty";
+    ["hard", "medium", "light"].forEach(function (k) {
+      var o = make("option", "", w.diff[k]);
+      o.value = k;
+      diff.appendChild(o);
+    });
+    diff.value = "medium";
+    diffBox.appendChild(diffLabel);
+    diffBox.appendChild(diff);
+    grid.appendChild(hoursBox);
+    grid.appendChild(diffBox);
+    form.appendChild(grid);
+    var msg = make("p", "status-msg bad");
+    msg.id = "revision-msg";
+    msg.setAttribute("role", "alert");
+    msg.hidden = true;
+    form.appendChild(msg);
+    var row = make("div", "row end");
+    var cancel = make("button", "btn btn-secondary", w.cancel);
+    cancel.type = "button";
+    cancel.addEventListener("click", function () { form.parentNode.removeChild(form); });
+    var go = make("button", "btn btn-primary", w.make);
+    go.type = "submit";
+    row.appendChild(cancel);
+    row.appendChild(go);
+    form.appendChild(row);
+    form.addEventListener("submit", function (evt) {
+      evt.preventDefault();
+      var h = Number(hours.value);
+      if (!Number.isInteger(h) || h < 1 || h > 60) { plannerMsg("revision-msg", w.badHours, false); hours.focus(); return; }
+      go.disabled = true;
+      api("POST", "/api/exams/" + e.id + "/revision", { hours: h, difficulty: diff.value }).then(function (res) {
+        if (!res.ok) { plannerFailed(res, "revision-msg", "Couldn't plan the revision."); return; }
+        var due = res.data.tasks && res.data.tasks[0] ? niceDate(res.data.tasks[0].due_date) : "";
+        if (form.parentNode) form.parentNode.removeChild(form);
+        plannerMsg(msgId, w.revisionAdded(h, due), true);
+        loadPlanner();
+      }).catch(function (err) {
+        plannerMsg("revision-msg", failText("planRevision", err), false);
+      }).then(function () { go.disabled = false; });
+    });
+    holder.appendChild(form);
+    hours.focus();
+  }
+
+  // ---- typed, said or pasted exams: a preview first; nothing is saved until "Add all"
+  function readExams() {
+    var w = examWords(), text = $("exam-text").value.trim();
+    if (!text) { plannerMsg("exam-msg", w.typeFirst, false); $("exam-text").focus(); return; }
+    $("exam-read").disabled = true;
+    plannerMsg("exam-msg", w.reading, true);
+    api("POST", "/api/exams/parse", { text: text, language: examLanguage() }).then(function (res) {
+      if (!res.ok) { plannerFailed(res, "exam-msg", "Couldn't read those exams. Please try again."); return; }
+      plannerMsg("exam-msg", "");
+      showExamPreview(res.data);
+    }).catch(function (err) {
+      plannerMsg("exam-msg", failText("readExams", err), false);
+    }).then(function () { $("exam-read").disabled = false; });
+  }
+
+  function examPreviewRow(e) {
+    var w = examWords(), li = make("li", "schedule-row plan-row exam-preview-row");
+    var duration = ppInput("number", e.duration, "duration", w.labels.duration);
+    duration.min = "10"; duration.max = "600"; duration.step = "5";
+    var remove = make("button", "btn btn-ghost plan-btn", w.del);
+    remove.type = "button";
+    remove.addEventListener("click", function () {
+      li.parentNode.removeChild(li);
+      if (!$("exam-rows").firstChild) hideExamPreview();
+    });
+    [ppInput("text", e.subject, "subject", w.labels.subject, 40),
+     ppInput("text", e.paper, "paper", w.labels.paper, 60),
+     ppInput("date", e.date, "date", w.labels.date),
+     ppInput("time", e.start_time, "start_time", w.labels.time),
+     duration,
+     ppInput("text", e.place, "place", w.labels.place, 60),
+     ppInput("text", e.notes, "notes", w.labels.notes, 300),
+     remove].forEach(function (el) { li.appendChild(el); });
+    return li;
+  }
+
+  function showExamPreview(data) {
+    var w = examWords(), rows = $("exam-rows"), probs = $("exam-problems");
+    clearChildren(rows);
+    clearChildren(probs);
+    (data.problems || []).forEach(function (p) { probs.appendChild(make("li", "", p)); });
+    (data.exams || []).forEach(function (e) { rows.appendChild(examPreviewRow(e)); });
+    if (!rows.firstChild) {
+      plannerMsg("exam-msg", w.nothingFound, false);
+      $("exam-preview").hidden = !probs.firstChild;
+      $("exam-add-all").hidden = true;
+      return;
+    }
+    $("exam-add-all").hidden = false;
+    $("exam-preview").hidden = false;
+    rows.querySelector("input").focus();
+  }
+
+  function hideExamPreview() {
+    $("exam-preview").hidden = true;
+    clearChildren($("exam-rows"));
+    clearChildren($("exam-problems"));
+  }
+
+  function addAllExams() {
+    var w = examWords(), items = $("exam-rows").children, list = [];
+    for (var i = 0; i < items.length; i++) {
+      var li = items[i], duration = ppValue(li, "duration");
+      var e = { subject: ppValue(li, "subject"), paper: ppValue(li, "paper"), date: ppValue(li, "date"),
+                start_time: ppValue(li, "start_time") || null, duration: duration ? Number(duration) : null,
+                place: ppValue(li, "place"), notes: ppValue(li, "notes") };
+      var problem = !e.subject ? w.needSubject : !e.date ? w.needDate
+        : (e.duration !== null && (!Number.isInteger(e.duration) || e.duration < 10 || e.duration > 600)) ? w.badDuration : "";
+      if (problem) { plannerMsg("exam-msg", (i + 1) + ". " + problem, false); li.querySelector("input").focus(); return; }
+      list.push(e);
+    }
+    if (!list.length) return;
+    $("exam-add-all").disabled = true;
+    api("POST", "/api/exams/confirm", { confirmed: true, exams: list }).then(function (res) {
+      if (!res.ok) { plannerFailed(res, "exam-msg", "Couldn't add those exams. Nothing was saved."); return; }
+      hideExamPreview();
+      $("exam-text").value = "";
+      $("exam-add").hidden = true;
+      $("exam-add-btn").setAttribute("aria-expanded", "false");
+      plannerMsg("exam-msg", w.added(list.length), true);
+      loadPlanner();
+    }).catch(function (err) {
+      plannerMsg("exam-msg", failText("addAllExams", err), false);
+    }).then(function () { $("exam-add-all").disabled = false; });
+  }
+
+  function initExams() {
+    $("exam-add-btn").addEventListener("click", function () {
+      if ($("exam-add").hidden) openExamAdd();
+      else closeExamAdd();
+    });
+    $("exam-form").addEventListener("submit", saveExam);
+    $("ef-cancel").addEventListener("click", function () {
+      closeExamAdd();
+      $("exam-add-btn").focus();
+    });
+    $("exam-read").addEventListener("click", readExams);
+    $("exam-cancel").addEventListener("click", function () {
+      hideExamPreview();
+      plannerMsg("exam-msg", examWords().nothingSaved, true);
+    });
+    $("exam-add-all").addEventListener("click", addAllExams);
   }
 
   // ---------- wiring

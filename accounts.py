@@ -266,6 +266,7 @@ def export():
         "tasks": db.tasks_for(user["id"]),
         "events": db.events_for(user["id"]),
         "productive_hours": db.preferences_for(user["id"]),
+        "exams": db.exams_for(user["id"]),
         "journal": _journal_export(user["id"]),
         "progress_settings": {"daily_goal_minutes": user["daily_goal"]},
         "note": "This is all the tutor stores about you. Chats, problems, answers and study "

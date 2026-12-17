@@ -14,6 +14,7 @@ import datetime
 from flask import Blueprint, jsonify, request
 
 import accounts
+import config
 import db
 import journal
 
@@ -44,7 +45,7 @@ def _open():
 def _client_today():
     """The browser's date (?today=YYYY-MM-DD) if it is within a day of the server's (time
     zones differ), else the server's date."""
-    server = datetime.date.today()
+    server = config.local_today()
     try:
         day = datetime.date.fromisoformat(journal.parse_date(request.args.get("today")))
     except journal.Invalid:
@@ -94,7 +95,7 @@ def entry(date):
         return jsonify({"entry": found})
 
     # PUT: save today's page (the draft is saved the same way, every 10 seconds)
-    server = datetime.date.today()
+    server = config.local_today()
     if abs((datetime.date.fromisoformat(date) - server).days) > 1:
         return _error(ONLY_TODAY, 400)
     try:

@@ -2,6 +2,8 @@ flask
 requests
 # encrypts the private journal (Fernet) with a key made from the student's password
 cryptography
+# time zone data for zoneinfo (APP_TIMEZONE, default Asia/Karachi): Windows has none built in
+tzdata
 # production web server for the online site (Render). Not needed on Windows or on
 # PythonAnywhere (which uses its own WSGI server): run the app locally with `python app.py`.
 gunicorn; platform_system != "Windows"

@@ -54,9 +54,9 @@ def _asks_for_someone_else(user):
 
 
 def _today():
-    """The browser's date (?today=YYYY-MM-DD) if within a day of the laptop's, else the
-    laptop's own local date (time zones differ)."""
-    server = datetime.date.today()
+    """The browser's date (?today=YYYY-MM-DD) if within a day of today in APP_TIMEZONE,
+    else that date (time zones differ)."""
+    server = config.local_today()
     try:
         day = datetime.date.fromisoformat(journal.parse_date(request.args.get("today")))
     except journal.Invalid:
@@ -116,7 +116,7 @@ def load_demo():
     if user_id is None:
         return _error("Couldn't make the demo account. Please try again.", 409)
     key = journal.derive_key(password, salt)
-    activity, tasks, dates = progress.demo_data(datetime.date.today())
+    activity, tasks, dates = progress.demo_data(config.local_today())
     page = journal.validate_entry({"mood": "good", "prompts": {
         "learned": "Demo entry", "hard": "", "proud": ""}, "text": "Made-up demo entry."})
     db.load_demo(user_id, activity, tasks, [(d, journal.encrypt(key, page)) for d in dates])

@@ -401,6 +401,14 @@
     </form>
     <p id="planner-msg" class="status-msg" role="status" hidden></p>
 
+    <!-- the next exam: days left (in the school's time zone, APP_TIMEZONE), study days left
+         (days off skipped) and a bar from "start revising from" to the exam day -->
+    <section class="card exam-card" aria-labelledby="exam-countdown-title">
+      <h2 id="exam-countdown-title" class="card-title"><span aria-hidden="true">🎓</span> <span id="exam-countdown-heading">Next exam</span></h2>
+      <div id="exam-countdown" class="exam-countdown"></div>
+      <p id="exam-countdown-msg" class="status-msg" role="status" hidden></p>
+    </section>
+
     <section id="plan-setup" class="card plan-setup" aria-labelledby="plan-setup-title" hidden>
       <h2 id="plan-setup-title" class="card-title"><span aria-hidden="true">👋</span> Let's set up your planner</h2>
       <p class="hint">Two quick steps, so your plan fits your real week.</p>
@@ -484,6 +492,55 @@
     <section class="card" aria-labelledby="week-title">
       <h2 id="week-title" class="card-title"><span aria-hidden="true">🗓</span> This week</h2>
       <div id="week-view" class="week"></div>
+    </section>
+
+    <section id="exam-card" class="card" aria-labelledby="exam-timetable-title">
+      <div class="card-head-row">
+        <h2 id="exam-timetable-title" class="card-title"><span aria-hidden="true">📅</span> <span id="exam-timetable-heading">My exam timetable</span></h2>
+        <button id="exam-add-btn" class="btn btn-secondary" type="button" aria-expanded="false" aria-controls="exam-add">Add exams</button>
+      </div>
+      <div id="exam-timetable" class="exam-timetable"></div>
+      <p id="exam-msg" class="status-msg" role="status" hidden></p>
+
+      <div id="exam-add" class="exam-add" hidden>
+        <form id="exam-form" class="planner-form" novalidate>
+          <h3 id="exam-form-title" class="form-title">Add an exam</h3>
+          <div class="form-grid">
+            <div><label for="ef-subject" id="ef-subject-label">Subject</label><input id="ef-subject" type="text" maxlength="40" placeholder="e.g. Chemistry" autocomplete="off"></div>
+            <div><label for="ef-paper" id="ef-paper-label">Paper or component (optional)</label><input id="ef-paper" type="text" maxlength="60" placeholder="e.g. 0620/22 Paper 2" autocomplete="off"></div>
+            <div><label for="ef-date" id="ef-date-label">Date</label><input id="ef-date" type="date"></div>
+            <div><label for="ef-time" id="ef-time-label">Start time (optional)</label><input id="ef-time" type="time"></div>
+            <div><label for="ef-duration" id="ef-duration-label">Duration in minutes (optional)</label><input id="ef-duration" type="number" min="10" max="600" step="5" inputmode="numeric"></div>
+            <div><label for="ef-place" id="ef-place-label">Place (optional)</label><input id="ef-place" type="text" maxlength="60" autocomplete="off"></div>
+            <div><label for="ef-revise" id="ef-revise-label">Start revising from (optional)</label><input id="ef-revise" type="date"></div>
+            <div class="span-2"><label for="ef-notes" id="ef-notes-label">Notes (optional)</label><textarea id="ef-notes" rows="2" maxlength="300"></textarea></div>
+          </div>
+          <p id="exam-form-msg" class="status-msg bad" role="alert" hidden></p>
+          <div class="row end">
+            <button id="ef-cancel" class="btn btn-secondary" type="button">Cancel</button>
+            <button id="ef-save" class="btn btn-primary" type="submit">Save exam</button>
+          </div>
+        </form>
+
+        <div class="schedule-ai">
+          <h3 id="exam-ai-title" class="form-title"><span aria-hidden="true">✨</span> Type, say or paste your exam timetable</h3>
+          <label for="exam-text" id="exam-text-label">One exam per line is easiest</label>
+          <div class="plan-input">
+            <textarea id="exam-text" rows="4" maxlength="3000" placeholder="0620/22 Chemistry Paper 2  Tue 12 May 2027  AM"></textarea>
+            <button id="exam-mic" class="btn mic-btn" type="button" aria-pressed="false" aria-label="Speak your exams" title="Speak your exams" hidden><span class="mic-icon" aria-hidden="true">🎤</span></button>
+          </div>
+          <div class="row end"><button id="exam-read" class="btn btn-secondary" type="button">Make a preview</button></div>
+          <div id="exam-preview" class="schedule-preview" hidden>
+            <p id="exam-preview-hint" class="hint">Check every exam and fix what's wrong. Nothing is saved until you press Add all.</p>
+            <ul id="exam-problems" class="problem-list"></ul>
+            <ol id="exam-rows" class="schedule-rows"></ol>
+            <div class="row end">
+              <button id="exam-cancel" class="btn btn-secondary" type="button">Cancel</button>
+              <button id="exam-add-all" class="btn btn-primary" type="button">Add all</button>
+            </div>
+          </div>
+        </div>
+      </div>
     </section>
 
     <section class="card" aria-labelledby="tasks-title">

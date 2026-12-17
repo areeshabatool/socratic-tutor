@@ -8,7 +8,6 @@ State lives in this process only (gunicorn runs one worker), is lost on restart,
 IP addresses (or lower-cased usernames) with timestamps only: never messages, answers, PINs
 or passwords.
 """
-import datetime
 import math
 import threading
 import time
@@ -24,7 +23,7 @@ def _now():
 
 
 def _today():
-    return datetime.date.today()
+    return config.local_today()
 
 
 class RateLimiter:

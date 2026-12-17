@@ -24,6 +24,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 import accounts
 import config
+import exams_api
 import journal_api
 import planner_api
 import progress_api
@@ -110,6 +111,7 @@ app.register_blueprint(accounts.bp)
 app.register_blueprint(planner_api.bp)  # timetable, tasks and the plan (logged-in students)
 app.register_blueprint(journal_api.bp)  # the private, encrypted journal (logged-in students)
 app.register_blueprint(progress_api.bp)  # daily, weekly and yearly progress (logged-in students)
+app.register_blueprint(exams_api.bp)  # exam dates, countdown and revision (logged-in students)
 
 _sessions = OrderedDict()
 _lock = threading.Lock()

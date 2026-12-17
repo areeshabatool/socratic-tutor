@@ -116,6 +116,18 @@ body {
   --ring-solved: #8A2F5E;
   --chart-bar: var(--accent);
   --chart-line: var(--accent-ink);
+
+  /* exam countdown (bar, days-left pill, timetable chips): the pastel accent normally, peach
+     at 14 days or less, coral at 3 days or less, grey once done. Dark text on all of them,
+     in both themes (the tests check every pair). */
+  --exam-pastel: var(--accent);
+  --on-exam-pastel: var(--on-accent);
+  --exam-peach: #FFD1B8;
+  --on-exam-peach: #7A3B1C;
+  --exam-coral: #F7A399;
+  --on-exam-coral: #5E1A12;
+  --exam-done: var(--surface-2);
+  --on-exam-done: var(--muted);
 }
 
 /* ================================================================ tokens: accents */
@@ -1565,3 +1577,47 @@ body[data-audience="junior"] .wiz-question { font-size: var(--fs-xl); }
 .goal-section, .demo-section { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s1); }
 .goal-row { display: flex; gap: var(--s1); align-items: center; }
 .goal-row input { width: 96px; }
+
+/* ================================================================ exams */
+.card-head-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1); }
+.exam-countdown { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s1); }
+[data-tone="pastel"] { --tone-bg: var(--exam-pastel); --tone-ink: var(--on-exam-pastel); }
+[data-tone="peach"] { --tone-bg: var(--exam-peach); --tone-ink: var(--on-exam-peach); }
+[data-tone="coral"] { --tone-bg: var(--exam-coral); --tone-ink: var(--on-exam-coral); }
+[data-tone="done"] { --tone-bg: var(--exam-done); --tone-ink: var(--on-exam-done); }
+.exam-next { display: flex; flex-direction: column; gap: var(--s-half); width: 100%; }
+.exam-subject { margin: 0; font-weight: 700; font-size: var(--fs-lg); }
+.exam-days {
+  margin: 0; align-self: flex-start; padding: var(--s-half) var(--s2); border-radius: var(--radius-pill);
+  font-size: 2rem; font-weight: 800; line-height: 1.2; font-variant-numeric: tabular-nums;
+  background: var(--tone-bg); color: var(--tone-ink);
+}
+.exam-when, .exam-since, .exam-study-days { margin: 0; color: var(--muted); }
+.exam-study-days { color: var(--text); font-weight: 700; }
+.exam-bar { width: 100%; height: 14px; border-radius: var(--radius-pill); background: var(--surface-2); border: 1px solid var(--border); overflow: hidden; }
+.exam-bar-fill { height: 100%; border-radius: inherit; background: var(--tone-bg); }
+.exam-stars { margin: 0; font-size: 1.4rem; letter-spacing: 2px; color: var(--warn); }
+.exam-stars .star { opacity: var(--star-off); }
+.exam-stars .star.on { opacity: 1; }
+.exam-actions { margin-top: var(--s-half); }
+.exam-clash { align-self: flex-start; }
+.exam-month { margin: var(--s2) 0 var(--s1); font-size: var(--fs-md); color: var(--muted); }
+.exam-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s1); }
+.exam-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1);
+  padding: var(--s1); border-radius: var(--radius-sm); background: var(--surface-2); border: 2px solid transparent;
+}
+.exam-row.clash { border-color: var(--bad); }
+.exam-row.past .exam-row-title, .exam-row.past .exam-row-meta { color: var(--muted); }
+.exam-row.past .exam-row-title { text-decoration: line-through; }
+.exam-row-main { display: flex; flex-direction: column; gap: 2px; flex: 1 1 220px; min-width: 0; }
+.exam-row-title { font-weight: 700; }
+.exam-row-meta { color: var(--muted); font-size: var(--fs-sm); }
+.exam-chip {
+  padding: 2px var(--s1); border-radius: var(--radius-pill); font-weight: 700; font-size: var(--fs-sm);
+  background: var(--tone-bg); color: var(--tone-ink); white-space: nowrap;
+}
+.exam-row-actions { display: flex; flex-wrap: wrap; gap: var(--s-half); }
+.revision-form { flex-basis: 100%; margin-top: var(--s1); border-top: 1px solid var(--border); padding-top: var(--s1); }
+.exam-add { margin-top: var(--s2); }
+body[data-audience="junior"] .exam-days { font-size: 2.3rem; }

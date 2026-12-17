@@ -24,7 +24,6 @@ The schema version is kept in PRAGMA user_version. To change the schema later, a
 entry to MIGRATIONS (never edit an old one): every database is brought up to date, one
 version at a time, each in its own transaction.
 """
-import datetime
 import json
 import os
 import sqlite3
@@ -131,23 +130,40 @@ MIGRATIONS = [
         )""",
         "CREATE INDEX events_user_date ON events (user_id, date)",
     ],
+    # version 6: exam dates (countdown on the Today page and the exam timetable)
+    [
+        """CREATE TABLE exams (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id     INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            subject     TEXT    NOT NULL CHECK (length(subject) BETWEEN 1 AND 40),
+            paper       TEXT    NOT NULL DEFAULT '' CHECK (length(paper) <= 60),
+            date        TEXT    NOT NULL CHECK (length(date) = 10),
+            start_time  TEXT    CHECK (start_time IS NULL OR length(start_time) = 5),
+            duration    INTEGER CHECK (duration IS NULL OR duration BETWEEN 10 AND 600),
+            place       TEXT    NOT NULL DEFAULT '' CHECK (length(place) <= 60),
+            notes       TEXT    NOT NULL DEFAULT '' CHECK (length(notes) <= 300),
+            revise_from TEXT    CHECK (revise_from IS NULL OR length(revise_from) = 10),
+            created_on  TEXT    NOT NULL CHECK (length(created_on) = 10)
+        )""",
+        "CREATE INDEX exams_user_date ON exams (user_id, date)",
+    ],
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 # every table with a user_id column (all deleted with the account)
 USER_TABLES = ("activity", "timetable", "tasks", "planner_settings", "journal",
-               "productive_hours", "events")
+               "productive_hours", "events", "exams")
 
 _migrated = set()
 _migrate_lock = threading.Lock()
 
 
 def today() -> str:
-    return datetime.date.today().isoformat()
+    return config.local_today().isoformat()
 
 
 def now_minute() -> str:
-    """The laptop's local time to the minute: "YYYY-MM-DDTHH:MM"."""
-    return datetime.datetime.now().strftime("%Y-%m-%dT%H:%M")
+    """The time in APP_TIMEZONE to the minute: "YYYY-MM-DDTHH:MM"."""
+    return config.local_now().strftime("%Y-%m-%dT%H:%M")
 
 
 def _open(path):
@@ -544,6 +560,69 @@ def add_planned(user_id, tasks, events, day, date, task_limit, event_limit, prun
         rows = [conn.execute("SELECT * FROM events WHERE id = ? AND user_id = ?",
                              (i, user_id)).fetchone() for i in event_ids]
     return saved_tasks, [_event(r) for r in rows]
+
+
+# ---------------------------------------------------------------- exams
+
+EXAM_FIELDS = ("subject", "paper", "date", "start_time", "duration", "place", "notes",
+               "revise_from")
+
+
+def _exam(row):
+    return {k: row[k] for k in ("id",) + EXAM_FIELDS + ("created_on",)}
+
+
+def exams_for(user_id):
+    with transaction() as conn:
+        rows = conn.execute("SELECT * FROM exams WHERE user_id = ? ORDER BY date, "
+                            "COALESCE(start_time, '99:99'), id", (user_id,)).fetchall()
+    return [_exam(r) for r in rows]
+
+
+def exam_for(user_id, exam_id):
+    with transaction() as conn:
+        row = conn.execute("SELECT * FROM exams WHERE id = ? AND user_id = ?",
+                           (exam_id, user_id)).fetchone()
+    return _exam(row) if row else None
+
+
+def add_exams(user_id, exams, limit):
+    """Save every exam, or NONE of them (TooMany if the limit would be passed)."""
+    with transaction() as conn:
+        count = conn.execute("SELECT COUNT(*) FROM exams WHERE user_id = ?",
+                             (user_id,)).fetchone()[0]
+        if count + len(exams) > limit:
+            raise TooMany()
+        ids = [conn.execute(
+            f"INSERT INTO exams (user_id, {', '.join(EXAM_FIELDS)}, created_on) "
+            f"VALUES (?, {', '.join('?' * len(EXAM_FIELDS))}, ?)",
+            (user_id, *(e[k] for k in EXAM_FIELDS), today())).lastrowid for e in exams]
+    return [exam_for(user_id, i) for i in ids]
+
+
+def update_exam(user_id, exam_id, e):
+    with transaction() as conn:
+        conn.execute(f"UPDATE exams SET {', '.join(k + ' = ?' for k in EXAM_FIELDS)} "
+                     "WHERE id = ? AND user_id = ?",
+                     (*(e[k] for k in EXAM_FIELDS), exam_id, user_id))
+    return exam_for(user_id, exam_id)
+
+
+def delete_exam(user_id, exam_id) -> bool:
+    with transaction() as conn:
+        return conn.execute("DELETE FROM exams WHERE id = ? AND user_id = ?",
+                            (exam_id, user_id)).rowcount > 0
+
+
+def add_tasks(user_id, tasks, limit):
+    """Save every task, or none (TooMany): "Plan revision" may make several parts."""
+    with transaction() as conn:
+        count = conn.execute("SELECT COUNT(*) FROM tasks WHERE user_id = ?",
+                             (user_id,)).fetchone()[0]
+        if count + len(tasks) > limit:
+            raise TooMany()
+        ids = [_insert_task(conn, user_id, t) for t in tasks]
+    return [task_for(user_id, i) for i in ids]
 
 
 # ---------------------------------------------------------------- progress

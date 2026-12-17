@@ -25,7 +25,9 @@ import logging
 from flask import Blueprint, jsonify, request
 
 import accounts
+import config
 import db
+import exams
 import planner
 import quota
 import tutor_ai
@@ -68,8 +70,9 @@ def _prefs(user):
 
 
 def _server_today():
-    """The server's date: relative dates ("tomorrow") are worked out from it."""
-    return datetime.date.today()
+    """Today in APP_TIMEZONE (never the server's own date, which is often UTC): relative
+    dates ("tomorrow", "next Friday") are worked out from it."""
+    return config.local_today()
 
 
 def _events(user, today):
@@ -224,7 +227,7 @@ def add_task():
     if err:
         return err
     try:
-        task = planner.validate_task(accounts._body(), datetime.date.today())
+        task = planner.validate_task(accounts._body(), _server_today())
         saved = db.add_task(user["id"], task, planner.MAX_TASKS)
     except planner.Invalid as exc:
         return _invalid(exc)
@@ -247,7 +250,7 @@ def task(task_id):
         db.delete_task(user["id"], task_id)
         return jsonify({"deleted": True})
     try:
-        clean = planner.validate_task(accounts._body(), datetime.date.today(), current)
+        clean = planner.validate_task(accounts._body(), _server_today(), current)
     except planner.Invalid as exc:
         return _invalid(exc)
     return jsonify({"task": db.update_task(user["id"], task_id, clean)})
@@ -275,16 +278,17 @@ def plan():
 
 
 def _now_arg():
-    """The browser's local time (?now=YYYY-MM-DDTHH:MM), else the server's clock."""
+    """The browser's local time (?now=YYYY-MM-DDTHH:MM), else the time in APP_TIMEZONE."""
     raw = request.args.get("now")
-    return planner.parse_now(raw) if raw else datetime.datetime.now()
+    return planner.parse_now(raw) if raw else config.local_now()
 
 
 @bp.get("/api/today")
 def today():
     """Everything the Today screen shows, in one response:
     {now, timetable, settings, defaults, plan: {sessions, tasks}, due_soon, at_risk, overdue,
-    week, tasks, problems}. The timetable and the task list come straight from the database;
+    week, tasks, exams, problems} (exams = exams.overview(): the countdown and the exam
+    timetable, counted in APP_TIMEZONE). The timetable and the task list come straight from the database;
     if working out the plan fails, only the plan parts are null (named in problems) and the
     rest still arrives, so one broken part never blanks the whole page."""
     user, err = _user()
@@ -302,14 +306,20 @@ def today():
            "timetable": blocks, "settings": settings,
            "defaults": planner.default_settings(user["audience"]),
            "plan": None, "due_soon": None, "at_risk": None, "overdue": None, "week": None,
-           "tasks": tasks, "problems": []}
+           "tasks": tasks, "exams": None, "problems": []}
+    try:
+        out["exams"] = exams.overview(db.exams_for(user["id"]), config.local_today(),
+                                      planner.days_off(settings))
+    except Exception as exc:  # noqa: BLE001: the rest of the page still arrives
+        log.error("today: the exams could not be shown (%s)", type(exc).__name__)
+        out["problems"].append("exams")
     try:
         result = planner.plan_schedule(tasks, blocks, settings, now, _prefs(user), events)
         out["week"] = planner.week_view(result, blocks, now.date(), events=events)
     except Exception as exc:  # noqa: BLE001: report it, still send the other parts
         # only the exception type: task titles and notes are never logged
         log.error("today: the plan could not be made (%s)", type(exc).__name__)
-        out["problems"] = ["plan"]
+        out["problems"].append("plan")
         return jsonify(out)
     out["now"] = result["now"]
     out["plan"] = {"sessions": result["sessions"], "tasks": result["tasks"]}

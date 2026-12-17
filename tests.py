@@ -46,7 +46,7 @@ TEXT_LEAKS = ["MITOCHONDRIA", "m i t o c h o n d r i a", "airdnohcotim"]
 # Settings a developer's shell may set (a local .env is only read by `python app.py`).
 VOICE = {"X-Tutor-Client": "1"}  # the voice upload's basic CSRF header
 CLOUD_ENV = ("LLM_PROVIDER", "GROQ_API_KEY", "GROQ_MODEL", "STT_PROVIDER", "SECRET_KEY",
-             "AI_DAILY_LIMIT", "WHISPER_MODEL")
+             "AI_DAILY_LIMIT", "WHISPER_MODEL", "APP_TIMEZONE")
 
 
 class TutorTestCase(unittest.TestCase):
@@ -1642,7 +1642,10 @@ class ThemeTests(TutorTestCase):
              # progress charts: text on the heatmap shades (month chips), rings and lines on cards
              ("text", "heat-0"), ("text", "heat-1"), ("text", "heat-2"), ("text", "heat-3"),
              ("text", "heat-4"), ("ring-focus", "surface"), ("ring-tasks", "surface"),
-             ("ring-solved", "surface"), ("chart-line", "surface"), ("on-accent", "chart-bar")]
+             ("ring-solved", "surface"), ("chart-line", "surface"), ("on-accent", "chart-bar"),
+             # exam countdown: the days-left pill and chips in each bar colour, and the stars
+             ("on-exam-pastel", "exam-pastel"), ("on-exam-peach", "exam-peach"),
+             ("on-exam-coral", "exam-coral"), ("on-exam-done", "exam-done"), ("warn", "surface")]
     ACCENT_COLOURS = {"lavender": ("#B8A9E8", "#3B2F63"), "mint": ("#A8E6CF", "#0F5A43"),
                       "peach": ("#FFD1B8", "#7A3B1C"), "sky": ("#A7D8F5", "#0C447C")}
 
@@ -3500,7 +3503,7 @@ class AccountTests(AccountTestCase):
         self.assertEqual({r[0] for r in self.rows(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")},
             {"users", "activity", "timetable", "tasks", "planner_settings", "journal",
-             "productive_hours", "events"})
+             "productive_hours", "events", "exams"})
 
     def test_version_1_database_upgrades_to_the_planner_schema(self):
         """A database made before the planner (version 1) keeps its rows and gains the tables."""
@@ -4000,7 +4003,7 @@ class ScheduleParsingTests(unittest.TestCase):
 class PlannerApiTestCase(AccountTestCase):
     def setUp(self):
         super().setUp()
-        self.today = _dt.date.today()
+        self.today = config.local_today()
 
     def day(self, offset):
         return (self.today + _dt.timedelta(days=offset)).isoformat()
@@ -4382,7 +4385,7 @@ class TodayApiTests(PlannerApiTestCase):
     on a single worker, where parallel requests only queue)."""
 
     KEYS = {"now", "timetable", "settings", "defaults", "plan", "due_soon", "at_risk",
-            "overdue", "week", "tasks", "problems"}
+            "overdue", "week", "tasks", "exams", "problems"}
 
     def today_data(self, now=None, client=None):
         now = now or f"{self.today.isoformat()}T00:00"
@@ -4713,7 +4716,7 @@ class JournalApiTests(AccountTestCase):
     def setUp(self):
         super().setUp()
         self.today = db.today()
-        self.yesterday = (_dt.date.today() - _dt.timedelta(days=1)).isoformat()
+        self.yesterday = (config.local_today() - _dt.timedelta(days=1)).isoformat()
 
     def write(self, body=None, date=None, client=None):
         return (client or self.client).put(f"/api/journal/{date or self.today}",
@@ -4761,8 +4764,8 @@ class JournalApiTests(AccountTestCase):
 
     def test_bad_input(self):
         self.signup()
-        far = (_dt.date.today() - _dt.timedelta(days=5)).isoformat()
-        future = (_dt.date.today() + _dt.timedelta(days=3)).isoformat()
+        far = (config.local_today() - _dt.timedelta(days=5)).isoformat()
+        future = (config.local_today() + _dt.timedelta(days=3)).isoformat()
         for date, body, status in ((self.today, {"mood": "furious"}, 400),
                                    (self.today, {"text": "w " * 1001}, 400),
                                    (self.today, {"prompts": {"proud": "p" * 301}}, 400),
@@ -6833,3 +6836,410 @@ class PlannerTwoFrontendTests(TutorTestCase):
         sw = res.get_data(as_text=True)
         res.close()
         self.assertNotIn('var CACHE_VERSION = "v8";', sw)
+
+
+# ---------------------------------------------------------------- time zone (APP_TIMEZONE)
+
+import exams  # noqa: E402
+
+# 00:30 on Saturday 19 December 2026 in Pakistan (UTC+5) is still Friday 18 December in UTC.
+PK_JUST_AFTER_MIDNIGHT = _dt.datetime(2026, 12, 18, 19, 30, tzinfo=_dt.timezone.utc)
+PK_TODAY = _dt.date(2026, 12, 19)
+UTC_TODAY = _dt.date(2026, 12, 18)
+
+
+class TimezoneTests(TutorTestCase):
+    def test_default_is_karachi_and_read_at_call_time(self):
+        os.environ.pop("APP_TIMEZONE", None)
+        self.assertEqual(config.app_timezone_name(), "Asia/Karachi")
+        with mock.patch("config.utc_now", return_value=PK_JUST_AFTER_MIDNIGHT):
+            self.assertEqual(config.local_today(), PK_TODAY)
+            self.assertEqual(config.local_now(), _dt.datetime(2026, 12, 19, 0, 30))
+            os.environ["APP_TIMEZONE"] = "UTC"
+            self.assertEqual(config.local_today(), UTC_TODAY)
+
+    def test_unknown_zone_falls_back_to_karachi(self):
+        os.environ["APP_TIMEZONE"] = "Mars/Olympus_Mons"
+        with mock.patch("config.utc_now", return_value=PK_JUST_AFTER_MIDNIGHT), \
+                self.assertLogs("config", level="WARNING"):
+            self.assertEqual(config.local_today(), PK_TODAY)
+
+    def test_the_servers_own_date_is_never_used(self):
+        for name in ("db.py", "planner_api.py", "progress_api.py", "journal_api.py", "quota.py",
+                     "exams_api.py", "accounts.py", "app.py"):
+            with self.subTest(file=name):
+                text = (ROOT / name).read_text(encoding="utf-8")
+                self.assertNotIn("date.today()", text)
+                self.assertNotIn("datetime.now()", text)
+        self.assertIn("tzdata", (ROOT / "requirements.txt").read_text(encoding="utf-8"))
+        self.assertRegex((ROOT / ".env.example").read_text(encoding="utf-8"),
+                         r"(?m)^APP_TIMEZONE=$")
+
+
+class ExamLogicTests(unittest.TestCase):
+    TODAY = _dt.date(2027, 1, 4)  # a Monday
+
+    def exam(self, **kw):
+        body = {"subject": "Chemistry", "paper": "Paper 2", "date": "2027-01-11"}
+        body.update(kw)
+        return exams.validate_exam(body, self.TODAY)
+
+    def test_validation(self):
+        e = self.exam(start_time="9:00", duration=90, place=" Main  hall ", revise_from="2027-01-01")
+        self.assertEqual(e, {"subject": "Chemistry", "paper": "Paper 2", "date": "2027-01-11",
+                             "start_time": "09:00", "duration": 90, "place": "Main hall",
+                             "notes": "", "revise_from": "2027-01-01"})
+        self.assertEqual(self.exam(start_time="", duration=None)["start_time"], None)
+        two_years = (self.TODAY + _dt.timedelta(days=730)).isoformat()
+        self.assertEqual(self.exam(date=two_years)["date"], two_years)
+        for bad in ({"subject": ""}, {"subject": "x" * 41}, {"date": "2027-02-30"},
+                    {"date": "12 May 2027"}, {"date": None},
+                    {"date": (self.TODAY + _dt.timedelta(days=731)).isoformat()},
+                    {"date": "2025-01-01"}, {"start_time": "25:00"}, {"duration": 5},
+                    {"duration": 601}, {"duration": True}, {"duration": "90"},
+                    {"revise_from": "2027-01-12"}, {"revise_from": "2027-13-01"},
+                    {"paper": "p" * 61}, {"notes": "n" * 301}):
+            with self.subTest(bad=bad), self.assertRaises(planner.Invalid):
+                self.exam(**bad)
+        with self.assertRaises(planner.Invalid):
+            exams.validate_exam("Chemistry", self.TODAY)
+        # a partial update keeps the rest
+        changed = exams.validate_exam({"place": "Room 4"}, self.TODAY, current=self.exam())
+        self.assertEqual((changed["subject"], changed["place"]), ("Chemistry", "Room 4"))
+
+    def test_bar_colour_thresholds(self):
+        for days, tone in ((60, "pastel"), (15, "pastel"), (14, "peach"), (4, "peach"),
+                           (3, "coral"), (1, "coral"), (0, "coral"), (-1, "done")):
+            with self.subTest(days=days):
+                self.assertEqual(exams.bar_tone(days), tone)
+                exam = dict(self.exam(), date=(self.TODAY + _dt.timedelta(days=days)).isoformat(),
+                            created_on="2026-12-01")
+                self.assertEqual(exams.countdown(exam, self.TODAY)["tone"], tone)
+
+    def test_study_days_left_skip_days_off(self):
+        monday_next = _dt.date(2027, 1, 11)
+        self.assertEqual(exams.study_days_left(monday_next, self.TODAY), 7)
+        self.assertEqual(exams.study_days_left(monday_next, self.TODAY, [5, 6]), 5)  # no weekend
+        self.assertEqual(exams.study_days_left(monday_next, self.TODAY, range(7)), 0)
+        self.assertEqual(exams.study_days_left(self.TODAY, self.TODAY), 0)  # the exam is today
+        c = exams.countdown(dict(self.exam(), created_on="2027-01-01"), self.TODAY, [6])
+        self.assertEqual((c["days_left"], c["study_days_left"]), (7, 6))
+
+    def test_progress_from_start_revising_or_the_day_it_was_added(self):
+        e = dict(self.exam(revise_from="2026-12-28"), created_on="2027-01-03")
+        c = exams.countdown(e, self.TODAY)  # 7 of 14 days gone
+        self.assertEqual((c["progress"], c["start"]), (50, "2026-12-28"))
+        e = dict(self.exam(), created_on="2027-01-04")
+        self.assertEqual(exams.countdown(e, self.TODAY)["progress"], 0)
+        e = dict(self.exam(date="2027-01-04"), created_on="2027-01-01")
+        self.assertEqual(exams.countdown(e, self.TODAY)["progress"], 100)
+        past = exams.countdown(dict(self.exam(date="2027-01-01"), created_on="2026-12-01"),
+                               self.TODAY)
+        self.assertEqual((past["past"], past["tone"], past["days_left"]), (True, "done", -3))
+
+    def test_clash_detection(self):
+        def e(i, date, start, duration=None):
+            return {"id": i, "date": date, "start_time": start, "duration": duration}
+        found = exams.clashes([e(1, "2027-05-12", "09:00", 90), e(2, "2027-05-12", "10:00", 60),
+                               e(3, "2027-05-12", "10:30", 60),  # starts when 1 ends
+                               e(4, "2027-05-13", "09:00", 90), e(5, "2027-05-12", None),
+                               e(6, "2027-05-13", "09:00")])  # no duration: an hour
+        self.assertEqual(found, {1: [2], 2: [1, 3], 3: [2], 4: [6], 6: [4]})
+        self.assertEqual(exams.clashes([e(1, "2027-05-12", "09:00"), e(2, "2027-05-12", "14:00")]),
+                         {})
+
+    def test_overview_next_exam_in_date_order(self):
+        rows = [dict(self.exam(date=d, start_time=t), id=i, created_on="2027-01-01")
+                for i, (d, t) in enumerate((("2027-02-01", None), ("2027-01-02", "09:00"),
+                                            ("2027-01-04", "14:00"), ("2027-01-04", "09:00")), 1)]
+        view = exams.overview(rows, self.TODAY, [6])
+        self.assertEqual([e["id"] for e in view["exams"]], [2, 4, 3, 1])
+        self.assertEqual(view["next"]["id"], 4)  # today's exam still counts
+        self.assertEqual(view["next"]["countdown"]["days_left"], 0)
+        self.assertEqual([e["month"] for e in view["exams"]],
+                         ["2027-01", "2027-01", "2027-01", "2027-02"])
+        self.assertTrue(view["exams"][0]["countdown"]["past"])
+        self.assertIsNone(exams.overview([], self.TODAY)["next"])
+
+    def test_revision_task_is_due_the_day_before_the_exam(self):
+        e = self.exam()
+        [task] = exams.revision_tasks(e, 6, "hard", self.TODAY)
+        self.assertEqual((task["due_date"], task["estimated_minutes"], task["priority"],
+                          task["difficulty"], task["subject"], task["status"]),
+                         ("2027-01-10", 360, "high", "hard", "Chemistry", "todo"))
+        self.assertEqual(task["title"], "Revise Chemistry Paper 2")
+        parts = exams.revision_tasks(e, 25, "medium", self.TODAY)  # more than one task holds
+        self.assertEqual(len(parts), 3)
+        self.assertEqual(sum(t["estimated_minutes"] for t in parts), 1500)
+        self.assertTrue(all(t["due_date"] == "2027-01-10" and t["estimated_minutes"] <= 600
+                            for t in parts))
+        self.assertEqual(parts[2]["title"], "Revise Chemistry Paper 2 (part 3 of 3)")
+        tomorrow = self.exam(date="2027-01-05")
+        self.assertEqual(exams.revision_tasks(tomorrow, 1, "light", self.TODAY)[0]["due_date"],
+                         "2027-01-04")
+        for bad in ((self.exam(date="2027-01-04"), 2, "hard"), (e, 0, "hard"), (e, 61, "hard"),
+                    (e, 2.5, "hard"), (e, 2, "epic")):
+            with self.subTest(bad=bad[1:]), self.assertRaises(planner.Invalid):
+                exams.revision_tasks(*bad, self.TODAY)
+
+    def test_revision_is_spread_over_productive_hours(self):
+        [task] = exams.revision_tasks(self.exam(), 3, "hard", self.TODAY)
+        task = dict(task, id=1, spent_minutes=0)
+        settings = planner.default_settings("senior")
+        slots = [[{"start": "17:00", "end": "19:00"}] for _ in range(7)]
+        plan = planner.plan_schedule([task], [], settings, _dt.datetime(2027, 1, 4, 8, 0),
+                                     {"slots": slots, "hard_first": True, "today": None})
+        self.assertEqual(sum(s["minutes"] for s in plan["sessions"]), 180)
+        self.assertTrue(all(s["date"] <= "2027-01-10" for s in plan["sessions"]))
+        self.assertTrue(all(s["productive"] for s in plan["sessions"]))
+
+    def test_reading_a_pasted_timetable(self):
+        self.assertEqual(exams.resolve_exam_date("Tue 11 May 2027", self.TODAY),
+                         (_dt.date(2027, 5, 11), None))
+        day, problem = exams.resolve_exam_date("Tue 12 May 2027", self.TODAY)
+        self.assertEqual(day, _dt.date(2027, 5, 12))
+        self.assertIn("Wednesday", problem)
+        for words, expected in (("12/5/2027", "2027-05-12"), ("12th May 2027", "2027-05-12"),
+                                ("May 12, 2027", "2027-05-12"), ("2027-05-12", "2027-05-12"),
+                                ("tomorrow", "2027-01-05"), ("next Friday", "2027-01-15"),
+                                ("Friday", "2027-01-08")):
+            with self.subTest(words=words):
+                self.assertEqual(exams.resolve_exam_date(words, self.TODAY)[0].isoformat(),
+                                 expected)
+        self.assertEqual(exams.resolve_exam_date("soon", self.TODAY), (None, None))
+        self.assertEqual(exams.exam_time("AM")[0], "09:00")
+        self.assertIsNotNone(exams.exam_time("AM")[1])  # the student is asked to check it
+        self.assertEqual(exams.exam_time("1:30 pm"), ("13:30", None))
+        self.assertEqual(exams.exam_duration("1h 15m"), 75)
+        found, problems = exams.exams_from_model({"exams": [
+            {"subject": "Chemistry", "paper": "0620/22 Paper 2", "date": "Tue 11 May 2027",
+             "time": "AM", "duration": "45 minutes", "place": "", "notes": ""},
+            {"subject": "Physics", "date": "someday"},
+            {"subject": "\u0631\u06cc\u0627\u0636\u06cc", "date": "tomorrow"},
+            {"subject": "Maths", "date": "12 May 2030"},  # more than 2 years ahead
+            "junk"]}, self.TODAY)
+        self.assertEqual(found, [{"subject": "Chemistry", "paper": "0620/22 Paper 2",
+                                  "date": "2027-05-11", "start_time": "09:00", "duration": 45,
+                                  "place": "", "notes": "", "revise_from": None}])
+        self.assertEqual(len(problems), 5)
+        with self.assertRaises(planner.Invalid):
+            exams.exams_from_model({"tasks": []}, self.TODAY)
+
+
+class ExamApiTests(PlannerApiTestCase):
+    def exam_body(self, **kw):
+        body = {"subject": "Chemistry", "paper": "Paper 2", "date": self.day(23)}
+        body.update(kw)
+        return body
+
+    def add_exam(self, client=None, **kw):
+        res = (client or self.client).post("/api/exams", json=self.exam_body(**kw))
+        self.assertEqual(res.status_code, 201, res.get_data(as_text=True))
+        return res.get_json()["exam"]
+
+    def test_guests_get_401_and_nothing_is_saved(self):
+        for method, path, body in (("GET", "/api/exams", None), ("POST", "/api/exams", {}),
+                                   ("PUT", "/api/exams/1", {}), ("DELETE", "/api/exams/1", {}),
+                                   ("POST", "/api/exams/parse", {"text": "x"}),
+                                   ("POST", "/api/exams/confirm", {"confirmed": True}),
+                                   ("POST", "/api/exams/1/revision", {"hours": 2})):
+            with self.subTest(method=method, path=path):
+                self.assertEqual(self.client.open(path, method=method, json=body).status_code,
+                                 401)
+        self.assertFalse(pathlib.Path(config.database_path()).exists())
+
+    def test_add_list_edit_delete(self):
+        self.signup()
+        exam = self.add_exam(start_time="09:00", duration=90, place="Hall", notes="Calculator")
+        self.assertEqual(exam["created_on"], config.local_today().isoformat())
+        data = self.client.get("/api/exams").get_json()
+        self.assertEqual(data["next"]["id"], exam["id"])
+        self.assertEqual(data["next"]["countdown"]["days_left"], 23)
+        res = self.client.put(f"/api/exams/{exam['id']}", json={"place": "Room 4"})
+        self.assertEqual(res.get_json()["exam"]["place"], "Room 4")
+        self.assertEqual(res.get_json()["exam"]["subject"], "Chemistry")
+        self.assertEqual(self.client.put(f"/api/exams/{exam['id']}",
+                                         json={"date": self.day(800)}).status_code, 400)
+        self.assertEqual(self.client.post("/api/exams", json=self.exam_body(date="2027-02-30"))
+                         .status_code, 400)
+        self.assertEqual(self.client.post("/api/exams", json=self.exam_body(subject=""))
+                         .status_code, 400)
+        self.assertEqual(self.client.delete(f"/api/exams/{exam['id']}", json={}).get_json(),
+                         {"deleted": True})
+        self.assertEqual(self.client.get(f"/api/exams/{exam['id']}").status_code, 404)
+        self.assertEqual(self.count("exams"), 0)
+
+    def test_days_left_in_pakistan_just_after_midnight(self):
+        self.signup()
+        with mock.patch("config.utc_now", return_value=PK_JUST_AFTER_MIDNIGHT):
+            for offset, days in ((0, 0), (1, 1), (2, 2)):
+                self.add_exam(subject=f"Exam {offset}", date=(PK_TODAY + _dt.timedelta(
+                    days=offset)).isoformat())
+            data = self.client.get("/api/exams").get_json()
+            today = self.today_data()["exams"]
+        self.assertEqual(data["today"], "2026-12-19")  # UTC still says the 18th
+        self.assertEqual([e["countdown"]["days_left"] for e in data["exams"]], [0, 1, 2])
+        self.assertEqual(data["next"]["subject"], "Exam 0")
+        self.assertEqual(today["next"]["countdown"]["days_left"], 0)
+
+    def today_data(self):
+        res = self.client.get("/api/today")
+        self.assertEqual(res.status_code, 200)
+        return res.get_json()
+
+    def test_today_screen_has_the_countdown_and_study_days(self):
+        self.signup()
+        res = self.client.put("/api/timetable/settings", json={"windows": [
+            {"start": "16:00", "end": "21:00"}] * 5 + [None, None]})
+        self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
+        exam = self.add_exam(date=self.day(14))
+        d = self.today_data()
+        self.assertEqual(d["exams"]["next"]["id"], exam["id"])
+        c = d["exams"]["next"]["countdown"]
+        self.assertEqual((c["days_left"], c["tone"]), (14, "peach"))
+        expected = exams.study_days_left(self.today + _dt.timedelta(days=14), self.today, [5, 6])
+        self.assertEqual(c["study_days_left"], expected)
+        with mock.patch("exams.overview", side_effect=ValueError("Zanzibar")), \
+                self.assertLogs("planner_api", level="ERROR") as logs:
+            d = self.today_data()
+        self.assertIsNone(d["exams"])
+        self.assertEqual(d["problems"], ["exams"])
+        self.assertIsNotNone(d["week"])  # the rest still arrives
+        self.assertNotIn("Zanzibar", "\n".join(logs.output))
+
+    def test_parse_is_a_preview_and_nothing_is_saved_without_confirmation(self):
+        self.signup()
+        res = self.client.post("/api/exams/parse", json={"text": "0620/22 Chemistry Paper 2  "
+                                                                 "Tue 12 May 2027  AM"})
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertEqual(set(data), {"today", "exams", "problems", "saved"})
+        self.assertIs(data["saved"], False)
+        self.assertEqual([e["subject"] for e in data["exams"]], ["Chemistry", "Maths", "Physics"])
+        self.assertEqual(data["exams"][0]["date"], self.day(23))
+        self.assertEqual(self.count("exams"), 0)
+        for body in ({"exams": data["exams"]}, {"confirmed": "yes", "exams": data["exams"]},
+                     {"confirmed": True, "exams": []}):
+            with self.subTest(body=list(body)):
+                self.assertEqual(self.client.post("/api/exams/confirm", json=body).status_code,
+                                 400)
+        self.assertEqual(self.count("exams"), 0)
+        # one bad exam: none of them is saved
+        broken = data["exams"] + [{"subject": "Art", "date": "2027-02-30"}]
+        self.assertEqual(self.client.post("/api/exams/confirm", json={
+            "confirmed": True, "exams": broken}).status_code, 400)
+        self.assertEqual(self.count("exams"), 0)
+        res = self.client.post("/api/exams/confirm", json={"confirmed": True,
+                                                           "exams": data["exams"]})
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(self.count("exams"), 3)
+        view = self.client.get("/api/exams").get_json()
+        self.assertEqual(view["clash_count"], 2)  # Maths 9:00-10:30 and Physics at 10:00
+        clashing = {e["subject"] for e in view["exams"] if e["clashes_with"]}
+        self.assertEqual(clashing, {"Maths", "Physics"})
+
+    def test_parse_relative_dates_in_pakistan_just_after_midnight(self):
+        self.signup()
+        reply = json.dumps({"exams": [{"subject": "Urdu", "paper": "", "date": "tomorrow",
+                                       "time": "", "duration": "", "place": "", "notes": ""}]})
+        with mock.patch("config.utc_now", return_value=PK_JUST_AFTER_MIDNIGHT), \
+                mock.patch("tutor_ai.call_model", return_value=reply) as cm:
+            data = self.client.post("/api/exams/parse", json={"text": "Urdu kal"}).get_json()
+        self.assertEqual(cm.call_args.kwargs["fmt"], tutor_ai.EXAM_SCHEMA)
+        system = cm.call_args.args[0][0]["content"]
+        self.assertIn("NEVER work out or change a date", system)
+        self.assertNotIn("2026", system)
+        self.assertEqual(data["exams"][0]["date"], "2026-12-20")
+
+    def test_unreadable_answer_retried_once_then_502(self):
+        self.signup()
+        with mock.patch("tutor_ai.call_model", return_value="not json") as cm:
+            res = self.client.post("/api/exams/parse", json={"text": "Chemistry Monday"})
+        self.assertEqual(res.status_code, 502)
+        self.assertEqual(cm.call_count, 2)
+        self.assertEqual(self.client.post("/api/exams/parse", json={"text": "x" * 3001})
+                         .status_code, 400)
+
+    def test_plan_revision_makes_a_task_due_the_day_before(self):
+        self.signup()
+        exam = self.add_exam(date=self.day(10))
+        res = self.client.post(f"/api/exams/{exam['id']}/revision",
+                               json={"hours": 4, "difficulty": "hard"})
+        self.assertEqual(res.status_code, 201, res.get_data(as_text=True))
+        [task] = res.get_json()["tasks"]
+        self.assertEqual((task["due_date"], task["estimated_minutes"], task["difficulty"],
+                          task["priority"]), (self.day(9), 240, "hard", "high"))
+        plan = self.plan()
+        planned = [s for s in plan["sessions"] if s["task_id"] == task["id"]]
+        self.assertEqual(sum(s["minutes"] for s in planned), 240)
+        self.assertTrue(all(s["date"] <= self.day(9) for s in planned))
+        today_exam = self.add_exam(date=self.day(0))
+        self.assertEqual(self.client.post(f"/api/exams/{today_exam['id']}/revision",
+                                          json={"hours": 2}).status_code, 400)
+        self.assertEqual(self.client.post(f"/api/exams/{exam['id']}/revision",
+                                          json={"hours": 0}).status_code, 400)
+        self.assertEqual(self.count("tasks"), 1)
+
+    def test_user_isolation(self):
+        self.signup()
+        mine = self.add_exam(subject="Secret Zebra Studies")
+        bob = app.app.test_client()
+        self.signup("bob_2", client=bob)
+        self.assertEqual(bob.get("/api/exams").get_json()["exams"], [])
+        for method, path, body in (("GET", f"/api/exams/{mine['id']}", None),
+                                   ("PUT", f"/api/exams/{mine['id']}", {"place": "x"}),
+                                   ("DELETE", f"/api/exams/{mine['id']}", {}),
+                                   ("POST", f"/api/exams/{mine['id']}/revision", {"hours": 2})):
+            with self.subTest(method=method):
+                self.assertEqual(bob.open(path, method=method, json=body).status_code, 404)
+        self.assertNotIn("Zebra", bob.get("/api/today").get_data(as_text=True))
+        self.assertNotIn("Zebra", bob.get("/api/account/export").get_data(as_text=True))
+        export = self.client.get("/api/account/export").get_json()
+        self.assertEqual([e["subject"] for e in export["exams"]], ["Secret Zebra Studies"])
+        self.assertEqual(self.client.get(f"/api/exams/{mine['id']}").status_code, 200)
+        self.assertEqual(self.count("tasks"), 0)
+        # deleting the account deletes the exams too
+        self.client.delete("/api/account", json={"password": PASSWORD})
+        self.assertEqual(self.count("exams"), 0)
+
+
+class PlannerTimezoneTests(PlannerApiTestCase):
+    def test_tomorrow_in_pakistan_just_after_midnight(self):
+        """MOCK_PLAN says "tomorrow" and "today": worked out from Pakistan's date, not UTC's."""
+        self.signup()
+        with mock.patch("config.utc_now", return_value=PK_JUST_AFTER_MIDNIGHT):
+            data = self.client.post("/api/planner/parse", json={"text": "maths tomorrow"}).get_json()
+            res = self.client.post("/api/tasks", json=self.task_body(due_date="2027-12-19"))
+        self.assertEqual(data["today"], "2026-12-19")
+        self.assertEqual(data["tasks"][0]["due_date"], "2026-12-20")
+        self.assertEqual(data["events"][0]["date"], "2026-12-19")
+        self.assertEqual(res.status_code, 201)  # a year from Pakistan's today, not UTC's
+
+    def test_progress_and_streaks_count_pakistans_day(self):
+        self.signup()
+        with mock.patch("config.utc_now", return_value=PK_JUST_AFTER_MIDNIGHT):
+            self.client.post("/api/activity/focus", json={"minutes": 25})
+            data = self.client.get("/api/progress?range=day").get_json()
+        self.assertEqual(data["today"], "2026-12-19")
+        self.assertEqual(self.rows("SELECT date FROM activity"), [("2026-12-19",)])
+        self.assertEqual(data["streak"]["current"], 1)
+
+
+class ExamFrontendTests(TutorTestCase):
+    def test_exam_ui_is_built_safely(self):
+        page = self.frontend()
+        for needle in ('id="exam-countdown"', 'id="exam-timetable"', 'id="exam-mic"',
+                       'id="exam-text"', 'id="exam-preview"', 'id="exam-add-all"',
+                       '{ id: "exam-countdown"', '{ id: "exam-timetable"', "/api/exams/confirm",
+                       "/revision", "Today, good luck! 🍀", "Tomorrow!", " days left",
+                       "Add your exam dates", "Done ✓", 'exam: { btn: "exam-mic"'):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, page)
+        self.assertNotIn("innerHTML", page)
+        js = (ROOT / "static" / "js" / "app.js").read_text(encoding="utf-8")
+        words = js[js.index("var EXAM_WORDS"):js.index("function examLanguage")]
+        self.assertIn("urJ:", words)
+        self.assertIn("enJ:", words)
+        self.assertFalse(any("\u0600" <= ch <= "\u06ff" for ch in words))  # no Urdu script
+        sw = (ROOT / "static" / "sw.js").read_text(encoding="utf-8")
+        self.assertNotIn('var CACHE_VERSION = "v9";', sw)
