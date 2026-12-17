@@ -516,19 +516,29 @@ AUDIO_TOO_LARGE = f"The recording must be at most {speech.MAX_AUDIO_BYTES // (10
 
 @app.post("/api/transcribe")
 def transcribe():
-    """Speech to text (STT_PROVIDER: local Whisper or Groq). Multipart: audio (file) + session_id.
+    """Speech to text (STT_PROVIDER: local Whisper or Groq). Multipart: audio (file) +
+    session_id, or (the planner's 🎤, logged-in students only) purpose=planner + language.
     The audio is read into memory only; it is never saved and never logged."""
     request.max_content_length = MAX_UPLOAD_BYTES
     try:
         sid = request.form.get("session_id")
+        purpose = request.form.get("purpose")
+        planner_language = request.form.get("language") or tutor_ai.ENGLISH
         upload = request.files.get("audio")
     except RequestEntityTooLarge:
         return _error(AUDIO_TOO_LARGE, 400)
-    with _lock:
-        session = _get_session(sid)
-        if session is None:
-            return _error("unknown session", 404)
-        language = session["language"]
+    if purpose == "planner":  # "Tell me what you need to do": no tutor session needed
+        if accounts.current_user_id() is None:
+            return _error(accounts.LOGIN_REQUIRED, 401)
+        if planner_language not in tutor_ai.LANGUAGES:
+            return _error("unknown language", 400)
+        language = planner_language
+    else:
+        with _lock:
+            session = _get_session(sid)
+            if session is None:
+                return _error("unknown session", 404)
+            language = session["language"]
     if upload is None:
         return _error("audio is required", 400)
     audio = upload.stream.read(speech.MAX_AUDIO_BYTES + 1)

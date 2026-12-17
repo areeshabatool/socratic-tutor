@@ -264,6 +264,8 @@ def export():
         "timetable": db.blocks_for(user["id"]),
         "planner_settings": db.planner_settings_for(user["id"]),
         "tasks": db.tasks_for(user["id"]),
+        "events": db.events_for(user["id"]),
+        "productive_hours": db.preferences_for(user["id"]),
         "journal": _journal_export(user["id"]),
         "progress_settings": {"daily_goal_minutes": user["daily_goal"]},
         "note": "This is all the tutor stores about you. Chats, problems, answers and study "

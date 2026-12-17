@@ -403,6 +403,7 @@ label, .field-label {
   width: min(320px, calc(100vw - 24px)); padding: var(--s2) var(--s3) var(--s3);
   background: var(--surface); color: var(--text);
   border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-lg);
+  max-height: calc(100vh - 96px); overflow-y: auto; overscroll-behavior: contain;
 }
 .settings-head { display: flex; align-items: center; gap: var(--s1); }
 .settings-panel .segmented.compact { max-width: none; }
@@ -1329,6 +1330,7 @@ input[type=date], input[type=time] {
 .quick-field label { margin-top: 0; }
 .today-grid { display: grid; gap: var(--s2); grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
 .today-grid .card, .today > .card { display: flex; flex-direction: column; gap: var(--s1); }
+.today > .quick-add { flex-direction: row; gap: var(--s2); }  /* a row, not a tall column */
 .plan-list, .task-list, .week-list, .problem-list, .schedule-rows { list-style: none; margin: 0; padding: 0; }
 .plan-list, .task-list { display: flex; flex-direction: column; gap: var(--s1); }
 .plan-item, .task-item {
@@ -1381,6 +1383,58 @@ input[type=date], input[type=time] {
 input:disabled { opacity: .55; }
 .timer-task { display: flex; align-items: center; gap: var(--s1); margin: 0; font-weight: 600; color: var(--text); }
 .timer-task span { flex: 1 1 auto; overflow-wrap: anywhere; }
+
+/* ---- "My study style" (Settings) and "Plan with me" (Today). Existing token pairs only:
+   text/surface, text/surface-2, muted/surface, accent-ink/accent-soft, text/accent-soft. */
+.study-style { display: flex; flex-direction: column; gap: var(--s1); margin-top: var(--s2); padding-top: var(--s2); border-top: 1px solid var(--border); }
+.study-style-title { font-size: var(--fs-md); font-weight: 700; margin: 0; }
+.study-style .hint { margin: 0; }
+.ph-presets, .ph-days { display: flex; flex-wrap: wrap; gap: var(--s-half); }
+.ph-grid { display: grid; grid-template-columns: 26px repeat(7, minmax(0, 1fr)); gap: 2px; align-items: center; }
+.ph-head, .ph-hour { font-size: var(--fs-xs); color: var(--muted); text-align: center; font-variant-numeric: tabular-nums; }
+.ph-cell {
+  height: 22px; min-width: 0; padding: 0; border: 1px solid var(--border); border-radius: 4px;
+  background: var(--surface-2); color: var(--text); font-size: var(--fs-xs); line-height: 1; cursor: pointer;
+}
+.ph-cell[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-ink); border-color: var(--accent-ink); font-weight: 700; }
+.ph-cell[aria-pressed="true"]::after { content: "✓"; }
+.ph-cell:focus-visible { outline: 3px solid var(--accent-ink); outline-offset: 1px; }
+.ph-numbers { display: grid; gap: 0 var(--s1); grid-template-columns: 1fr 1fr; }
+.ph-numbers input { width: 100%; }
+.ph-numbers label { font-size: var(--fs-xs); }
+.ph-day-btn {
+  min-width: 42px; min-height: 36px; padding: 0 var(--s1); border: 1px solid var(--border); border-radius: var(--radius-pill);
+  background: var(--surface); color: var(--text); font: inherit; font-size: var(--fs-sm); cursor: pointer;
+}
+.ph-day-btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--text); border-color: var(--accent-ink); font-weight: 700; text-decoration: line-through; }
+.plan-setup { border: 2px solid var(--accent-ink); }
+.setup-steps { margin: 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: var(--s1); }
+.plan-helper .hint { margin: 0; }
+.plan-actions { display: flex; flex-wrap: wrap; gap: var(--s1); }
+.plan-tell label { margin-top: 0; }
+.plan-input { display: flex; align-items: flex-end; gap: var(--s1); }
+.plan-input textarea { flex: 1 1 auto; width: 100%; }
+.plan-input textarea.voice-filled { background: var(--accent-soft); border-color: var(--accent-ink); }
+.plan-wizard {
+  display: flex; flex-direction: column; gap: var(--s1); padding: var(--s2);
+  border-radius: var(--radius-sm); background: var(--surface-2); color: var(--text);
+}
+.wiz-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s1); }
+.wiz-step { color: var(--muted); font-size: var(--fs-sm); font-weight: 600; }
+.wiz-top .segmented.compact { max-width: 300px; }
+.wiz-top .segmented.compact button { white-space: nowrap; }
+.wiz-question { font-size: var(--fs-lg); font-weight: 700; margin: 0; }
+.wiz-question:focus { outline: none; }
+.wiz-question:focus-visible { outline: 3px solid var(--accent-ink); outline-offset: 2px; }
+.wiz-options { display: flex; flex-wrap: wrap; gap: var(--s1); }
+.wiz-chip[aria-pressed="true"],
+body[data-audience="junior"] .wiz-chip[aria-pressed="true"] { background: var(--surface); color: var(--text); border-color: var(--accent-ink); font-weight: 700; }
+.plan-row .tag { flex: 0 0 auto; }
+.plan-row input[type=text] { flex: 1 1 140px; }
+.plan-row input[type=number] { width: 80px; }
+.session-item .plan-reason { color: var(--text); }  /* on accent-soft: text, never muted */
+.plan-day-summary { margin: 0; padding: var(--s1); border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--text); font-weight: 600; }
+body[data-audience="junior"] .wiz-question { font-size: var(--fs-xl); }
 
 /* ================================================================ journal (logged-in students) */
 .journal { max-width: 1100px; margin: 0 auto; display: flex; flex-direction: column; gap: var(--s3); }

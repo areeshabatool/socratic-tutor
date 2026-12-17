@@ -710,10 +710,18 @@
   // Recorded in the browser and turned into text by local Whisper on this laptop
   // (/api/transcribe): the student's voice never goes to an online speech service.
   // The text goes into the message box for the student to check; it is never sent by itself.
+  // The planner's 🎤 buttons (logged-in students) work the same way: the words go into the
+  // planner's text box, never sent by themselves.
   var MIC_MAX_MS = 30000;
+  var MIC_TARGETS = {
+    chat: { btn: "mic-btn", input: "message" },
+    plan: { btn: "plan-mic", input: "plan-text" },
+    wizard: { btn: "wiz-mic", input: "wiz-text" }
+  };
   var MIC_MAX_BYTES = 5 * 1024 * 1024;
   var mic = {
     recorder: null, stream: null, chunks: [], sid: null,
+    target: "chat",  // which box gets the words: a key of MIC_TARGETS
     audioCtx: null, analyser: null, samples: null,
     timer: null, startedAt: 0,
     cancelled: false,
@@ -731,19 +739,26 @@
     return Math.floor(secs / 60) + ":" + pad2(secs % 60);
   }
   function setMicStatus(text) {
+    if (mic.target !== "chat") { plannerMsg("plan-msg", text, true); return; }
     $("mic-status").textContent = text;
     $("mic-status").hidden = !text;
   }
   function micSay(text) { $("mic-live").textContent = text; }
 
+  var MIC_LABELS = { chat: "Speak your answer", plan: "Speak your tasks", wizard: "Speak your answer" };
+
   function renderMic() {
-    var btn = $("mic-btn");
-    var recording = micRecording();
-    btn.classList.toggle("recording", recording);
-    btn.setAttribute("aria-pressed", recording ? "true" : "false");
-    btn.setAttribute("aria-label", recording ? "Stop recording" : "Speak your answer");
-    // a running recording can always be stopped
-    btn.disabled = !recording && (!state.sessionId || state.busy || mic.busy);
+    Object.keys(MIC_TARGETS).forEach(function (key) {
+      var btn = $(MIC_TARGETS[key].btn);
+      var recording = micRecording() && mic.target === key;
+      btn.classList.toggle("recording", recording);
+      btn.setAttribute("aria-pressed", recording ? "true" : "false");
+      btn.setAttribute("aria-label", recording ? "Stop recording" : MIC_LABELS[key]);
+      // a running recording can always be stopped; only one recording at a time
+      var other = (micRecording() || mic.busy) && mic.target !== key;
+      btn.disabled = !recording && (other || mic.busy || (key === "chat"
+        ? (!state.sessionId || state.busy) : !account.user));
+    });
   }
 
   function micErrorText(err) {
@@ -776,7 +791,7 @@
   }
 
   function showLevel() {
-    if (!mic.analyser) return;
+    if (!mic.analyser || mic.target !== "chat") return;
     mic.analyser.getByteTimeDomainData(mic.samples);
     var sum = 0;
     for (var i = 0; i < mic.samples.length; i++) {
@@ -795,19 +810,22 @@
     if (elapsed >= MIC_MAX_MS) stopRecording(false);  // stops by itself at 30 seconds
   }
 
-  function startRecording() {
-    if (mic.busy || micRecording() || !state.sessionId || state.busy) return;
+  function startRecording(target) {
+    target = target || "chat";
+    if (mic.busy || micRecording()) return;
+    if (target === "chat" ? (!state.sessionId || state.busy) : !account.user) return;
     if (!micSupported()) {
       showBanner("Voice input doesn't work in this browser. Please type your answer.");
       return;
     }
     stopSpeaking();
+    mic.target = target;
     mic.busy = true;
     renderMic();
-    var sid = state.sessionId;
+    var sid = target === "chat" ? state.sessionId : null;
     navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
       mic.busy = false;
-      if (sid !== state.sessionId) {
+      if (target === "chat" ? sid !== state.sessionId : !account.user) {
         stream.getTracks().forEach(function (t) { t.stop(); });
         renderMic();
         return;
@@ -873,22 +891,33 @@
     var blob = new Blob(mic.chunks, { type: type });
     var cancelled = mic.cancelled;
     var sid = mic.sid;
+    var target = mic.target;
     mic.chunks = [];
     releaseMic();
     setMicStatus("");
     if (cancelled) { micSay("Recording cancelled."); return; }
     if (!blob.size) { showBanner("Nothing was recorded. Please try again."); return; }
     if (blob.size > MIC_MAX_BYTES) { showBanner("That recording is too large. Please keep it under 30 seconds."); return; }
-    uploadRecording(blob, sid);
+    uploadRecording(blob, sid, target);
   }
 
-  function uploadRecording(blob, sid) {
+  // Is the recording still wanted? (the chat session or the login may have changed)
+  function micStillWanted(sid, target) {
+    return target === "chat" ? sid === state.sessionId : !!account.user;
+  }
+
+  function uploadRecording(blob, sid, target) {
     mic.busy = true;
     renderMic();
     setMicStatus("Transcribing…");
     micSay("Transcribing…");
     var form = new FormData();
-    form.append("session_id", sid);
+    if (target === "chat") {
+      form.append("session_id", sid);
+    } else {  // the planner: no tutor session, only the logged-in student
+      form.append("purpose", "planner");
+      form.append("language", planLanguage());
+    }
     form.append("audio", blob, /ogg/.test(blob.type) ? "voice.ogg" : /mp4/.test(blob.type) ? "voice.m4a" : "voice.webm");
     fetch("/api/transcribe", { method: "POST", body: form, headers: { "X-Tutor-Client": "1" } }).then(function (res) {
       return res.json().catch(function () { return {}; }).then(function (data) {
@@ -901,17 +930,18 @@
       err.cause = cause;
       throw err;
     }).then(function (res) {
-      if (sid !== state.sessionId) return;
+      if (!micStillWanted(sid, target)) return;
       if (!res.ok) {
-        if (res.status === 404) showBanner("This session has expired. Press \"" + L().newSession + "\" to start again.");
+        if (target === "chat" && res.status === 404) showBanner("This session has expired. Press \"" + L().newSession + "\" to start again.");
         else showBanner(errorText(res, "Couldn't turn your voice into text. Please try again, or type your answer."));
         return;
       }
       var text = typeof res.data.text === "string" ? res.data.text.trim() : "";
       if (!text) { showBanner("I didn't catch any words. Please try again a little closer to the mic."); return; }
-      putVoiceText(text);
+      if (target === "chat") putVoiceText(text);
+      else putPlanText(MIC_TARGETS[target].input, text);
     }).catch(function (err) {
-      if (sid === state.sessionId) showBanner(failText("uploadRecording", err));
+      if (micStillWanted(sid, target)) showBanner(failText("uploadRecording", err));
     }).then(function () {
       mic.busy = false;
       setMicStatus("");
@@ -936,14 +966,32 @@
     micSay("Your words are in the message box. Check them, then press Send.");
   }
 
-  function toggleRecording() {
+  // The planner's words go into its own box, highlighted, for the student to check.
+  function putPlanText(id, text) {
+    var input = $(id);
+    var before = input.value.trim();
+    input.value = (before ? before + " " + text : text).slice(0, Number(input.maxLength) || 300);
+    input.classList.add("voice-filled");
+    clearTimeout(voiceFlashTimer);
+    voiceFlashTimer = setTimeout(function () { input.classList.remove("voice-filled"); }, 1600);
+    if (!input.disabled && !input.closest("[hidden]")) {
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+    }
+    micSay("Your words are in the box. Check them, then carry on.");
+  }
+
+  function toggleRecording(target) {
     if (micRecording()) stopRecording(false);
-    else startRecording();
+    else startRecording(target);
   }
 
   function initMic() {
-    $("mic-btn").hidden = !micSupported();
-    $("mic-btn").addEventListener("click", toggleRecording);
+    Object.keys(MIC_TARGETS).forEach(function (key) {
+      var btn = $(MIC_TARGETS[key].btn);
+      btn.hidden = !micSupported();
+      btn.addEventListener("click", function () { toggleRecording(key); });
+    });
     window.addEventListener("pagehide", function () { stopRecording(true); });
   }
 
@@ -1909,6 +1957,7 @@
 
   function setSettingsOpen(open, returnFocus) {
     $("settings-panel").hidden = !open;
+    if (open && account.user) loadStudyStyle();
     $("settings-btn").setAttribute("aria-expanded", String(open));
     if (open) {
       var pressed = $("settings-panel").querySelector('[aria-pressed="true"]');
@@ -3211,6 +3260,7 @@
       planner.settings = d.settings || null;
       planner.defaults = d.defaults || null;
       renderPlanner();
+      checkSetup();
     }).catch(function (err) {
       if (token !== planner.token) return;
       var text = failText("Today screen", err, MSG_SECTION);
@@ -3243,6 +3293,7 @@
       plannerMsg(id, "");
     });
     $("task-form").hidden = true;
+    clearPlanHelper();
     $("schedule-preview").hidden = true;
     $("schedule-text").value = "";
     $("quick-add").reset();
@@ -3278,7 +3329,8 @@
       var li = make("li", "plan-item block-item");
       li.appendChild(make("span", "plan-time", b.start + "–" + b.end));
       li.appendChild(make("span", "plan-title", b.title));
-      li.appendChild(make("span", "tag", b.type));
+      li.appendChild(make("span", "tag", b.event ? "today only" : b.type));
+      if (b.event) li.appendChild(eventDeleteButton(b));
       box.appendChild(li);
     });
     if (!today.blocks.length) emptyItem(box, "Nothing on your timetable today.");
@@ -3290,6 +3342,8 @@
       var li = make("li", "plan-item session-item");
       li.appendChild(make("span", "plan-time", s.start + "–" + s.end));
       li.appendChild(make("span", "plan-title", s.title + (s.subject ? " (" + s.subject + ")" : "")));
+      if (s.difficulty === "hard") li.appendChild(make("span", "tag", "hard"));
+      if (s.reason) li.appendChild(make("span", "plan-meta plan-reason", s.reason));
       var btn = make("button", "btn btn-secondary plan-btn", "Start focus");
       btn.type = "button";
       btn.setAttribute("aria-label", "Start focus: " + s.title + ", " + s.minutes + " minutes");
@@ -3333,10 +3387,13 @@
       col.appendChild(make("h3", "week-name", i === 0 ? "Today" : niceDate(day.date)));
       var ul = make("ul", "week-list");
       day.blocks.forEach(function (b) {
-        ul.appendChild(make("li", "week-item week-block", b.start + "–" + b.end + " " + b.title));
+        ul.appendChild(make("li", "week-item week-block", b.start + "–" + b.end + " " + b.title
+          + (b.event ? " (one-off)" : "")));
       });
       day.sessions.forEach(function (s) {
-        ul.appendChild(make("li", "week-item week-session", s.start + "–" + s.end + " " + s.title));
+        var item = make("li", "week-item week-session", s.start + "–" + s.end + " " + s.title);
+        if (s.reason) item.title = s.reason;
+        ul.appendChild(item);
       });
       if (!ul.firstChild) ul.appendChild(make("li", "plan-empty", "Free"));
       col.appendChild(ul);
@@ -3358,7 +3415,8 @@
       text.appendChild(make("span", "plan-title", t.title));
       text.appendChild(make("span", "plan-meta", [t.subject, dueText(t),
         t.remaining_minutes + " of " + t.estimated_minutes + " min left",
-        t.priority + " priority", STATUS_LABELS[t.status] || t.status].filter(Boolean).join(" · ")));
+        t.priority + " priority", (t.difficulty || "medium") + " difficulty",
+        STATUS_LABELS[t.status] || t.status].filter(Boolean).join(" · ")));
       li.appendChild(text);
       var edit = make("button", "btn btn-ghost plan-btn", "Edit");
       edit.type = "button";
@@ -3438,6 +3496,7 @@
     $("tf-date").value = t.due_date;
     $("tf-time").value = t.due_time || "";
     $("tf-priority").value = t.priority;
+    $("tf-difficulty").value = t.difficulty || "medium";
     $("tf-status").value = t.status;
     $("tf-notes").value = t.notes || "";
     plannerMsg("task-form-msg", "");
@@ -3470,7 +3529,8 @@
     saveTask(planner.editing, {
       title: $("tf-title").value.trim(), subject: $("tf-subject").value.trim(),
       estimated_minutes: minutes, due_date: $("tf-date").value, due_time: $("tf-time").value || null,
-      priority: $("tf-priority").value, status: $("tf-status").value, notes: $("tf-notes").value.trim()
+      priority: $("tf-priority").value, difficulty: $("tf-difficulty").value,
+      status: $("tf-status").value, notes: $("tf-notes").value.trim()
     }, "task-form-msg").then(function (ok) { if (ok) closeTaskForm(); });
   }
 
@@ -3705,6 +3765,7 @@
       planner.studyDirty = true;
       plannerMsg("study-msg", "Defaults filled in. Press Save settings to use them.", true);
     });
+    initPlanHelper();
     // coming back to the tab after a while: plan again from the new "now"
     document.addEventListener("visibilitychange", function () {
       if (!document.hidden && account.user && !$("today-view").hidden) loadPlanner();
@@ -4422,6 +4483,7 @@
     renderTimer();
     loadServerStats();
     loadGoal();
+    $("productive-hours").hidden = false;
   }
 
   // After logging out or deleting the account: back to the start screen as nobody.
@@ -4431,6 +4493,7 @@
     account.user = null;
     timer.server = null;
     clearPlanner();
+    clearStudyStyle();
     setAccountOpen(false, false);
     $("account").hidden = true;
     $("account-name").textContent = "";
@@ -4534,6 +4597,746 @@
       else showAuth();
     }).catch(function (err) { failText("checkLogin", err); showAuth(); })
       .then(function () { tourGate("screen"); });
+  }
+
+  // ---------- Planner helpers (logged-in students), kept apart from the Today screen's code:
+  // the Today screen still loads with ONE request (/api/today). Everything below calls
+  // /api/planner/... only when the student does something (or, once, for a brand-new
+  // student's setup card), and nothing here is kept in browser storage.
+  // ---------- One-off events (from "Plan with me"): shown on Today and in the week view.
+  function eventDeleteButton(e) {
+    var del = make("button", "btn btn-ghost plan-btn", "Delete");
+    del.type = "button";
+    del.setAttribute("aria-label", "Delete " + e.title + " on " + niceDate(e.date));
+    del.addEventListener("click", function () {
+      api("DELETE", "/api/planner/events/" + e.id).then(function (res) {
+        if (!res.ok) { plannerFailed(res, "planner-msg", "Couldn't delete that event."); return; }
+        loadPlanner();
+      }).catch(function (err) { plannerMsg("planner-msg", failText("deleteEvent", err), false); });
+    });
+    return del;
+  }
+
+  // ---------- "My study style" (Settings, logged-in students): when they focus best (a weekly
+  // grid of hours, or a preset), session length, breaks, the daily max, days off and "hard
+  // subjects first". Saved on the server (/api/planner/preferences), never in the browser.
+  var SS_FIRST_HOUR = 6;   // the grid shows 06:00-07:00 ...
+  var SS_LAST_HOUR = 22;   // ... to 22:00-23:00
+  var ss = { cells: null, session: null, daysOff: [], presets: null, gridDirty: false,
+             dirty: false, token: 0, focusCell: [0, 0] };
+
+  function ssMsg(text, ok) { plannerMsg("ph-msg", text, ok); }
+
+  function ssEmptyCells() {
+    var cells = [];
+    for (var d = 0; d < 7; d++) cells.push({});
+    return cells;
+  }
+
+  function ssMinutes(hhmm) { var p = String(hhmm).split(":"); return Number(p[0]) * 60 + Number(p[1]); }
+
+  // slots (7 lists of {start, end}) -> the hours that are switched on in the grid
+  function ssCellsFrom(slots) {
+    var cells = ssEmptyCells();
+    (slots || []).forEach(function (ranges, d) {
+      (ranges || []).forEach(function (r) {
+        var start = ssMinutes(r.start), end = ssMinutes(r.end);
+        for (var h = SS_FIRST_HOUR; h <= SS_LAST_HOUR; h++) {
+          if (h * 60 < end && (h + 1) * 60 > start) cells[d][h] = true;
+        }
+      });
+    });
+    return cells;
+  }
+
+  // the grid -> slots: hours next to each other become one range
+  function ssSlotsFrom(cells) {
+    return cells.map(function (day) {
+      var ranges = [], h = SS_FIRST_HOUR;
+      while (h <= SS_LAST_HOUR) {
+        if (!day[h]) { h++; continue; }
+        var start = h;
+        while (h <= SS_LAST_HOUR && day[h]) h++;
+        ranges.push({ start: pad2(start) + ":00", end: pad2(h) + ":00" });
+      }
+      return ranges;
+    });
+  }
+
+  function ssCell(d, h) {
+    return $("ph-grid").querySelector('[data-day="' + d + '"][data-hour="' + h + '"]');
+  }
+
+  function buildStudyGrid() {
+    var grid = $("ph-grid");
+    clearChildren(grid);
+    var corner = make("span", "ph-corner");
+    corner.setAttribute("aria-hidden", "true");
+    grid.appendChild(corner);
+    DAY_NAMES.forEach(function (name) {
+      var head = make("span", "ph-head", name.slice(0, 2));
+      head.setAttribute("aria-hidden", "true");
+      grid.appendChild(head);
+    });
+    for (var h = SS_FIRST_HOUR; h <= SS_LAST_HOUR; h++) {
+      var label = make("span", "ph-hour", pad2(h));
+      label.setAttribute("aria-hidden", "true");
+      grid.appendChild(label);
+      for (var d = 0; d < 7; d++) {
+        var cell = make("button", "ph-cell");
+        cell.type = "button";
+        cell.setAttribute("data-day", String(d));
+        cell.setAttribute("data-hour", String(h));
+        cell.setAttribute("aria-label", DAY_NAMES[d] + " " + pad2(h) + ":00 to " + pad2(h + 1) + ":00");
+        cell.setAttribute("aria-pressed", "false");
+        cell.tabIndex = -1;
+        grid.appendChild(cell);
+      }
+    }
+    grid.addEventListener("click", function (evt) {
+      var cell = evt.target.closest ? evt.target.closest(".ph-cell") : null;
+      if (!cell) return;
+      ssToggle(Number(cell.getAttribute("data-day")), Number(cell.getAttribute("data-hour")));
+    });
+    grid.addEventListener("keydown", ssGridKey);
+    renderStudyGrid();
+  }
+
+  function renderStudyGrid() {
+    var cells = ss.cells || ssEmptyCells();
+    for (var h = SS_FIRST_HOUR; h <= SS_LAST_HOUR; h++) {
+      for (var d = 0; d < 7; d++) {
+        var cell = ssCell(d, h);
+        cell.setAttribute("aria-pressed", String(!!cells[d][h]));
+        cell.tabIndex = (d === ss.focusCell[0] && h === ss.focusCell[1] + SS_FIRST_HOUR) ? 0 : -1;
+      }
+    }
+  }
+
+  function ssToggle(d, h) {
+    if (!ss.cells) ss.cells = ssEmptyCells();
+    ss.cells[d][h] = !ss.cells[d][h];
+    ss.gridDirty = ss.dirty = true;
+    ss.focusCell = [d, h - SS_FIRST_HOUR];
+    renderStudyGrid();
+  }
+
+  // One tab stop for the whole grid; the arrow keys move between hours (up/down) and days.
+  function ssGridKey(evt) {
+    var cell = evt.target.closest ? evt.target.closest(".ph-cell") : null;
+    if (!cell) return;
+    var d = Number(cell.getAttribute("data-day"));
+    var h = Number(cell.getAttribute("data-hour"));
+    var moves = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    var move = moves[evt.key];
+    if (evt.key === "Home") move = [-d, 0];
+    if (evt.key === "End") move = [6 - d, 0];
+    if (!move) return;
+    evt.preventDefault();
+    d = Math.max(0, Math.min(6, d + move[0]));
+    h = Math.max(SS_FIRST_HOUR, Math.min(SS_LAST_HOUR, h + move[1]));
+    ss.focusCell = [d, h - SS_FIRST_HOUR];
+    renderStudyGrid();
+    ssCell(d, h).focus();
+  }
+
+  function buildDaysOff() {
+    var box = $("ph-days-off");
+    clearChildren(box);
+    DAY_NAMES.forEach(function (name, i) {
+      var b = make("button", "ph-day-btn", name.slice(0, 3));
+      b.type = "button";
+      b.setAttribute("aria-pressed", "false");
+      b.setAttribute("aria-label", name + " off");
+      b.addEventListener("click", function () {
+        var at = ss.daysOff.indexOf(i);
+        if (at >= 0) ss.daysOff.splice(at, 1);
+        else ss.daysOff.push(i);
+        ss.dirty = true;
+        renderDaysOff();
+      });
+      box.appendChild(b);
+    });
+  }
+
+  function renderDaysOff() {
+    var buttons = $("ph-days-off").querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) buttons[i].setAttribute("aria-pressed", String(ss.daysOff.indexOf(i) >= 0));
+  }
+
+  function renderSessionChoice() {
+    var buttons = $("ph-session").querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].setAttribute("aria-pressed", String(Number(buttons[i].getAttribute("data-session")) === ss.session));
+    }
+  }
+
+  function fillStudyStyle(d) {
+    var p = d.preferences;
+    ss.presets = d.presets || null;
+    ss.cells = ssCellsFrom(p.slots);
+    ss.session = p.session_minutes;
+    ss.daysOff = (p.days_off || []).slice();
+    ss.gridDirty = ss.dirty = false;
+    $("ph-break").value = p.break_minutes;
+    $("ph-max").value = p.max_daily;
+    $("ph-hard-first").checked = !!p.hard_first;
+    renderStudyGrid();
+    renderSessionChoice();
+    renderDaysOff();
+  }
+
+  function loadStudyStyle() {
+    var token = ++ss.token;
+    api("GET", "/api/planner/preferences").then(function (res) {
+      if (token !== ss.token || !account.user) return;
+      if (!res.ok) { plannerFailed(res, "ph-msg", "Couldn't load your study style."); return; }
+      if (!ss.dirty) fillStudyStyle(res.data);  // never throw away changes not saved yet
+    }).catch(function (err) { if (token === ss.token) ssMsg(failText("loadStudyStyle", err), false); });
+  }
+
+  function saveStudyStyle() {
+    var brk = Number($("ph-break").value), max = Number($("ph-max").value);
+    if (!Number.isInteger(brk) || brk < 0 || brk > 30) { ssMsg("Break: a whole number of minutes from 0 to 30.", false); $("ph-break").focus(); return; }
+    if (!Number.isInteger(max) || max < 15 || max > 600) { ssMsg("Most study per day: a whole number from 15 to 600.", false); $("ph-max").focus(); return; }
+    if (ss.daysOff.length >= 7) { ssMsg("Keep at least one day for study.", false); return; }
+    var body = { break_minutes: brk, max_daily: max, days_off: ss.daysOff.slice().sort(),
+                 hard_first: $("ph-hard-first").checked, setup_done: true };
+    if ([25, 45, 60].indexOf(ss.session) >= 0) body.session_minutes = ss.session;
+    if (ss.gridDirty && ss.cells) body.slots = ssSlotsFrom(ss.cells);
+    $("ph-save").disabled = true;
+    api("PUT", "/api/planner/preferences", body).then(function (res) {
+      if (!res.ok) { plannerFailed(res, "ph-msg", "Couldn't save your study style."); return; }
+      fillStudyStyle(res.data);
+      ssMsg("Saved. Your plan now uses your study style.", true);
+      $("plan-setup").hidden = true;
+      if (!$("today-view").hidden) loadPlanner();
+    }).catch(function (err) { ssMsg(failText("saveStudyStyle", err), false); })
+      .then(function () { $("ph-save").disabled = false; });
+  }
+
+  function clearStudyStyle() {
+    ss.token += 1;
+    ss.cells = null; ss.session = null; ss.daysOff = []; ss.gridDirty = ss.dirty = false;
+    renderStudyGrid();
+    renderSessionChoice();
+    renderDaysOff();
+    $("ph-break").value = "";
+    $("ph-max").value = "";
+    $("ph-hard-first").checked = false;
+    ssMsg("");
+    $("productive-hours").hidden = true;
+  }
+
+  function initStudyStyle() {
+    buildStudyGrid();
+    buildDaysOff();
+    onEach("#ph-presets button", function () {
+      var name = this.getAttribute("data-preset");
+      if (name !== "clear" && !(ss.presets && ss.presets[name])) return;
+      ss.cells = name === "clear" ? ssEmptyCells() : ssCellsFrom(ss.presets[name]);
+      ss.gridDirty = ss.dirty = true;
+      renderStudyGrid();
+      ssMsg(name === "clear" ? "Cleared. Press Save to keep it." : this.textContent.trim() + " picked. Press Save to keep it.", true);
+    });
+    onEach("#ph-session button", function () {
+      ss.session = Number(this.getAttribute("data-session"));
+      ss.dirty = true;
+      renderSessionChoice();
+    });
+    ["ph-break", "ph-max", "ph-hard-first"].forEach(function (id) {
+      $(id).addEventListener("change", function () { ss.dirty = true; });
+    });
+    $("ph-save").addEventListener("click", saveStudyStyle);
+  }
+
+  // ---------- First time: a short setup (weekly timetable first, then productive hours).
+  var setup = { checked: false };
+
+  function checkSetup() {
+    if (setup.checked || !account.user) return;
+    setup.checked = true;
+    if (planner.tasks.length || planner.blocks.length) return;  // not new to the planner
+    api("GET", "/api/planner/preferences").then(function (res) {
+      if (!res.ok || !account.user) return;
+      ss.presets = res.data.presets || ss.presets;
+      $("plan-setup").hidden = !!res.data.preferences.setup_done;
+    }).catch(function (err) { failText("checkSetup", err); });
+  }
+
+  function finishSetup() {
+    $("plan-setup").hidden = true;
+    api("PUT", "/api/planner/preferences", { setup_done: true }).then(function (res) {
+      if (!res.ok) plannerFailed(res, "planner-msg", "Couldn't save that.");
+    }).catch(function (err) { plannerMsg("planner-msg", failText("finishSetup", err), false); });
+  }
+
+  // ---------- "Plan with me": the guided questions (one at a time) and the preview.
+  // Junior gets simpler wording and fewer questions; Roman Urdu questions use English letters.
+  var WIZ_Q = {
+    must: { type: "text", label: "Must finish today",
+      en: "What must you finish today?", enJ: "What do you need to finish today?",
+      ur: "Aaj aap ko kya khatam karna hai?", urJ: "Aaj kya khatam karna hai?",
+      none: { en: "Nothing today", ur: "Aaj kuch nahi" },
+      hint: { en: "e.g. maths worksheet, read chapter 4", ur: "jaise maths worksheet, chapter 4 parhna" } },
+    tomorrow: { type: "text", label: "Due tomorrow",
+      en: "Anything due tomorrow?", enJ: "Anything for tomorrow?",
+      ur: "Kal ke liye kuch due hai?", urJ: "Kal ke liye kuch hai?",
+      none: { en: "No", ur: "Nahi" },
+      hint: { en: "e.g. English essay", ur: "jaise English essay" } },
+    events: { type: "text", label: "Classes, tuition or events today",
+      en: "Any classes, tuition or events today?", ur: "Aaj koi class, tuition ya event hai?",
+      none: { en: "None", ur: "Koi nahi" },
+      hint: { en: "e.g. tuition 5 to 6", ur: "jaise tuition 5 se 6" } },
+    minutes: { type: "minutes",
+      en: "How much time do you have for study today?", ur: "Aaj parhai ke liye kitna waqt hai?",
+      hint: { en: "or type it, e.g. 90 minutes", ur: "ya likhein, jaise 2 ghante" } },
+    energy: { type: "energy",
+      en: "How are you feeling?", enJ: "How do you feel right now?",
+      ur: "Aap kaisa mehsoos kar rahe hain?", urJ: "Abhi kaisa lag raha hai?" },
+    due: { type: "text", label: "Due this week",
+      en: "What's due this week, and when?", enJ: "What do you need to finish this week?",
+      ur: "Is hafte kya due hai, aur kab?", urJ: "Is hafte kya khatam karna hai?",
+      none: { en: "Nothing", ur: "Kuch nahi" },
+      hint: { en: "e.g. science project Thursday, essay next Monday", ur: "jaise science project Jumeraat ko" } },
+    later: { type: "text", label: "Can wait until later",
+      en: "What can wait until later?", ur: "Kya kaam baad mein ho sakta hai?",
+      none: { en: "Nothing", ur: "Kuch nahi" },
+      hint: { en: "e.g. tidy my notes", ur: "jaise notes saaf karna" } },
+    tests: { type: "text", label: "Tests coming up",
+      en: "Any tests coming up?", enJ: "Any tests soon?",
+      ur: "Koi test aa raha hai?", urJ: "Koi test hai?",
+      none: { en: "No tests", ur: "Koi test nahi" },
+      hint: { en: "e.g. maths test on Friday", ur: "jaise Jumma ko maths test" } },
+    focus: { type: "subject",
+      en: "Which subject needs the most work?", ur: "Kis subject par sab se zyada mehnat chahiye?",
+      none: { en: "Not sure", ur: "Pata nahi" },
+      hint: { en: "e.g. Chemistry", ur: "jaise Chemistry" } }
+  };
+  var WIZ_FLOWS = {
+    day: { senior: ["must", "tomorrow", "events", "minutes", "energy"], junior: ["must", "tomorrow", "energy"] },
+    week: { senior: ["due", "later", "tests", "focus"], junior: ["due", "tests"] }
+  };
+  var WIZ_ENERGY = [
+    { value: "energised", emoji: "⚡", en: "Energised", enJ: "Full of energy", ur: "Energy se bhara" },
+    { value: "normal", emoji: "🙂", en: "Normal", enJ: "Okay", ur: "Theek" },
+    { value: "tired", emoji: "😴", en: "Tired", enJ: "Sleepy", ur: "Thaka hua" }
+  ];
+  var WIZ_MINUTES = [30, 60, 90, 120, 180];
+  var wiz = { kind: null, steps: [], index: 0, answers: {}, lang: "en", langChosen: false };
+  var pp = { day: null, context: "free" };
+
+  function planLanguage() { return wiz.lang === "roman_ur" ? "roman_ur" : "en"; }
+  function wizUr() { return wiz.lang === "roman_ur"; }
+
+  // The wording for this audience and language (junior wording when there is one).
+  function wizWords(item) {
+    var base = wizUr() ? "ur" : "en";
+    if (state.audience === "junior" && item[base + "J"]) return item[base + "J"];
+    return item[base];
+  }
+
+  function wizMinutesLabel(m) {
+    if (wizUr()) return m < 60 ? m + " minute" : (m / 60) + (m === 60 ? " ghanta" : " ghante");
+    return m < 60 ? m + " min" : (m / 60) + (m === 60 ? " hour" : " hours");
+  }
+
+  // "90 minutes", "2 hours", "1.5 ghante", "2" (a small number means hours) -> minutes
+  function wizMinutes(text) {
+    var t = String(text).toLowerCase().replace(",", ".");
+    var m = t.match(/(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours|ghant\w*)?/);
+    if (!m) {
+      if (/half|aadha/.test(t)) return 30;
+      if (/\b(an|one|ek)\s+(hour|ghanta)/.test(t)) return 60;
+      return null;
+    }
+    var n = parseFloat(m[1]);
+    var minutes = (m[2] || n <= 10) ? n * 60 : n;
+    minutes = Math.round(minutes / 5) * 5;
+    return minutes >= 0 && minutes <= 600 ? minutes : null;
+  }
+
+  function wizSubjects() {
+    var seen = {}, out = [];
+    planner.tasks.forEach(function (t) {
+      var name = (t.subject || "").trim();
+      if (t.status !== "done" && name && !seen[name.toLowerCase()] && out.length < 6) {
+        seen[name.toLowerCase()] = true;
+        out.push(name);
+      }
+    });
+    return out;
+  }
+
+  function wizChip(text, emoji, pressed, onPick) {
+    var b = make("button", "btn btn-chip wiz-chip");
+    b.type = "button";
+    if (emoji) {
+      var e = make("span", "", emoji);
+      e.setAttribute("aria-hidden", "true");
+      b.appendChild(e);
+      b.appendChild(document.createTextNode(" "));
+    }
+    b.appendChild(document.createTextNode(text));
+    b.setAttribute("aria-pressed", String(!!pressed));
+    b.addEventListener("click", onPick);
+    return b;
+  }
+
+  function renderWizLang() {
+    var buttons = $("wiz-language").querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].setAttribute("aria-pressed", String(buttons[i].getAttribute("data-wiz-lang") === planLanguage()));
+    }
+  }
+
+  function showWizStep(focusQuestion) {
+    var key = wiz.steps[wiz.index];
+    var q = WIZ_Q[key];
+    var last = wiz.index === wiz.steps.length - 1;
+    var answer = wiz.answers[key];
+    $("wiz-step").textContent = (wizUr() ? "Sawal " : "Question ") + (wiz.index + 1) + " / " + wiz.steps.length;
+    $("wiz-question").textContent = wizWords(q);
+    var options = $("wiz-options");
+    clearChildren(options);
+    function pick(value) {
+      return function () {
+        wiz.answers[key] = value;
+        $("wiz-text").value = "";
+        wizNext(true);
+      };
+    }
+    if (q.type === "minutes") {
+      WIZ_MINUTES.forEach(function (m) { options.appendChild(wizChip(wizMinutesLabel(m), "", answer === m, pick(m))); });
+    } else if (q.type === "energy") {
+      WIZ_ENERGY.forEach(function (e) { options.appendChild(wizChip(wizWords(e), e.emoji, answer === e.value, pick(e.value))); });
+    } else {
+      if (q.type === "subject") {
+        wizSubjects().forEach(function (name) { options.appendChild(wizChip(name, "", answer === name, pick(name))); });
+      }
+      options.appendChild(wizChip(wizWords(q.none), "", answer === "", pick("")));
+    }
+    var typed = q.type !== "energy";
+    $("wiz-answer").hidden = !typed;
+    $("wiz-text").value = typeof answer === "string" ? answer : "";
+    $("wiz-text").placeholder = q.hint ? wizWords(q.hint) : "";
+    $("wiz-text-label").textContent = wizUr() ? "Aap ka jawab" : "Your answer";
+    $("wiz-back").disabled = wiz.index === 0;
+    $("wiz-next").textContent = last ? (wizUr() ? "Plan banayein" : "Make my plan") : (wizUr() ? "Aage" : "Next");
+    renderWizLang();
+    if (focusQuestion) $("wiz-question").focus();
+  }
+
+  // Keep what is typed in the box for this question (false: the time could not be read).
+  function wizKeepTyped() {
+    var key = wiz.steps[wiz.index];
+    var q = WIZ_Q[key];
+    var typed = $("wiz-text").value.trim();
+    if (q.type === "text" || q.type === "subject") {
+      wiz.answers[key] = typed;
+    } else if (q.type === "minutes" && typed) {
+      var m = wizMinutes(typed);
+      if (m === null) {
+        plannerMsg("plan-msg", wizUr() ? "Waqt aise likhein: 90 minute ya 2 ghante, ya koi choice dabayein."
+          : "Type the time like 90 minutes or 2 hours, or tap a choice.", false);
+        $("wiz-text").focus();
+        return false;
+      }
+      wiz.answers[key] = m;
+    }
+    return true;
+  }
+
+  function wizNext(picked) {
+    if (!picked && !wizKeepTyped()) return;
+    plannerMsg("plan-msg", "");
+    if (wiz.index >= wiz.steps.length - 1) { wizFinish(); return; }
+    wiz.index += 1;
+    showWizStep(true);
+  }
+
+  function wizBack() {
+    if (wiz.index === 0) return;
+    wizKeepTyped();
+    plannerMsg("plan-msg", "");
+    wiz.index -= 1;
+    showWizStep(true);
+  }
+
+  function openWizard(kind) {
+    if (!account.user) return;
+    hidePlanPreview();
+    if (!wiz.langChosen) wiz.lang = state.language === "roman_ur" ? "roman_ur" : "en";
+    wiz.kind = kind;
+    wiz.steps = WIZ_FLOWS[kind][state.audience === "junior" ? "junior" : "senior"];
+    wiz.index = 0;
+    wiz.answers = {};
+    $("plan-wizard").hidden = false;
+    $("plan-tell").hidden = true;
+    plannerMsg("plan-msg", "");
+    showWizStep(true);
+  }
+
+  function closeWizard(returnFocus) {
+    if (micRecording() && mic.target === "wizard") stopRecording(true);
+    $("plan-wizard").hidden = true;
+    $("plan-tell").hidden = false;
+    if (returnFocus) $(wiz.kind === "week" ? "plan-week-btn" : "plan-day-btn").focus();
+  }
+
+  // The answers become one text for the AI to read (labelled lines); time and feeling are
+  // kept by the browser and only saved with "Add all".
+  function wizFinish() {
+    var lines = [];
+    wiz.steps.forEach(function (key) {
+      var q = WIZ_Q[key];
+      if (q.type === "text" && wiz.answers[key]) lines.push(q.label + ": " + wiz.answers[key]);
+    });
+    var day = null;
+    if (wiz.kind === "day" && (wiz.answers.energy || typeof wiz.answers.minutes === "number")) {
+      day = { energy: wiz.answers.energy || null,
+              minutes: typeof wiz.answers.minutes === "number" ? wiz.answers.minutes : null };
+    }
+    var focus = wiz.kind === "week" ? (wiz.answers.focus || "") : "";
+    if (!lines.length) {
+      if (!day) {
+        plannerMsg("plan-msg", wizUr() ? "Kuch add karne ko nahi. Ek do sawalon ka jawab dein."
+          : "Nothing to add yet. Answer a question or two, then try again.", false);
+        return;
+      }
+      closeWizard(false);
+      showPlanPreview({ tasks: [], events: [], problems: [] }, day, wiz.kind);
+      return;
+    }
+    readPlan(lines.join("\n"), wiz.kind, focus, day, $("wiz-next"));
+  }
+
+  function readPlan(text, context, focus, day, button) {
+    button.disabled = true;
+    plannerMsg("plan-msg", "Reading what you need to do…", true);
+    api("POST", "/api/planner/parse", { text: text, language: planLanguage(), context: context,
+                                        focus_subject: focus || "" }).then(function (res) {
+      if (!res.ok) { plannerFailed(res, "plan-msg", "Couldn't read that. Please try again."); return; }
+      plannerMsg("plan-msg", "");
+      if (context !== "free") closeWizard(false);
+      showPlanPreview(res.data, day, context);
+    }).catch(function (err) {
+      plannerMsg("plan-msg", failText("readPlan", err), false);
+    }).then(function () { button.disabled = false; });
+  }
+
+  function readTellMe() {
+    var text = $("plan-text").value.trim();
+    if (!text) { plannerMsg("plan-msg", "Tell me what you need to do first.", false); $("plan-text").focus(); return; }
+    readPlan(text, "free", "", null, $("plan-read"));
+  }
+
+  // ---- the preview: every row can be changed or removed; nothing is saved until "Add all"
+  function ppField(el, field, label) {
+    el.setAttribute("data-field", field);
+    el.setAttribute("aria-label", label);
+    return el;
+  }
+  function ppInput(type, value, field, label, max) {
+    var el = make("input");
+    el.type = type;
+    el.value = value === null || value === undefined ? "" : String(value);
+    if (max) el.maxLength = max;
+    return ppField(el, field, label);
+  }
+  function ppSelect(choices, value, field, label) {
+    var el = make("select");
+    choices.forEach(function (c) {
+      var o = make("option", "", c.charAt(0).toUpperCase() + c.slice(1));
+      o.value = c;
+      el.appendChild(o);
+    });
+    el.value = choices.indexOf(value) >= 0 ? value : choices[Math.floor(choices.length / 2)];
+    return ppField(el, field, label);
+  }
+
+  function ppRemoveButton(li) {
+    var remove = make("button", "btn btn-ghost plan-btn", "Remove");
+    remove.type = "button";
+    remove.addEventListener("click", function () {
+      li.parentNode.removeChild(li);
+      if (!$("plan-rows").firstChild && !pp.day) hidePlanPreview();
+    });
+    return remove;
+  }
+
+  function taskPreviewRow(t) {
+    var li = make("li", "schedule-row plan-row");
+    li.setAttribute("data-kind", "task");
+    li.appendChild(make("span", "tag", "Task"));
+    var minutes = ppInput("number", t.estimated_minutes, "minutes", "Minutes needed");
+    minutes.min = "5"; minutes.max = "600"; minutes.step = "5";
+    [ppInput("text", t.title, "title", "Task title", 80),
+     ppInput("text", t.subject, "subject", "Subject", 40),
+     ppInput("date", t.due_date, "due_date", "Due date"),
+     minutes,
+     ppSelect(["low", "medium", "high"], t.priority, "priority", "Priority"),
+     ppSelect(["light", "medium", "hard"], t.difficulty, "difficulty", "Difficulty"),
+     ppRemoveButton(li)].forEach(function (e) { li.appendChild(e); });
+    if (t.due_time) li.setAttribute("data-due-time", t.due_time);
+    return li;
+  }
+
+  function eventPreviewRow(e) {
+    var li = make("li", "schedule-row plan-row");
+    li.setAttribute("data-kind", "event");
+    li.appendChild(make("span", "tag", "Event"));
+    var type = typeSelect(e.type);
+    ppField(type, "type", "Type");
+    [ppInput("text", e.title, "title", "Event title", 60),
+     ppInput("date", e.date, "date", "Date"),
+     ppInput("time", e.start, "start", "Start"),
+     ppInput("time", e.end, "end", "End"),
+     type, ppRemoveButton(li)].forEach(function (el) { li.appendChild(el); });
+    return li;
+  }
+
+  function daySummary(day) {
+    var energy = { energised: "feeling energised", normal: "feeling normal",
+                   tired: "feeling tired, so shorter sessions and lighter work first" }[day.energy];
+    var parts = [];
+    if (typeof day.minutes === "number") parts.push(day.minutes + " minutes for study");
+    if (energy) parts.push(energy);
+    return "Today: " + parts.join(" · ");
+  }
+
+  function showPlanPreview(data, day, context) {
+    pp.day = day || null;
+    pp.context = context || "free";
+    var rows = $("plan-rows"), probs = $("plan-problems");
+    clearChildren(rows);
+    clearChildren(probs);
+    (data.problems || []).forEach(function (p) { probs.appendChild(make("li", "", p)); });
+    (data.tasks || []).forEach(function (t) { rows.appendChild(taskPreviewRow(t)); });
+    (data.events || []).forEach(function (e) { rows.appendChild(eventPreviewRow(e)); });
+    $("plan-day-summary").textContent = pp.day ? daySummary(pp.day) : "";
+    $("plan-day-summary").hidden = !pp.day;
+    if (!rows.firstChild && !pp.day) {
+      plannerMsg("plan-msg", "I couldn't find any tasks or events in that. Try short parts like \"maths worksheet due tomorrow\".", false);
+      $("plan-preview").hidden = !probs.firstChild;
+      $("plan-add").hidden = true;
+      return;
+    }
+    $("plan-add").hidden = false;
+    $("plan-add").textContent = pp.context === "free" ? "Add all" : "Add all and plan";
+    $("plan-preview").hidden = false;
+    var first = rows.querySelector("input") || $("plan-add");
+    first.focus();
+  }
+
+  function hidePlanPreview() {
+    pp.day = null;
+    $("plan-preview").hidden = true;
+    clearChildren($("plan-rows"));
+    clearChildren($("plan-problems"));
+    $("plan-day-summary").hidden = true;
+  }
+
+  function ppValue(li, field) {
+    var el = li.querySelector('[data-field="' + field + '"]');
+    return el ? el.value.trim() : "";
+  }
+
+  function addAllPlanned() {
+    var items = $("plan-rows").children;
+    var tasks = [], events = [];
+    for (var i = 0; i < items.length; i++) {
+      var li = items[i];
+      var where = "Row " + (i + 1) + ": ";
+      if (li.getAttribute("data-kind") === "task") {
+        var minutes = Number(ppValue(li, "minutes"));
+        var t = { title: ppValue(li, "title"), subject: ppValue(li, "subject"),
+                  due_date: ppValue(li, "due_date"), due_time: li.getAttribute("data-due-time") || null,
+                  estimated_minutes: minutes, priority: ppValue(li, "priority"),
+                  difficulty: ppValue(li, "difficulty") };
+        var problem = !t.title ? "the task needs a title." : !t.due_date ? "pick a due date."
+          : (!Number.isInteger(minutes) || minutes < 5 || minutes > 600) ? "minutes: a whole number from 5 to 600." : "";
+        if (problem) { plannerMsg("plan-msg", where + problem, false); li.querySelector("input").focus(); return; }
+        tasks.push(t);
+      } else {
+        var e = { title: ppValue(li, "title"), date: ppValue(li, "date"), start: ppValue(li, "start"),
+                  end: ppValue(li, "end"), type: ppValue(li, "type") };
+        var bad = !e.date ? "pick a date." : blockProblem({ day: 0, start: e.start, end: e.end, title: e.title });
+        if (bad) { plannerMsg("plan-msg", where + bad.charAt(0).toLowerCase() + bad.slice(1), false); li.querySelector("input").focus(); return; }
+        events.push(e);
+      }
+    }
+    if (!tasks.length && !events.length && !pp.day) return;
+    var body = { confirmed: true, tasks: tasks, events: events };
+    if (pp.day) body.day = pp.day;
+    $("plan-add").disabled = true;
+    api("POST", "/api/planner/confirm", body).then(function (res) {
+      if (!res.ok) { plannerFailed(res, "plan-msg", "Couldn't add those. Nothing was saved."); return; }
+      hidePlanPreview();
+      $("plan-text").value = "";
+      var parts = [];
+      if (tasks.length) parts.push(tasks.length + (tasks.length === 1 ? " task" : " tasks"));
+      if (events.length) parts.push(events.length + (events.length === 1 ? " event" : " events"));
+      plannerMsg("plan-msg", (parts.length ? "Added " + parts.join(" and ") + ". " : "")
+        + "Your plan is ready: see Today's study plan and the reason for each session.", true);
+      loadPlanner();
+      $("today-sessions").scrollIntoView({ block: "nearest" });
+    }).catch(function (err) {
+      plannerMsg("plan-msg", failText("addAllPlanned", err), false);
+    }).then(function () { $("plan-add").disabled = false; });
+  }
+
+  function clearPlanHelper() {
+    if (micRecording() && mic.target !== "chat") stopRecording(true);
+    $("plan-wizard").hidden = true;
+    $("plan-tell").hidden = false;
+    hidePlanPreview();
+    $("plan-text").value = "";
+    $("wiz-text").value = "";
+    wiz.kind = null; wiz.answers = {}; wiz.index = 0; wiz.langChosen = false;
+    plannerMsg("plan-msg", "");
+    $("plan-setup").hidden = true;
+    setup.checked = false;
+  }
+
+  function initPlanHelper() {
+    initStudyStyle();
+    $("plan-day-btn").addEventListener("click", function () { openWizard("day"); });
+    $("plan-week-btn").addEventListener("click", function () { openWizard("week"); });
+    $("wiz-next").addEventListener("click", function () { wizNext(false); });
+    $("wiz-back").addEventListener("click", wizBack);
+    $("wiz-cancel").addEventListener("click", function () {
+      closeWizard(true);
+      plannerMsg("plan-msg", "Nothing was saved.", true);
+    });
+    $("wiz-text").addEventListener("keydown", function (evt) {
+      if (evt.key === "Enter" && !evt.shiftKey) { evt.preventDefault(); wizNext(false); }
+    });
+    onEach("#wiz-language button", function () {
+      wizKeepTyped();
+      wiz.lang = this.getAttribute("data-wiz-lang") === "roman_ur" ? "roman_ur" : "en";
+      wiz.langChosen = true;
+      if (wiz.kind) showWizStep(false);
+      else renderWizLang();
+    });
+    $("plan-read").addEventListener("click", readTellMe);
+    $("plan-cancel").addEventListener("click", function () {
+      hidePlanPreview();
+      plannerMsg("plan-msg", "Nothing was saved.", true);
+    });
+    $("plan-add").addEventListener("click", addAllPlanned);
+    $("setup-timetable").addEventListener("click", function () {
+      $("timetable-card").open = true;
+      $("timetable-card").scrollIntoView({ block: "start" });
+      $("schedule-text").focus();
+    });
+    $("setup-hours").addEventListener("click", function () {
+      setSettingsOpen(true, false);
+      $("productive-hours").scrollIntoView({ block: "start" });
+      var cell = $("ph-grid").querySelector('.ph-cell[tabindex="0"]');
+      if (cell) cell.focus();
+    });
+    $("setup-done").addEventListener("click", finishSetup);
   }
 
   // ---------- wiring

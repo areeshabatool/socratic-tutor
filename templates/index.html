@@ -270,6 +270,35 @@
             </div>
             <p id="goal-msg" class="status-msg" role="status" hidden></p>
           </div>
+          <div id="productive-hours" class="study-style" hidden>
+            <h3 class="study-style-title">My study style</h3>
+            <span class="field-label" id="ph-grid-label">When do you focus best?</span>
+            <p class="hint">Tap the hours when your mind is freshest. Hard and important work goes there first.</p>
+            <div id="ph-presets" class="ph-presets" role="group" aria-label="Quick picks">
+              <button type="button" class="btn btn-secondary plan-btn" data-preset="early_bird"><span aria-hidden="true">🌅</span> Early bird</button>
+              <button type="button" class="btn btn-secondary plan-btn" data-preset="afternoon"><span aria-hidden="true">☀</span> Afternoon</button>
+              <button type="button" class="btn btn-secondary plan-btn" data-preset="evening"><span aria-hidden="true">🌇</span> Evening</button>
+              <button type="button" class="btn btn-secondary plan-btn" data-preset="night_owl"><span aria-hidden="true">🦉</span> Night owl</button>
+              <button type="button" class="btn btn-ghost plan-btn" data-preset="clear">Clear</button>
+            </div>
+            <div id="ph-grid" class="ph-grid" role="group" aria-labelledby="ph-grid-label" aria-describedby="ph-grid-help"></div>
+            <p id="ph-grid-help" class="sr-only">Each button is one hour on one day. Arrow keys move between hours and days; Space or Enter picks an hour.</p>
+            <span class="field-label" id="ph-session-label">Session length</span>
+            <div id="ph-session" class="segmented compact" role="group" aria-labelledby="ph-session-label">
+              <button type="button" data-session="25" aria-pressed="false">25 min</button>
+              <button type="button" data-session="45" aria-pressed="false">45 min</button>
+              <button type="button" data-session="60" aria-pressed="false">60 min</button>
+            </div>
+            <div class="ph-numbers">
+              <div><label for="ph-break">Break after each session (minutes)</label><input id="ph-break" type="number" min="0" max="30" step="5" inputmode="numeric"></div>
+              <div><label for="ph-max">Most study per day (minutes)</label><input id="ph-max" type="number" min="15" max="600" step="15" inputmode="numeric"></div>
+            </div>
+            <span class="field-label" id="ph-off-label">Days off</span>
+            <div id="ph-days-off" class="ph-days" role="group" aria-labelledby="ph-off-label"></div>
+            <label class="tour-always"><input id="ph-hard-first" type="checkbox" role="switch"> Do hard subjects first when I'm fresh</label>
+            <p id="ph-msg" class="status-msg" role="status" hidden></p>
+            <button id="ph-save" class="btn btn-primary" type="button">Save my study style</button>
+          </div>
           <div id="demo-section" class="demo-section" hidden>
             <span class="field-label">Demo (mock mode only)</span>
             <button id="demo-btn" class="btn btn-secondary" type="button">Load demo data</button>
@@ -372,6 +401,67 @@
     </form>
     <p id="planner-msg" class="status-msg" role="status" hidden></p>
 
+    <section id="plan-setup" class="card plan-setup" aria-labelledby="plan-setup-title" hidden>
+      <h2 id="plan-setup-title" class="card-title"><span aria-hidden="true">👋</span> Let's set up your planner</h2>
+      <p class="hint">Two quick steps, so your plan fits your real week.</p>
+      <ol class="setup-steps">
+        <li><button id="setup-timetable" class="btn btn-secondary" type="button">1. Add my weekly timetable</button></li>
+        <li><button id="setup-hours" class="btn btn-secondary" type="button">2. Pick my best focus hours</button></li>
+      </ol>
+      <div class="row end"><button id="setup-done" class="btn btn-ghost" type="button">Done, or skip for now</button></div>
+    </section>
+
+    <section class="card plan-helper" aria-labelledby="plan-helper-title">
+      <h2 id="plan-helper-title" class="card-title"><span aria-hidden="true">✨</span> Plan with me</h2>
+      <div class="plan-actions">
+        <button id="plan-day-btn" class="btn btn-primary" type="button"><span aria-hidden="true">☀</span> Plan my day</button>
+        <button id="plan-week-btn" class="btn btn-secondary" type="button"><span aria-hidden="true">🗓</span> Plan my week</button>
+      </div>
+
+      <div id="plan-wizard" class="plan-wizard" role="group" aria-labelledby="wiz-question" hidden>
+        <div class="wiz-top">
+          <span id="wiz-step" class="wiz-step"></span>
+          <div id="wiz-language" class="segmented compact" role="group" aria-label="Language of the questions">
+            <button type="button" data-wiz-lang="en" aria-pressed="true">English</button>
+            <button type="button" data-wiz-lang="roman_ur" aria-pressed="false">Roman Urdu</button>
+          </div>
+        </div>
+        <h3 id="wiz-question" class="wiz-question" tabindex="-1"></h3>
+        <div id="wiz-options" class="wiz-options" role="group" aria-labelledby="wiz-question"></div>
+        <div id="wiz-answer" class="plan-input">
+          <label for="wiz-text" id="wiz-text-label" class="sr-only">Your answer</label>
+          <textarea id="wiz-text" rows="2" maxlength="300"></textarea>
+          <button id="wiz-mic" class="btn mic-btn" type="button" aria-pressed="false" aria-label="Speak your answer" title="Speak your answer" hidden><span class="mic-icon" aria-hidden="true">🎤</span></button>
+        </div>
+        <div class="row end">
+          <button id="wiz-cancel" class="btn btn-ghost" type="button">Cancel</button>
+          <button id="wiz-back" class="btn btn-secondary" type="button">Back</button>
+          <button id="wiz-next" class="btn btn-primary" type="button">Next</button>
+        </div>
+      </div>
+
+      <div id="plan-tell" class="plan-tell">
+        <label for="plan-text">Tell me what you need to do</label>
+        <div class="plan-input">
+          <textarea id="plan-text" rows="2" maxlength="1500" placeholder="maths worksheet due tomorrow, revise science for Friday's test, football 5 to 6 today"></textarea>
+          <button id="plan-mic" class="btn mic-btn" type="button" aria-pressed="false" aria-label="Speak your tasks" title="Speak your tasks" hidden><span class="mic-icon" aria-hidden="true">🎤</span></button>
+        </div>
+        <div class="row end"><button id="plan-read" class="btn btn-secondary" type="button">Make a preview</button></div>
+      </div>
+
+      <div id="plan-preview" class="schedule-preview" hidden>
+        <p class="hint">Check everything and fix what's wrong. Nothing is saved until you press Add all.</p>
+        <ul id="plan-problems" class="problem-list"></ul>
+        <p id="plan-day-summary" class="plan-day-summary" hidden></p>
+        <ol id="plan-rows" class="schedule-rows"></ol>
+        <div class="row end">
+          <button id="plan-cancel" class="btn btn-secondary" type="button">Cancel</button>
+          <button id="plan-add" class="btn btn-primary" type="button">Add all</button>
+        </div>
+      </div>
+      <p id="plan-msg" class="status-msg" role="status" hidden></p>
+    </section>
+
     <div class="today-grid">
       <section class="card" aria-labelledby="today-blocks-title">
         <h2 id="today-blocks-title" class="card-title"><span aria-hidden="true">🏫</span> Today's timetable</h2>
@@ -409,6 +499,8 @@
           <div><label for="tf-time">Due time (optional)</label><input id="tf-time" type="time"></div>
           <div><label for="tf-priority">Priority</label>
             <select id="tf-priority"><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></div>
+          <div><label for="tf-difficulty">Difficulty</label>
+            <select id="tf-difficulty"><option value="hard">Hard</option><option value="medium">Medium</option><option value="light">Light</option></select></div>
           <div><label for="tf-status">Status</label>
             <select id="tf-status"><option value="todo">To do</option><option value="in_progress">In progress</option><option value="done">Done</option></select></div>
           <div class="span-2"><label for="tf-notes">Short notes</label><textarea id="tf-notes" rows="2" maxlength="300"></textarea></div>

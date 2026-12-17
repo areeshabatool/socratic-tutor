@@ -15,6 +15,10 @@ What is stored, and nothing more:
 - (version 4) tasks.done_at: when the student marked a task done (local "YYYY-MM-DDTHH:MM",
   for on-time vs late on the Progress page), and users.daily_goal: focus minutes a day
   (NULL = the audience's default, progress.default_goal()).
+- (version 5) tasks.difficulty (hard / medium / light); productive_hours: one row per user
+  with "My study style" (the productive-hour ranges as JSON, hard_first, setup_done) and the
+  answers of today's "Plan my day" (date, energy, minutes); events: one-off classes and
+  events on a date (the weekly timetable is the timetable table).
 
 The schema version is kept in PRAGMA user_version. To change the schema later, append a new
 entry to MIGRATIONS (never edit an old one): every database is brought up to date, one
@@ -102,10 +106,36 @@ MIGRATIONS = [
         "ALTER TABLE users ADD COLUMN daily_goal INTEGER "
         "CHECK (daily_goal IS NULL OR daily_goal BETWEEN 5 AND 600)",
     ],
+    # version 5: the smarter planner (difficulty, productive hours, one-off events)
+    [
+        "ALTER TABLE tasks ADD COLUMN difficulty TEXT NOT NULL DEFAULT 'medium' "
+        "CHECK (difficulty IN ('hard', 'medium', 'light'))",
+        """CREATE TABLE productive_hours (
+            user_id     INTEGER PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+            slots       TEXT    NOT NULL,  -- JSON: 7 x [{start, end}], Monday first
+            hard_first  INTEGER NOT NULL DEFAULT 1 CHECK (hard_first IN (0, 1)),
+            setup_done  INTEGER NOT NULL DEFAULT 0 CHECK (setup_done IN (0, 1)),
+            day_date    TEXT    CHECK (day_date IS NULL OR length(day_date) = 10),
+            day_energy  TEXT    CHECK (day_energy IS NULL OR
+                                       day_energy IN ('energised', 'normal', 'tired')),
+            day_minutes INTEGER CHECK (day_minutes IS NULL OR day_minutes BETWEEN 0 AND 600)
+        )""",
+        """CREATE TABLE events (
+            id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            date    TEXT    NOT NULL CHECK (length(date) = 10),
+            start   TEXT    NOT NULL CHECK (length(start) = 5),
+            "end"   TEXT    NOT NULL CHECK (length("end") = 5 AND "end" > start),
+            title   TEXT    NOT NULL CHECK (length(title) BETWEEN 1 AND 60),
+            kind    TEXT    NOT NULL CHECK (kind IN ('school', 'tuition', 'sports', 'other'))
+        )""",
+        "CREATE INDEX events_user_date ON events (user_id, date)",
+    ],
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 # every table with a user_id column (all deleted with the account)
-USER_TABLES = ("activity", "timetable", "tasks", "planner_settings", "journal")
+USER_TABLES = ("activity", "timetable", "tasks", "planner_settings", "journal",
+               "productive_hours", "events")
 
 _migrated = set()
 _migrate_lock = threading.Lock()
@@ -324,7 +354,7 @@ def delete_block(user_id, block_id) -> bool:
 
 
 TASK_FIELDS = ("title", "subject", "due_date", "due_time", "estimated_minutes", "priority",
-               "status", "notes")
+               "difficulty", "status", "notes")
 
 
 def _task(row):
@@ -347,17 +377,25 @@ def task_for(user_id, task_id):
     return _task(row) if row else None
 
 
+def _task_values(t):
+    return tuple(t.get(k, "medium") if k == "difficulty" else t[k] for k in TASK_FIELDS)
+
+
+def _insert_task(conn, user_id, t):
+    return conn.execute(
+        f"INSERT INTO tasks (user_id, {', '.join(TASK_FIELDS)}, created_on, done_at) "
+        f"VALUES (?, {', '.join('?' * len(TASK_FIELDS))}, ?, ?)",
+        (user_id, *_task_values(t), today(),
+         now_minute() if t["status"] == "done" else None)).lastrowid
+
+
 def add_task(user_id, t, limit):
     with transaction() as conn:
         count = conn.execute("SELECT COUNT(*) FROM tasks WHERE user_id = ?",
                              (user_id,)).fetchone()[0]
         if count >= limit:
             raise TooMany()
-        task_id = conn.execute(
-            f"INSERT INTO tasks (user_id, {', '.join(TASK_FIELDS)}, created_on, done_at) "
-            f"VALUES (?, {', '.join('?' * len(TASK_FIELDS))}, ?, ?)",
-            (user_id, *(t[k] for k in TASK_FIELDS), today(),
-             now_minute() if t["status"] == "done" else None)).lastrowid
+        task_id = _insert_task(conn, user_id, t)
     return task_for(user_id, task_id)
 
 
@@ -369,7 +407,7 @@ def update_task(user_id, task_id, t):
                      "done_at = CASE WHEN ? != 'done' THEN NULL "
                      "WHEN status = 'done' AND done_at IS NOT NULL THEN done_at ELSE ? END "
                      "WHERE id = ? AND user_id = ?",
-                     (*(t[k] for k in TASK_FIELDS), t["status"], now_minute(), task_id, user_id))
+                     (*_task_values(t), t["status"], now_minute(), task_id, user_id))
     return task_for(user_id, task_id)
 
 
@@ -403,13 +441,109 @@ def planner_settings_for(user_id):
 
 def save_planner_settings(user_id, s):
     with transaction() as conn:
-        conn.execute("INSERT INTO planner_settings (user_id, windows, max_daily, "
-                     "session_minutes, break_minutes) VALUES (?, ?, ?, ?, ?) "
-                     "ON CONFLICT (user_id) DO UPDATE SET windows = excluded.windows, "
-                     "max_daily = excluded.max_daily, session_minutes = excluded.session_minutes, "
-                     "break_minutes = excluded.break_minutes",
-                     (user_id, json.dumps(s["windows"]), s["max_daily"], s["session_minutes"],
-                      s["break_minutes"]))
+        _save_planner_settings(conn, user_id, s)
+
+
+def _save_planner_settings(conn, user_id, s):
+    conn.execute("INSERT INTO planner_settings (user_id, windows, max_daily, "
+                 "session_minutes, break_minutes) VALUES (?, ?, ?, ?, ?) "
+                 "ON CONFLICT (user_id) DO UPDATE SET windows = excluded.windows, "
+                 "max_daily = excluded.max_daily, session_minutes = excluded.session_minutes, "
+                 "break_minutes = excluded.break_minutes",
+                 (user_id, json.dumps(s["windows"]), s["max_daily"], s["session_minutes"],
+                  s["break_minutes"]))
+
+
+# ---------------------------------------------------------------- "My study style" and events
+
+def preferences_for(user_id):
+    """{slots, hard_first, setup_done, today: {date, energy, minutes} | None}, or None when
+    the student has saved none yet."""
+    with transaction() as conn:
+        row = conn.execute("SELECT * FROM productive_hours WHERE user_id = ?",
+                           (user_id,)).fetchone()
+    if row is None:
+        return None
+    today_answers = None
+    if row["day_date"]:
+        today_answers = {"date": row["day_date"], "energy": row["day_energy"],
+                         "minutes": row["day_minutes"]}
+    return {"slots": json.loads(row["slots"]), "hard_first": bool(row["hard_first"]),
+            "setup_done": bool(row["setup_done"]), "today": today_answers}
+
+
+_EMPTY_SLOTS = json.dumps([[] for _ in range(7)])
+
+
+def _save_preferences(conn, user_id, prefs):
+    conn.execute("INSERT INTO productive_hours (user_id, slots, hard_first, setup_done) "
+                 "VALUES (?, ?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET "
+                 "slots = excluded.slots, hard_first = excluded.hard_first, "
+                 "setup_done = excluded.setup_done",
+                 (user_id, json.dumps(prefs["slots"]), int(prefs["hard_first"]),
+                  int(prefs["setup_done"])))
+
+
+def _save_day(conn, user_id, date, day):
+    conn.execute("INSERT INTO productive_hours (user_id, slots, day_date, day_energy, "
+                 "day_minutes) VALUES (?, ?, ?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET "
+                 "day_date = excluded.day_date, day_energy = excluded.day_energy, "
+                 "day_minutes = excluded.day_minutes",
+                 (user_id, _EMPTY_SLOTS, date, day["energy"], day["minutes"]))
+
+
+def save_preferences(user_id, prefs, settings):
+    """"My study style": the productive hours and the planner settings, in ONE transaction."""
+    with transaction() as conn:
+        _save_preferences(conn, user_id, prefs)
+        _save_planner_settings(conn, user_id, settings)
+
+
+def _event(row):
+    return {"id": row["id"], "date": row["date"], "start": row["start"], "end": row["end"],
+            "title": row["title"], "type": row["kind"]}
+
+
+def events_for(user_id, from_date=None):
+    """The student's one-off events (from from_date on), by date and time."""
+    with transaction() as conn:
+        rows = conn.execute('SELECT * FROM events WHERE user_id = ? AND date >= ? '
+                            'ORDER BY date, start, "end", id',
+                            (user_id, from_date or "")).fetchall()
+    return [_event(r) for r in rows]
+
+
+def delete_event(user_id, event_id) -> bool:
+    with transaction() as conn:
+        return conn.execute("DELETE FROM events WHERE id = ? AND user_id = ?",
+                            (event_id, user_id)).rowcount > 0
+
+
+def add_planned(user_id, tasks, events, day, date, task_limit, event_limit, prune_before):
+    """Save the confirmed preview: every task and event, and today's answers, or NOTHING
+    (TooMany if a limit would be passed). Events before prune_before are tidied away."""
+    with transaction() as conn:
+        conn.execute("DELETE FROM events WHERE user_id = ? AND date < ?", (user_id, prune_before))
+        count = conn.execute("SELECT COUNT(*) FROM tasks WHERE user_id = ?",
+                             (user_id,)).fetchone()[0]
+        if count + len(tasks) > task_limit:
+            raise TooMany()
+        count = conn.execute("SELECT COUNT(*) FROM events WHERE user_id = ?",
+                             (user_id,)).fetchone()[0]
+        if count + len(events) > event_limit:
+            raise TooMany()
+        task_ids = [_insert_task(conn, user_id, t) for t in tasks]
+        event_ids = [conn.execute('INSERT INTO events (user_id, date, start, "end", title, kind) '
+                                  "VALUES (?, ?, ?, ?, ?, ?)",
+                                  (user_id, e["date"], e["start"], e["end"], e["title"],
+                                   e["type"])).lastrowid for e in events]
+        if day is not None:
+            _save_day(conn, user_id, date, day)
+    saved_tasks = [task_for(user_id, i) for i in task_ids]
+    with transaction() as conn:
+        rows = [conn.execute("SELECT * FROM events WHERE id = ? AND user_id = ?",
+                             (i, user_id)).fetchone() for i in event_ids]
+    return saved_tasks, [_event(r) for r in rows]
 
 
 # ---------------------------------------------------------------- progress
@@ -437,7 +571,7 @@ def load_demo(user_id, activity, tasks, journal_rows):
         conn.executemany(
             f"INSERT INTO tasks (user_id, {', '.join(TASK_FIELDS)}, spent_minutes, created_on, "
             f"done_at) VALUES (?, {', '.join('?' * len(TASK_FIELDS))}, ?, ?, ?)",
-            [(user_id, *(t[k] for k in TASK_FIELDS), t["spent_minutes"], t["created_on"],
+            [(user_id, *_task_values(t), t["spent_minutes"], t["created_on"],
               t["done_at"]) for t in tasks])
         conn.executemany("INSERT INTO journal (user_id, date, data) VALUES (?, ?, ?)",
                          [(user_id, date, token) for date, token in journal_rows])

@@ -11,6 +11,13 @@ plan made by planner.plan_schedule() (code, never the AI).
 - Titles, subjects and notes are never logged and never sent to the AI.
 - GET /api/today gives the Today screen everything in ONE response: on a server with one
   worker (PythonAnywhere free plan) several parallel requests would only queue.
+- "My study style" (GET/PUT /api/planner/preferences): productive hours, session length,
+  breaks, the daily max, days off and "hard subjects first", saved per student.
+- "Tell me what you need to do" and the guided questions (POST /api/planner/parse) return a
+  PREVIEW of tasks and one-off events only: the dates are worked out by code from the
+  server's date. Nothing is saved until POST /api/planner/confirm with "confirmed": true
+  (all of it, or none). The text is sent to the AI once to be read; it is never stored or
+  logged, and saved titles are never sent to the AI.
 """
 import datetime
 import logging
@@ -30,6 +37,10 @@ TOO_MANY_TASKS = f"You can keep at most {planner.MAX_TASKS} tasks. Delete some f
 TOO_MANY_BLOCKS = f"Your timetable can hold at most {planner.MAX_BLOCKS} blocks."
 SCHEDULE_FAILED = ("Sorry, the tutor couldn't read that schedule. Try short parts like "
                    "\"school 8 to 2 Monday to Friday\", or add the blocks yourself.")
+TOO_MANY_EVENTS = f"You can keep at most {planner.MAX_EVENTS} events."
+PLAN_FAILED = ("Sorry, the tutor couldn't read that. Try short parts like \"maths worksheet "
+               "due tomorrow\", or add the tasks yourself.")
+EVENT_KEEP_DAYS = 7  # past one-off events are tidied away after a week
 TOO_FAST = ("You're sending requests very fast. Take a short break and try again "
             "in a few minutes.")
 
@@ -48,6 +59,30 @@ def _user():
 
 def _settings(user):
     return db.planner_settings_for(user["id"]) or planner.default_settings(user["audience"])
+
+
+def _prefs(user):
+    """The saved "My study style" (with today's answers), or the defaults."""
+    saved = db.preferences_for(user["id"])
+    return saved or dict(planner.default_preferences(), today=None)
+
+
+def _server_today():
+    """The server's date: relative dates ("tomorrow") are worked out from it."""
+    return datetime.date.today()
+
+
+def _events(user, today):
+    return db.events_for(user["id"], today.isoformat())
+
+
+def _too_fast():
+    ip = request.remote_addr or "unknown"
+    if quota.extra_limiter.hit(ip):
+        return None
+    res = _error(TOO_FAST, 429)
+    res.headers["Retry-After"] = str(quota.extra_limiter.retry_after(ip))
+    return res
 
 
 def _invalid(exc):
@@ -232,8 +267,10 @@ def plan():
     except planner.Invalid as exc:
         return _invalid(exc)
     blocks = db.blocks_for(user["id"])
-    result = planner.plan_schedule(db.tasks_for(user["id"]), blocks, _settings(user), now)
-    result["week"] = planner.week_view(result, blocks, now.date())
+    events = _events(user, now.date())
+    result = planner.plan_schedule(db.tasks_for(user["id"]), blocks, _settings(user), now,
+                                   _prefs(user), events)
+    result["week"] = planner.week_view(result, blocks, now.date(), events=events)
     return jsonify(result)
 
 
@@ -260,14 +297,15 @@ def today():
     blocks = db.blocks_for(user["id"])
     tasks = db.tasks_for(user["id"])
     settings = _settings(user)
+    events = _events(user, now.date())
     out = {"now": now.replace(second=0, microsecond=0).isoformat(timespec="minutes"),
            "timetable": blocks, "settings": settings,
            "defaults": planner.default_settings(user["audience"]),
            "plan": None, "due_soon": None, "at_risk": None, "overdue": None, "week": None,
            "tasks": tasks, "problems": []}
     try:
-        result = planner.plan_schedule(tasks, blocks, settings, now)
-        out["week"] = planner.week_view(result, blocks, now.date())
+        result = planner.plan_schedule(tasks, blocks, settings, now, _prefs(user), events)
+        out["week"] = planner.week_view(result, blocks, now.date(), events=events)
     except Exception as exc:  # noqa: BLE001: report it, still send the other parts
         # only the exception type: task titles and notes are never logged
         log.error("today: the plan could not be made (%s)", type(exc).__name__)
@@ -278,3 +316,133 @@ def today():
     for key in ("due_soon", "at_risk", "overdue"):
         out[key] = result[key]
     return jsonify(out)
+
+
+# ---------------------------------------------------------------- "My study style"
+
+def _preferences_out(user):
+    prefs, settings = _prefs(user), _settings(user)
+    return {"preferences": {"slots": prefs["slots"], "hard_first": prefs["hard_first"],
+                            "setup_done": prefs["setup_done"],
+                            "session_minutes": settings["session_minutes"],
+                            "break_minutes": settings["break_minutes"],
+                            "max_daily": settings["max_daily"],
+                            "days_off": planner.days_off(settings)},
+            "today": prefs.get("today"),
+            "presets": planner.PRESETS, "preset_names": planner.PRESET_NAMES,
+            "session_choices": list(planner.SESSION_CHOICES)}
+
+
+@bp.route("/api/planner/preferences", methods=["GET", "PUT"])
+def preferences():
+    """GET: the student's study style; PUT: change any part of it (validated, then saved in
+    one transaction with the planner settings it shares: session, break, max, days off)."""
+    user, err = _user()
+    if err:
+        return err
+    if request.method == "PUT":
+        try:
+            prefs, settings = planner.validate_preferences(
+                accounts._body(), _prefs(user), _settings(user), user["audience"])
+        except planner.Invalid as exc:
+            return _invalid(exc)
+        db.save_preferences(user["id"], prefs, settings)
+    return jsonify(_preferences_out(user))
+
+
+# ---------------------------------------------------------------- tasks said in words
+
+@bp.post("/api/planner/parse")
+def parse_plan():
+    """AI helper: read what the student needs to do (typed, spoken or answered in the guided
+    questions). Returns a PREVIEW of tasks and events only; nothing is saved."""
+    user, err = _user()
+    if err:
+        return err
+    data = accounts._body()
+    text = data.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return _error("Please tell me what you need to do first", 400)
+    if len(text) > tutor_ai.PLAN_MAX_CHARS:
+        return _error(f"Please keep it under {tutor_ai.PLAN_MAX_CHARS} characters", 400)
+    language = data.get("language", tutor_ai.ENGLISH)
+    if language not in tutor_ai.LANGUAGES:
+        return _error("unknown language", 400)
+    context = data.get("context", "free")
+    if context not in planner.CONTEXTS:
+        return _error("context must be day, week or free", 400)
+    focus = data.get("focus_subject") or ""
+    if not isinstance(focus, str) or len(focus) > planner.MAX_SUBJECT:
+        return _error(f"focus_subject must be text of at most {planner.MAX_SUBJECT} characters",
+                      400)
+    limited = _too_fast()
+    if limited:
+        return limited
+    today = _server_today()
+    try:
+        tasks, events, problems = tutor_ai.parse_plan(text.strip(), today, language, context,
+                                                      focus)
+    except tutor_ai.PlanInvalid:
+        return _error(PLAN_FAILED, 502)
+    except tutor_ai.TutorUnavailable as exc:
+        return _error(tutor_ai.unavailable_message(exc), tutor_ai.unavailable_status(exc))
+    return jsonify({"today": today.isoformat(), "tasks": tasks, "events": events,
+                    "problems": problems, "saved": False})
+
+
+@bp.post("/api/planner/confirm")
+def confirm_plan():
+    """Save what the student checked in the preview: every task and event (and today's
+    answers from "Plan my day"), or nothing at all."""
+    user, err = _user()
+    if err:
+        return err
+    data = accounts._body()
+    if data.get("confirmed") is not True:
+        return _error("Please check the list and confirm it first", 400)
+    items, raw_events, raw_day = data.get("tasks", []), data.get("events", []), data.get("day")
+    if not isinstance(items, list) or not isinstance(raw_events, list):
+        return _error("tasks and events must be lists", 400)
+    if not items and not raw_events and raw_day is None:
+        return _error("There is nothing to add", 400)
+    if len(items) > planner.MAX_PARSED_TASKS or len(raw_events) > planner.MAX_PARSED_EVENTS:
+        return _error(f"At most {planner.MAX_PARSED_TASKS} tasks and "
+                      f"{planner.MAX_PARSED_EVENTS} events at a time", 400)
+    today = _server_today()
+    tasks, events = [], []
+    for number, item in enumerate(items, 1):
+        try:
+            if isinstance(item, dict):
+                item = dict(item, status="todo")
+            tasks.append(planner.validate_task(item, today))
+        except planner.Invalid as exc:
+            return _error(f"Task {number}: {exc}", 400)
+    for number, item in enumerate(raw_events, 1):
+        try:
+            events.append(planner.validate_event(item, today))
+        except planner.Invalid as exc:
+            return _error(f"Event {number}: {exc}", 400)
+    day = None
+    if raw_day is not None:
+        try:
+            day = planner.validate_day(raw_day)
+        except planner.Invalid as exc:
+            return _invalid(exc)
+    try:
+        saved_tasks, saved_events = db.add_planned(
+            user["id"], tasks, events, day, today.isoformat(), planner.MAX_TASKS,
+            planner.MAX_EVENTS, (today - datetime.timedelta(days=EVENT_KEEP_DAYS)).isoformat())
+    except db.TooMany:
+        return _error(f"{TOO_MANY_TASKS} {TOO_MANY_EVENTS}", 400)
+    return jsonify({"tasks": saved_tasks, "events": saved_events,
+                    "today": _prefs(user).get("today")}), 201
+
+
+@bp.delete("/api/planner/events/<int:event_id>")
+def remove_event(event_id):
+    user, err = _user()
+    if err:
+        return err
+    if not db.delete_event(user["id"], event_id):
+        return _error("unknown event", 404)
+    return jsonify({"deleted": True})

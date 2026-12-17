@@ -3499,7 +3499,8 @@ class AccountTests(AccountTestCase):
         self.assertEqual(db.schema_version(), db.SCHEMA_VERSION)
         self.assertEqual({r[0] for r in self.rows(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")},
-            {"users", "activity", "timetable", "tasks", "planner_settings", "journal"})
+            {"users", "activity", "timetable", "tasks", "planner_settings", "journal",
+             "productive_hours", "events"})
 
     def test_version_1_database_upgrades_to_the_planner_schema(self):
         """A database made before the planner (version 1) keeps its rows and gains the tables."""
@@ -6046,3 +6047,789 @@ class TeachTests(TutorTestCase):
         res.close()
         self.assertNotIn('var CACHE_VERSION = "v5";', sw)
         self.assertRegex(sw, r'var CACHE_VERSION = "v\d+";')
+
+
+# ---------------------------------------------------------------- the smarter planner:
+# productive hours, difficulty, reasons, tasks said in words and the guided questions
+
+import planner_api
+
+WEDNESDAY = _dt.date(2026, 3, 4)
+EVENING = planner.PRESETS["evening"]  # Mon-Fri 17:00-19:00, Sat-Sun 10:00-12:00
+
+
+def _prefs(slots=None, hard_first=True, today=None):
+    return {"slots": slots if slots is not None else EVENING, "hard_first": hard_first,
+            "today": today}
+
+
+def _hard(tid, due, minutes, **kw):
+    t = _task(tid, due, minutes, **kw)
+    t["difficulty"] = "hard"
+    return t
+
+
+def _light(tid, due, minutes, **kw):
+    t = _task(tid, due, minutes, **kw)
+    t["difficulty"] = "light"
+    return t
+
+
+def _in_slots(session, slots=EVENING):
+    day = _dt.date.fromisoformat(session["date"]).weekday()
+    start, end = _minute(session["start"]), _minute(session["end"])
+    return any(_minute(r["start"]) <= start and end <= _minute(r["end"]) for r in slots[day])
+
+
+class StudyStylePreferenceTests(unittest.TestCase):
+    """planner.validate_preferences(): "My study style" is checked in code."""
+
+    def setUp(self):
+        self.prefs = planner.default_preferences()
+        self.settings = planner.default_settings("senior")
+
+    def check(self, data):
+        return planner.validate_preferences(data, self.prefs, self.settings, "senior")
+
+    def test_good_preferences(self):
+        prefs, settings = self.check({"slots": EVENING, "session_minutes": 60,
+                                      "break_minutes": 15, "max_daily": 120,
+                                      "days_off": [6], "hard_first": False,
+                                      "setup_done": True})
+        self.assertEqual(prefs["slots"][0], [{"start": "17:00", "end": "19:00"}])
+        self.assertEqual(prefs["slots"][5], [{"start": "10:00", "end": "12:00"}])
+        self.assertEqual((prefs["hard_first"], prefs["setup_done"]), (False, True))
+        self.assertEqual((settings["session_minutes"], settings["break_minutes"],
+                          settings["max_daily"]), (60, 15, 120))
+        self.assertIsNone(settings["windows"][6])
+        self.assertEqual(planner.days_off(settings), [6])
+        # a day that stops being a day off gets the default window back
+        _, back = planner.validate_preferences({"days_off": []}, prefs, settings, "senior")
+        self.assertEqual(back["windows"][6], {"start": "16:00", "end": "21:00"})
+
+    def test_ranges_are_sorted_and_unset_days_are_empty(self):
+        slots = [[{"start": "18:00", "end": "19:00"}, {"start": "6:00", "end": "07:30"}]] + \
+            [None] * 6
+        prefs, _ = self.check({"slots": slots})
+        self.assertEqual(prefs["slots"][0], [{"start": "06:00", "end": "07:30"},
+                                             {"start": "18:00", "end": "19:00"}])
+        self.assertEqual(prefs["slots"][1:], [[]] * 6)
+
+    def test_bad_preferences(self):
+        week = [[] for _ in range(7)]
+        bad = [{"slots": week[:6]}, {"slots": "evenings"},
+               {"slots": [[{"start": "19:00", "end": "17:00"}]] + week[1:]},
+               {"slots": [[{"start": "25:00", "end": "26:00"}]] + week[1:]},
+               {"slots": [[{"start": "17:00", "end": "19:00"},
+                           {"start": "18:00", "end": "20:00"}]] + week[1:]},
+               {"slots": [[{"start": "17:00"}]] + week[1:]},
+               {"slots": [["17-19"]] + week[1:]},
+               {"slots": [[{"start": f"{h:02d}:00", "end": f"{h:02d}:30"} for h in range(7)]]
+                + week[1:]},
+               {"session_minutes": 30}, {"session_minutes": "45"}, {"session_minutes": True},
+               {"break_minutes": 31}, {"break_minutes": -5}, {"max_daily": 10},
+               {"max_daily": 601}, {"days_off": [7]}, {"days_off": "Sunday"},
+               {"days_off": [True]}, {"days_off": list(range(7))},
+               {"hard_first": "yes"}, {"setup_done": 1}, "not an object"]
+        for data in bad:
+            with self.subTest(data=data), self.assertRaises(planner.Invalid):
+                self.check(data)
+
+    def test_day_answers(self):
+        self.assertEqual(planner.validate_day({"energy": "tired", "minutes": 60}),
+                         {"energy": "tired", "minutes": 60})
+        self.assertEqual(planner.validate_day({}), {"energy": None, "minutes": None})
+        for bad in ({"energy": "sleepy"}, {"minutes": 601}, {"minutes": "60"},
+                    {"minutes": -1}, []):
+            with self.subTest(bad=bad), self.assertRaises(planner.Invalid):
+                planner.validate_day(bad)
+
+    def test_difficulty_on_tasks(self):
+        base = {"title": "Essay", "due_date": "2026-03-05", "estimated_minutes": 30,
+                "priority": "medium", "status": "todo"}
+        self.assertEqual(planner.validate_task(base, WEDNESDAY)["difficulty"], "medium")
+        self.assertEqual(planner.validate_task(dict(base, difficulty="hard"),
+                                               WEDNESDAY)["difficulty"], "hard")
+        with self.assertRaises(planner.Invalid):
+            planner.validate_task(dict(base, difficulty="tricky"), WEDNESDAY)
+
+    def test_presets_are_valid_whole_hours(self):
+        for name, slots in planner.PRESETS.items():
+            with self.subTest(name=name):
+                self.assertEqual(planner.validate_slots(slots), slots)
+                for ranges in slots:
+                    for r in ranges:
+                        self.assertTrue(r["start"].endswith(":00") and r["end"].endswith(":00"))
+        self.assertEqual(set(planner.PRESET_NAMES), set(planner.PRESETS))
+
+
+class SmartPlanTests(unittest.TestCase):
+    """plan_schedule() with productive hours: hard and high-priority work goes into the
+    student's best focus time, light work into the other free time, and every rule of the
+    old planner (deadlines, blocks, the daily max, breaks) still holds."""
+
+    def setUp(self):
+        self.senior = planner.default_settings("senior")  # 16:00-21:00, 45-min sessions
+
+    def plan(self, tasks, blocks=(), settings=None, now=MONDAY, prefs=None, events=()):
+        return planner.plan_schedule(list(tasks), list(blocks), settings or self.senior, now,
+                                     prefs if prefs is not None else _prefs(), list(events))
+
+    def assert_rules(self, plan, blocks=(), settings=None, slots=EVENING, events=()):
+        settings = settings or self.senior
+        by_day = {}
+        for s in plan["sessions"]:
+            day = _dt.date.fromisoformat(s["date"])
+            start, end = _minute(s["start"]), _minute(s["end"])
+            self.assertEqual(end - start, s["minutes"])
+            window = settings["windows"][day.weekday()]
+            self.assertIsNotNone(window, s)
+            inside_window = _minute(window["start"]) <= start and end <= _minute(window["end"])
+            self.assertTrue(inside_window or _in_slots(s, slots), s)
+            for b in blocks:
+                if b["day"] == day.weekday():
+                    self.assertTrue(end <= _minute(b["start"]) or start >= _minute(b["end"]))
+            for e in events:
+                if e["date"] == s["date"]:
+                    self.assertTrue(end <= _minute(e["start"]) or start >= _minute(e["end"]))
+            by_day.setdefault(s["date"], []).append((start, end))
+        for date, spans in by_day.items():
+            self.assertLessEqual(sum(e - s for s, e in spans), settings["max_daily"], date)
+            spans.sort()
+            for (_, end), (start, _) in zip(spans, spans[1:]):
+                self.assertGreaterEqual(start, end + settings["break_minutes"])
+
+    def test_hard_tasks_go_into_productive_hours_and_light_tasks_elsewhere(self):
+        tasks = [_hard(1, "2026-03-06", 90), _light(2, "2026-03-06", 60),
+                 _task(3, "2026-03-06", 45, "high")]
+        plan = self.plan(tasks)
+        self.assert_rules(plan)
+        hard = [s for s in plan["sessions"] if s["task_id"] in (1, 3)]
+        light = [s for s in plan["sessions"] if s["task_id"] == 2]
+        self.assertTrue(hard and light)
+        self.assertTrue(all(_in_slots(s) for s in hard), hard)
+        self.assertTrue(all(s["productive"] for s in hard))
+        self.assertFalse(any(_in_slots(s) for s in light), light)
+        self.assertTrue(all(not s["productive"] for s in light))
+        self.assertEqual({e["status"] for e in plan["tasks"]}, {"on_track"})
+
+    def test_productive_hours_outside_the_window_are_used_too(self):
+        early = planner.PRESETS["early_bird"]  # Mon-Fri 06:00-08:00
+        plan = self.plan([_hard(1, "2026-03-03", 45)], now=MONDAY.replace(hour=5),
+                         prefs=_prefs(early))
+        self.assertEqual((plan["sessions"][0]["date"], plan["sessions"][0]["start"]),
+                         ("2026-03-02", "06:00"))
+        self.assertIn("your best focus time", plan["sessions"][0]["reason"])
+
+    def test_deadlines_still_come_first(self):
+        # the hard task is due Wednesday, so it may not wait for anything later
+        plan = self.plan([_hard(1, "2026-03-04", 240), _light(2, "2026-03-02", 100)])
+        self.assert_rules(plan)
+        for s in plan["sessions"]:
+            if s["task_id"] == 1:
+                self.assertLessEqual(s["date"], "2026-03-04")
+        light = [s for s in plan["sessions"] if s["task_id"] == 2]
+        self.assertEqual({s["date"] for s in light}, {"2026-03-02"})
+        self.assertEqual(sum(s["minutes"] for s in light), 100)
+        self.assertEqual({e["status"] for e in plan["tasks"]}, {"on_track"})
+        # a light task due at 19:00 today may use focus time when nothing else fits
+        tight = self.plan([_light(1, "2026-03-02", 150, due_time="19:00")])
+        self.assertTrue(any(s["productive"] for s in tight["sessions"]))
+        for s in tight["sessions"]:
+            self.assertLessEqual(_minute(s["end"]), _minute("19:00"))
+
+    def test_hard_work_falls_back_to_other_time_before_it_is_at_risk(self):
+        plan = self.plan([_hard(1, "2026-03-02", 150)])  # due today: 2 focus hours are not enough
+        self.assert_rules(plan)
+        self.assertEqual(plan["tasks"][0]["status"], "on_track")
+        spare = [s for s in plan["sessions"] if not s["productive"]]
+        self.assertTrue(spare)
+        self.assertIn("the best free time left", spare[0]["reason"])
+
+    def test_blocks_events_and_the_daily_max_are_respected(self):
+        blocks = [_block(0, "17:30", "18:15", "Tuition", "tuition"),
+                  _block(2, "16:00", "17:00", "Cricket", "sports")]
+        events = [{"id": 1, "date": "2026-03-03", "start": "17:00", "end": "18:00",
+                   "title": "Dentist", "type": "other"}]
+        settings = dict(self.senior, max_daily=90)
+        tasks = [_hard(1, "2026-03-06", 200, priority="high"), _light(2, "2026-03-05", 150),
+                 _task(3, "2026-03-04", 100), _hard(4, "2026-03-03", 60)]
+        plan = self.plan(tasks, blocks, settings, events=events)
+        self.assert_rules(plan, blocks, settings, events=events)
+        self.assertTrue(plan["sessions"])
+
+    def test_days_off_stay_free_even_with_productive_hours(self):
+        settings = dict(self.senior, windows=[None] + self.senior["windows"][1:])
+        plan = self.plan([_hard(1, "2026-03-04", 45)], settings=settings)
+        self.assertEqual(plan["sessions"][0]["date"], "2026-03-03")
+
+    def test_every_session_has_a_reason(self):
+        tasks = [_hard(1, "2026-03-06", 90), _light(2, "2026-03-03", 30),
+                 _task(3, "2026-03-02", 30, "high")]
+        plan = self.plan(tasks)
+        self.assertTrue(plan["sessions"])
+        for s in plan["sessions"]:
+            self.assertRegex(s["reason"], r"^\d{1,2}:\d{2} (am|pm), .+ · due .+$")
+            self.assertIn(s["why"], ("focus_time", "focus_time_spare", "light_time",
+                                     "free_time", "tired"))
+        first_hard = next(s for s in plan["sessions"] if s["task_id"] == 1)
+        self.assertEqual(first_hard["reason"], "5:40 pm, your best focus time · due Friday")
+        light = next(s for s in plan["sessions"] if s["task_id"] == 2)
+        self.assertEqual(light["reason"], "4:00 pm, good for lighter work · due tomorrow")
+        high = next(s for s in plan["sessions"] if s["task_id"] == 3)
+        self.assertEqual(high["reason"], "5:00 pm, your best focus time, high priority · due today")
+        # without productive hours the reason still says why
+        plain = self.plan([_task(1, "2026-03-20", 30)], prefs={})
+        self.assertEqual(plain["sessions"][0]["reason"],
+                         "4:00 pm, your next free time · due 20 Mar")
+
+    def test_tired_means_shorter_sessions_and_lighter_work_first(self):
+        tasks = [_hard(1, "2026-03-06", 90), _light(2, "2026-03-06", 60)]
+        fresh = self.plan(tasks)
+        tired = self.plan(tasks, prefs=_prefs(today={"date": "2026-03-02", "energy": "tired",
+                                                    "minutes": None}))
+        self.assert_rules(tired)
+        today = [s for s in tired["sessions"] if s["date"] == "2026-03-02"]
+        self.assertTrue(today)
+        self.assertLessEqual(max(s["minutes"] for s in today), planner.TIRED_SESSION_MAX)
+        self.assertLess(max(s["minutes"] for s in today),
+                        max(s["minutes"] for s in fresh["sessions"]))
+        self.assertEqual({s["task_id"] for s in today}, {2})  # light work today, hard later
+        self.assertTrue(all(s["why"] == "tired" for s in today))
+        self.assertEqual({e["status"] for e in tired["tasks"]}, {"on_track"})
+        # yesterday's answers do not count today
+        old = self.plan(tasks, prefs=_prefs(today={"date": "2026-03-01", "energy": "tired",
+                                                  "minutes": None}))
+        self.assertEqual(old, fresh)
+        self.assertEqual(planner.tired_session(45), 25)
+        self.assertEqual(planner.tired_session(25), 15)
+        self.assertEqual(planner.tired_session(10), 10)
+
+    def test_tired_still_plans_hard_work_due_today(self):
+        plan = self.plan([_hard(1, "2026-03-02", 60)],
+                         prefs=_prefs(today={"date": "2026-03-02", "energy": "tired",
+                                             "minutes": None}))
+        self.assertEqual(plan["tasks"][0]["status"], "on_track")
+        self.assertTrue(all(s["minutes"] <= 25 for s in plan["sessions"]))
+
+    def test_time_for_study_today_caps_today(self):
+        tasks = [_task(1, "2026-03-06", 300)]
+        plan = self.plan(tasks, prefs=_prefs(today={"date": "2026-03-02", "energy": None,
+                                                    "minutes": 60}))
+        today = sum(s["minutes"] for s in plan["sessions"] if s["date"] == "2026-03-02")
+        self.assertEqual(today, 60)
+        none = self.plan(tasks, prefs=_prefs(today={"date": "2026-03-02", "energy": "normal",
+                                                   "minutes": 0}))
+        self.assertFalse([s for s in none["sessions"] if s["date"] == "2026-03-02"])
+
+    def test_hard_first_order_and_switch(self):
+        tasks = [_light(1, "2026-03-05", 30), _hard(2, "2026-03-05", 30)]
+        self.assertEqual([e["id"] for e in self.plan(tasks)["tasks"]], [2, 1])
+        off = self.plan(tasks, prefs=_prefs(hard_first=False))
+        self.assertEqual([e["id"] for e in off["tasks"]], [1, 2])
+        # off: difficulty no longer claims focus time (only high priority does)
+        self.assertFalse(any(s["productive"] for s in off["sessions"] if s["task_id"] == 2))
+
+    def test_same_input_same_plan_with_preferences(self):
+        tasks = [(_hard if i % 3 == 0 else _light if i % 3 == 1 else _task)(
+            i, f"2026-03-0{3 + i % 4}", 30 + 20 * i) for i in range(1, 10)]
+        blocks = [_block(d, "16:30", "17:15", "Tuition", "tuition") for d in range(0, 7, 2)]
+        events = [{"id": 1, "date": "2026-03-03", "start": "18:00", "end": "19:00",
+                   "title": "Match", "type": "sports"}]
+        prefs = _prefs(today={"date": "2026-03-02", "energy": "tired", "minutes": 120})
+        before = copy.deepcopy((tasks, blocks, events, prefs))
+        first = self.plan(tasks, blocks, prefs=prefs, events=events)
+        rng = random.Random(3)
+        for _ in range(5):
+            t, b, e = tasks[:], blocks[:], events[:]
+            rng.shuffle(t)
+            rng.shuffle(b)
+            self.assertEqual(self.plan(t, b, prefs=prefs, events=e), first)
+        self.assertEqual(before, (tasks, blocks, events, prefs))
+
+    def test_week_view_shows_events(self):
+        events = [{"id": 7, "date": "2026-03-03", "start": "17:00", "end": "18:00",
+                   "title": "Match", "type": "sports"}]
+        plan = self.plan([], events=events)
+        week = planner.week_view(plan, [_block(1, "08:00", "14:00")], MONDAY.date(),
+                                 events=events)
+        self.assertEqual([(b["title"], bool(b.get("event"))) for b in week[1]["blocks"]],
+                         [("School", False), ("Match", True)])
+        self.assertEqual(week[0]["blocks"], [])
+
+
+class RelativeDateTests(unittest.TestCase):
+    """resolve_date(): the code (never the AI) turns date words into dates."""
+
+    def test_tomorrow_and_next_friday(self):
+        wed = WEDNESDAY  # Wednesday 4 March 2026
+        self.assertEqual(planner.resolve_date("tomorrow", wed), _dt.date(2026, 3, 5))
+        self.assertEqual(planner.resolve_date("Tomorrow!", wed), _dt.date(2026, 3, 5))
+        self.assertEqual(planner.resolve_date("next Friday", wed), _dt.date(2026, 3, 13))
+        self.assertEqual(planner.resolve_date("Friday", wed), _dt.date(2026, 3, 6))
+        self.assertEqual(planner.resolve_date("this Friday", wed), _dt.date(2026, 3, 6))
+        # from a Friday: "Friday" is today, "next Friday" a week later
+        fri = _dt.date(2026, 3, 6)
+        self.assertEqual(planner.resolve_date("friday", fri), fri)
+        self.assertEqual(planner.resolve_date("next friday", fri), _dt.date(2026, 3, 13))
+        # from a Sunday the next week starts tomorrow
+        sun = _dt.date(2026, 3, 8)
+        self.assertEqual(planner.resolve_date("next Friday", sun), _dt.date(2026, 3, 13))
+        # across a month and a year
+        self.assertEqual(planner.resolve_date("tomorrow", _dt.date(2026, 12, 31)),
+                         _dt.date(2027, 1, 1))
+        self.assertEqual(planner.resolve_date("next Friday", _dt.date(2026, 12, 30)),
+                         _dt.date(2027, 1, 8))
+
+    def test_other_words(self):
+        wed = WEDNESDAY
+        cases = {"today": wed, "tonight": wed, "aaj": wed, "kal": wed + _dt.timedelta(1),
+                 "by tomorrow": wed + _dt.timedelta(1),
+                 "day after tomorrow": _dt.date(2026, 3, 6), "parson": _dt.date(2026, 3, 6),
+                 "in 3 days": _dt.date(2026, 3, 7), "Mon": _dt.date(2026, 3, 9),
+                 "on Monday": _dt.date(2026, 3, 9), "agle Jumma": _dt.date(2026, 3, 13),
+                 "this week": _dt.date(2026, 3, 8), "next week": _dt.date(2026, 3, 9),
+                 "20 March": _dt.date(2026, 3, 20), "March 20th": _dt.date(2026, 3, 20),
+                 "2 March": _dt.date(2027, 3, 2), "20/3": _dt.date(2026, 3, 20),
+                 "2026-04-01": _dt.date(2026, 4, 1)}
+        for words, expected in cases.items():
+            with self.subTest(words=words):
+                self.assertEqual(planner.resolve_date(words, wed), expected)
+        for unclear in ("", "soon", "someday", "31 February", "2026-02-30", None, 5, "13/13"):
+            with self.subTest(unclear=unclear):
+                self.assertIsNone(planner.resolve_date(unclear, wed))
+
+
+class PlanItemsFromModelTests(unittest.TestCase):
+    """items_from_model(): everything the AI sends is checked in code."""
+
+    def test_good_items_with_dates_worked_out_by_code(self):
+        tasks, events, problems = planner.items_from_model(tutor_ai.MOCK_PLAN, WEDNESDAY)
+        self.assertEqual(problems, [])
+        self.assertEqual([(t["title"], t["due_date"], t["difficulty"], t["priority"])
+                          for t in tasks],
+                         [("Maths worksheet", "2026-03-05", "hard", "high"),
+                          ("Read the English chapter", "2026-03-13", "light", "medium")])
+        self.assertEqual(events, [{"date": "2026-03-04", "start": "17:00", "end": "18:00",
+                                   "title": "Football practice", "type": "sports"}])
+
+    def test_bad_items_are_fixed_or_left_out_with_a_reason(self):
+        data = {"tasks": [
+            "do homework",
+            {"title": "", "due": "tomorrow"},
+            {"title": "ریاضی", "due": "tomorrow"},
+            {"title": "Essay", "subject": "English", "due": "someday", "estimated_minutes": 999,
+             "priority": "urgent", "difficulty": "brutal"},
+            {"title": "Quiz prep", "subject": "maths", "due": "2025-01-01",
+             "estimated_minutes": "40", "priority": "low", "difficulty": "light",
+             "due_time": "7pm"},
+            {"title": "x" * 120, "due": "Friday", "estimated_minutes": 3}],
+            "events": [
+                {"title": "Tuition", "type": "tuition", "when": "today", "start": "4:00",
+                 "end": "6:00"},
+                {"title": "Party", "type": "party", "when": "tomorrow", "start": "18:00",
+                 "end": "20:00"},
+                {"title": "Gym", "type": "sports", "when": "whenever", "start": "10:00",
+                 "end": "11:00"},
+                {"title": "Art", "type": "other", "when": "today", "start": "99:00",
+                 "end": "11:00"}, 7]}
+        tasks, events, problems = planner.items_from_model(data, WEDNESDAY, "week",
+                                                           focus_subject="Maths")
+        self.assertEqual([t["title"] for t in tasks], ["Essay", "Quiz prep", "x" * 80])
+        essay, quiz, long = tasks
+        self.assertEqual((essay["due_date"], essay["estimated_minutes"], essay["priority"],
+                          essay["difficulty"]), ("2026-03-08", 600, "medium", "medium"))
+        # the past date is unclear -> end of week; maths is the focus subject -> high
+        self.assertEqual((quiz["due_date"], quiz["estimated_minutes"], quiz["priority"],
+                          quiz["due_time"]), ("2026-03-08", 40, "high", None))
+        self.assertEqual((long["due_date"], long["estimated_minutes"]), ("2026-03-06", 5))
+        self.assertEqual([(e["title"], e["type"], e["start"], e["end"]) for e in events],
+                         [("Tuition", "tuition", "04:00", "06:00"),
+                          ("Party", "other", "18:00", "20:00")])
+        self.assertTrue(any("Essay: check the deadline" in p for p in problems))
+        self.assertTrue(any("English letters" in p for p in problems))
+        self.assertTrue(any("Gym: the day was not clear" in p for p in problems))
+        self.assertTrue(any("Art: the times were not clear" in p for p in problems))
+        for bad in ({}, {"tasks": "x"}, {"events": 5}, [], "text", None):
+            with self.subTest(bad=bad), self.assertRaises(planner.Invalid):
+                planner.items_from_model(bad, WEDNESDAY)
+
+    def test_missing_deadline_uses_the_question_context(self):
+        data = {"tasks": [{"title": "Revise", "due": "", "estimated_minutes": 30}]}
+        for context, due in (("day", "2026-03-04"), ("week", "2026-03-08"),
+                             ("free", "2026-03-11")):
+            with self.subTest(context=context):
+                tasks, _, problems = planner.items_from_model(data, WEDNESDAY, context)
+                self.assertEqual(tasks[0]["due_date"], due)
+                self.assertEqual(problems, ["Revise: check the deadline"])
+
+    def test_at_most_twenty_tasks(self):
+        data = {"tasks": [{"title": f"T{i}", "due": "today"} for i in range(25)]}
+        tasks, _, problems = planner.items_from_model(data, WEDNESDAY)
+        self.assertEqual(len(tasks), planner.MAX_PARSED_TASKS)
+        self.assertIn("Only the first 20 tasks are shown", problems)
+
+
+class PlanByWordsApiTests(PlannerApiTestCase):
+    """POST /api/planner/parse (a preview only) and /api/planner/confirm (all or nothing)."""
+
+    TEXT = "maths worksheet tomorrow, read English next Friday, football 5 to 6 today"
+
+    def parse(self, client=None, **body):
+        body.setdefault("text", self.TEXT)
+        return (client or self.client).post("/api/planner/parse", json=body)
+
+    def test_guests_get_401(self):
+        for method, path, body in (("POST", "/api/planner/parse", {"text": "x"}),
+                                   ("POST", "/api/planner/confirm", {"confirmed": True}),
+                                   ("GET", "/api/planner/preferences", None),
+                                   ("PUT", "/api/planner/preferences", {"hard_first": True}),
+                                   ("DELETE", "/api/planner/events/1", {})):
+            with self.subTest(path=path, method=method):
+                self.assertEqual(self.client.open(path, method=method, json=body).status_code,
+                                 401)
+        self.assertFalse(pathlib.Path(config.database_path()).exists())
+
+    def test_parse_returns_a_preview_and_saves_nothing(self):
+        self.signup()
+        res = self.parse()
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertEqual(set(data), {"today", "tasks", "events", "problems", "saved"})
+        self.assertIs(data["saved"], False)
+        self.assertEqual(data["today"], self.today.isoformat())
+        self.assertEqual([t["due_date"] for t in data["tasks"]],
+                         [self.day(1),
+                          planner.resolve_date("next Friday", self.today).isoformat()])
+        self.assertEqual(data["events"][0]["date"], self.today.isoformat())
+        for table in ("tasks", "events", "productive_hours"):
+            self.assertEqual(self.count(table), 0, table)
+
+    def test_dates_come_from_the_servers_date(self):
+        self.signup()
+        with mock.patch("planner_api._server_today", return_value=WEDNESDAY):
+            data = self.parse().get_json()
+        self.assertEqual(data["today"], "2026-03-04")
+        self.assertEqual([t["due_date"] for t in data["tasks"]], ["2026-03-05", "2026-03-13"])
+
+    def test_the_model_gets_the_schema_and_never_the_date_math(self):
+        self.signup()
+        reply = json.dumps({"tasks": [{"title": "Essay", "subject": "English",
+                                       "due": "next friday", "estimated_minutes": 60,
+                                       "priority": "high", "difficulty": "hard"},
+                                      {"title": "", "due": "x"}], "events": []})
+        with mock.patch("planner_api._server_today", return_value=WEDNESDAY), \
+                mock.patch("tutor_ai.call_model", return_value=reply) as cm:
+            res = self.parse(language="roman_ur", context="week", focus_subject="English")
+        self.assertEqual(cm.call_args.kwargs["fmt"], tutor_ai.PLAN_SCHEMA)
+        system = cm.call_args.args[0][0]["content"]
+        self.assertIn("NEVER work out a calendar date yourself", system)
+        self.assertIn(tutor_ai.PLAN_ROMAN_URDU, system)
+        self.assertNotIn("2026", system)
+        data = res.get_json()
+        self.assertEqual([(t["title"], t["due_date"]) for t in data["tasks"]],
+                         [("Essay", "2026-03-13")])
+        self.assertEqual(len(data["problems"]), 1)
+        self.assertEqual(self.count("tasks"), 0)
+
+    def test_unreadable_answer_retried_once_then_502(self):
+        self.signup()
+        with mock.patch("tutor_ai.call_model", return_value="not json") as cm:
+            res = self.parse()
+        self.assertEqual((res.status_code, cm.call_count), (502, 2))
+        self.assertEqual(res.get_json()["error"], planner_api.PLAN_FAILED)
+        self.assertIn("not valid JSON", cm.call_args.args[0][0]["content"])
+
+    def test_request_uses_the_ollama_format_schema(self):
+        os.environ["MOCK_MODE"] = "0"
+        reply = json.dumps(tutor_ai.MOCK_PLAN)
+        with mock.patch("tutor_ai.requests.post",
+                        return_value=_ollama_chat_response(reply)) as post:
+            tasks, events, problems = tutor_ai.parse_plan(self.TEXT, WEDNESDAY)
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["format"], tutor_ai.PLAN_SCHEMA)
+        self.assertIn(self.TEXT, payload["messages"][-1]["content"])
+        self.assertEqual((len(tasks), len(events), problems), (2, 1, []))
+
+    def test_input_checks(self):
+        self.signup()
+        for body in ({"text": ""}, {"text": "  "}, {"text": 5},
+                     {"text": "x" * (tutor_ai.PLAN_MAX_CHARS + 1)}, {"language": "fr"},
+                     {"context": "month"}, {"focus_subject": 5},
+                     {"focus_subject": "x" * 41}):
+            with self.subTest(body=body):
+                self.assertEqual(self.parse(**body).status_code, 400)
+
+    def test_confirm_saves_everything_or_nothing(self):
+        self.signup()
+        data = self.parse().get_json()
+        res = self.client.post("/api/planner/confirm",
+                               json={"tasks": data["tasks"], "events": data["events"]})
+        self.assertEqual(res.status_code, 400)  # not confirmed
+        bad_task = data["tasks"] + [dict(data["tasks"][0], due_date="tomorrow")]
+        bad_event = [dict(data["events"][0], end="16:00")]
+        for body in ({"tasks": bad_task, "events": data["events"]},
+                     {"tasks": data["tasks"], "events": bad_event},
+                     {"tasks": data["tasks"], "day": {"energy": "sleepy"}},
+                     {"tasks": "x"}, {}, {"tasks": [data["tasks"][0]] * 21}):
+            with self.subTest(body=body):
+                res = self.client.post("/api/planner/confirm", json=dict(body, confirmed=True))
+                self.assertEqual(res.status_code, 400)
+        for table in ("tasks", "events", "productive_hours"):
+            self.assertEqual(self.count(table), 0, table)
+        edited = [dict(data["tasks"][0], title="Maths sheet 4", difficulty="light",
+                       status="done", spent_minutes=500)] + data["tasks"][1:]
+        res = self.client.post("/api/planner/confirm",
+                               json={"confirmed": True, "tasks": edited,
+                                     "events": data["events"],
+                                     "day": {"energy": "tired", "minutes": 90}})
+        self.assertEqual(res.status_code, 201, res.get_data(as_text=True))
+        out = res.get_json()
+        self.assertEqual([(t["title"], t["difficulty"], t["status"], t["spent_minutes"])
+                          for t in out["tasks"]][0], ("Maths sheet 4", "light", "todo", 0))
+        self.assertEqual(out["today"], {"date": self.today.isoformat(), "energy": "tired",
+                                        "minutes": 90})
+        self.assertEqual((self.count("tasks"), self.count("events")), (2, 1))
+
+    def test_confirmed_plan_is_rebuilt_with_reasons(self):
+        self.signup()
+        self.client.put("/api/planner/preferences", json={"slots": EVENING})
+        data = self.parse().get_json()
+        self.client.post("/api/planner/confirm", json={"confirmed": True, **data})
+        res = self.client.get(f"/api/today?now={self.today.isoformat()}T07:00")
+        d = res.get_json()
+        self.assertEqual(d["problems"], [])
+        self.assertTrue(d["plan"]["sessions"])
+        for s in d["plan"]["sessions"]:
+            self.assertTrue(s["reason"])
+        self.assertIn("Football practice",
+                      [b["title"] for b in d["week"][0]["blocks"] if b.get("event")])
+        for s in d["week"][0]["sessions"]:  # never during the event
+            self.assertTrue(s["end"] <= "17:00" or s["start"] >= "18:00", s)
+
+    def test_parsing_counts_toward_the_rate_limit(self):
+        self.signup()
+        for _ in range(quota.EXTRA_LIMIT):
+            self.assertEqual(self.parse().status_code, 200)
+        with mock.patch("tutor_ai.call_model") as cm:
+            res = self.parse()
+        self.assertEqual(res.status_code, 429)
+        self.assertIn("Retry-After", res.headers)
+        cm.assert_not_called()
+
+    def test_parsing_counts_toward_the_daily_ai_limit(self):
+        os.environ.update(MOCK_MODE="0", AI_DAILY_LIMIT="2")
+        self.signup()
+        reply = json.dumps(tutor_ai.MOCK_PLAN)
+        with mock.patch("tutor_ai.requests.post",
+                        return_value=_ollama_chat_response(reply)) as post:
+            self.assertEqual(self.parse().status_code, 200)
+            self.assertEqual(self.parse().status_code, 200)
+            res = self.parse()
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(res.status_code, 429)
+        self.assertIn("resting", res.get_json()["error"])
+
+    def test_text_is_never_logged(self):
+        self.signup()
+        words = "zebra homework about my private diary"
+        with self.assertLogs(level="DEBUG") as logs:
+            logging.getLogger("planner-test").debug("start")
+            self.parse(text=words)
+            with mock.patch("tutor_ai.call_model", return_value="nope"):
+                self.parse(text=words)
+        self.assertNotIn("zebra", "\n".join(logs.output))
+
+
+class StudyStyleApiTests(PlannerApiTestCase):
+    def test_get_and_put_preferences(self):
+        self.signup(audience="junior")
+        d = self.client.get("/api/planner/preferences").get_json()
+        self.assertEqual(d["preferences"], {"slots": [[]] * 7, "hard_first": True,
+                                            "setup_done": False, "session_minutes": 25,
+                                            "break_minutes": 10, "max_daily": 90,
+                                            "days_off": []})
+        self.assertEqual(d["presets"], planner.PRESETS)
+        self.assertEqual(d["session_choices"], [25, 45, 60])
+        self.assertIsNone(d["today"])
+        res = self.client.put("/api/planner/preferences",
+                              json={"slots": EVENING, "session_minutes": 45, "days_off": [5, 6],
+                                    "hard_first": False, "setup_done": True})
+        self.assertEqual(res.status_code, 200)
+        p = res.get_json()["preferences"]
+        self.assertEqual((p["slots"], p["session_minutes"], p["days_off"], p["hard_first"],
+                          p["setup_done"]), (EVENING, 45, [5, 6], False, True))
+        settings = self.client.get("/api/timetable/settings").get_json()["settings"]
+        self.assertEqual((settings["session_minutes"], settings["windows"][5]), (45, None))
+        # a bad change saves nothing
+        res = self.client.put("/api/planner/preferences",
+                              json={"session_minutes": 60, "slots": "evenings"})
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(self.client.get("/api/planner/preferences").get_json()[
+            "preferences"]["session_minutes"], 45)
+        export = self.client.get("/api/account/export").get_json()
+        self.assertEqual(export["productive_hours"]["slots"], EVENING)
+        self.assertEqual(export["events"], [])
+
+    def test_the_plan_uses_the_saved_preferences(self):
+        self.signup()
+        self.client.put("/api/planner/preferences", json={"slots": EVENING})
+        self.add_task(estimated_minutes=45, difficulty="hard", due_date=self.day(0))
+        self.add_task(title="Pack bag", estimated_minutes=15, difficulty="light",
+                      due_date=self.day(0))
+        sessions = self.plan(now=f"{self.today.isoformat()}T07:00")["sessions"]
+        hard = next(s for s in sessions if s["title"] == "Maths worksheet")
+        light = next(s for s in sessions if s["title"] == "Pack bag")
+        slot = EVENING[self.today.weekday()][0]
+        self.assertTrue(slot["start"] <= hard["start"] and hard["end"] <= slot["end"], hard)
+        self.assertTrue(hard["productive"] and not light["productive"])
+
+    def test_task_difficulty_through_the_api(self):
+        self.signup()
+        task = self.add_task()
+        self.assertEqual(task["difficulty"], "medium")
+        res = self.client.patch(f"/api/tasks/{task['id']}", json={"difficulty": "hard"})
+        self.assertEqual(res.get_json()["task"]["difficulty"], "hard")
+        res = self.client.patch(f"/api/tasks/{task['id']}", json={"difficulty": "epic"})
+        self.assertEqual(res.status_code, 400)
+
+    def test_version_4_database_upgrades(self):
+        """A database from before this change keeps its tasks; they become medium."""
+        path = config.database_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        conn = sqlite3.connect(path)
+        try:
+            for migration in db.MIGRATIONS[:4]:
+                for statement in migration:
+                    conn.execute(statement)
+            conn.execute("INSERT INTO users (username, password_hash, audience, created_on) "
+                         "VALUES ('old_one', 'x', 'senior', '2026-01-01')")
+            conn.execute("INSERT INTO tasks (user_id, title, due_date, estimated_minutes, "
+                         "priority, status, created_on) VALUES (1, 'Old task', '2026-01-02', "
+                         "30, 'low', 'todo', '2026-01-01')")
+            conn.execute("PRAGMA user_version = 4")
+            conn.commit()
+        finally:
+            conn.close()
+        db._migrated.clear()
+        self.assertEqual(db.schema_version(), db.SCHEMA_VERSION)
+        self.assertEqual([(t["title"], t["difficulty"]) for t in db.tasks_for(1)],
+                         [("Old task", "medium")])
+
+    def test_account_delete_removes_preferences_and_events(self):
+        self.signup()
+        self.client.put("/api/planner/preferences", json={"slots": EVENING})
+        data = self.client.post("/api/planner/parse", json={"text": "x"}).get_json()
+        self.client.post("/api/planner/confirm", json={"confirmed": True, **data})
+        self.assertEqual((self.count("productive_hours"), self.count("events")), (1, 1))
+        self.client.delete("/api/account", json={"password": PASSWORD})
+        self.assertEqual((self.count("productive_hours"), self.count("events"),
+                          self.count("tasks")), (0, 0, 0))
+
+
+class PlannerTwoIsolationTests(PlannerApiTestCase):
+    """Only the logged-in student's preferences, events and plan: anyone else's -> 404."""
+
+    def test_other_students_data_is_invisible(self):
+        alice, bob = app.app.test_client(), app.app.test_client()
+        self.signup("alice_1", client=alice)
+        self.signup("bob_2", client=bob)
+        alice.put("/api/planner/preferences", json={"slots": EVENING, "days_off": [6]})
+        data = alice.post("/api/planner/parse", json={"text": "x"}).get_json()
+        alice.post("/api/planner/confirm",
+                   json={"confirmed": True, **data, "day": {"energy": "tired", "minutes": 30}})
+        event_id = self.rows("SELECT id FROM events")[0][0]
+        b = bob.get("/api/planner/preferences").get_json()
+        self.assertEqual((b["preferences"]["slots"], b["preferences"]["days_off"], b["today"]),
+                         ([[]] * 7, [], None))
+        self.assertEqual(bob.delete(f"/api/planner/events/{event_id}", json={}).status_code,
+                         404)
+        for query in ("user_id=1", "uid=1", "user=alice_1"):
+            today = bob.get(f"/api/today?now={self.today.isoformat()}T07:00&{query}").get_json()
+            self.assertEqual(today["tasks"], [])
+            self.assertFalse(any(x.get("event") for d in today["week"] for x in d["blocks"]))
+        # a user id in the body is ignored: bob's confirm goes to bob
+        bob.post("/api/planner/confirm",
+                 json={"confirmed": True, "user_id": 1, "tasks": data["tasks"][:1]})
+        self.assertEqual(self.rows("SELECT user_id, COUNT(*) FROM tasks GROUP BY user_id"),
+                         [(1, 2), (2, 1)])
+        self.assertEqual(alice.delete(f"/api/planner/events/{event_id}", json={}).status_code,
+                         200)
+
+
+class PlannerVoiceTests(PlannerApiTestCase):
+    """The planner's 🎤: no tutor session, logged-in students only, audio in memory."""
+
+    def upload(self, **form):
+        data = {"audio": (io.BytesIO(b"RIFF fake audio"), "voice.webm")}
+        data.update(form)
+        return self.client.post("/api/transcribe", data=data, headers=VOICE,
+                                content_type="multipart/form-data")
+
+    def test_planner_voice(self):
+        self.assertEqual(self.upload(purpose="planner").status_code, 401)  # guests
+        self.signup()
+        res = self.upload(purpose="planner", language="en")
+        self.assertEqual((res.status_code, res.get_json()),
+                         (200, {"text": speech.MOCK_TRANSCRIPT}))
+        self.assertEqual(self.upload(purpose="planner", language="roman_ur").status_code, 200)
+        self.assertEqual(self.upload(purpose="planner", language="fr").status_code, 400)
+        self.assertEqual(self.upload().status_code, 404)  # no session, not the planner
+
+
+class PlannerTwoFrontendTests(TutorTestCase):
+    def setUp(self):
+        super().setUp()
+        self.page = self.frontend()
+
+    def test_study_style_and_wizard_markup(self):
+        for needle in ('id="productive-hours"', 'id="ph-grid"', 'data-preset="early_bird"',
+                       'data-preset="afternoon"', 'data-preset="evening"',
+                       'data-preset="night_owl"', 'data-session="25"', 'data-session="45"',
+                       'data-session="60"', 'id="ph-break"', 'id="ph-max"', 'id="ph-days-off"',
+                       'id="ph-hard-first"', "Do hard subjects first when I'm fresh",
+                       'id="plan-wizard"', 'id="plan-day-btn"', 'id="plan-week-btn"',
+                       "Plan my day", "Plan my week", "Tell me what you need to do",
+                       'id="plan-text"', 'id="plan-mic"', 'id="wiz-mic"', 'id="plan-preview"',
+                       'id="plan-add"', "Add all", 'id="plan-setup"', 'id="tf-difficulty"',
+                       '"/api/planner/parse"', '"/api/planner/confirm"',
+                       '"/api/planner/preferences"'):
+            self.assertIn(needle, self.page)
+
+    def test_questions(self):
+        js = self.page
+        for q in ("What must you finish today?", "Anything due tomorrow?",
+                  "Any classes, tuition or events today?",
+                  "How much time do you have for study today?", "How are you feeling?",
+                  "What's due this week, and when?", "What can wait until later?",
+                  "Any tests coming up?", "Which subject needs the most work?"):
+            self.assertIn(q, js)
+        self.assertIn('day: { senior: ["must", "tomorrow", "events", "minutes", "energy"], '
+                      'junior: ["must", "tomorrow", "energy"] }', js)
+        self.assertIn('week: { senior: ["due", "later", "tests", "focus"], '
+                      'junior: ["due", "tests"] }', js)
+        start = js.index("var WIZ_Q = {")
+        wording = js[start:js.index("var wiz = {", start)]
+        self.assertIn('ur: "Aaj aap ko kya khatam karna hai?"', wording)
+        self.assertIn("enJ:", wording)
+        self.assertFalse(re.search("[؀-ۿ]", js), "no Urdu script in the frontend")
+
+    def test_nothing_is_saved_in_the_browser_and_model_text_is_text_only(self):
+        start = self.page.index("// ---------- Planner helpers")
+        block = self.page[start:self.page.index("// ---------- wiring", start)]
+        for bad in ("localStorage", "sessionStorage", "innerHTML", "insertAdjacentHTML"):
+            self.assertNotIn(bad, block)
+        self.assertIn('api("POST", "/api/planner/confirm", body)', block)
+        self.assertIn("confirmed: true", block)
+
+    def test_the_today_screen_still_loads_with_one_request(self):
+        start = self.page.index("// ---------- Today screen")
+        today = self.page[start:self.page.index("// ---------- accounts", start)]
+        self.assertNotIn("/api/planner", today)
+        self.assertIn("s.reason", today)
+
+    def test_service_worker_cache_bumped_for_the_planner(self):
+        res = self.client.get("/sw.js")
+        sw = res.get_data(as_text=True)
+        res.close()
+        self.assertNotIn('var CACHE_VERSION = "v8";', sw)
