@@ -1638,7 +1638,11 @@ class ThemeTests(TutorTestCase):
              ("on-butter-soft", "butter-soft"), ("text", "butter-soft"), ("muted", "butter-soft"),
              ("on-stage-focus", "stage-focus"), ("on-stage-short", "stage-short"),
              ("on-stage-long", "stage-long"), ("on-lap-fast", "lap-fast"),
-             ("on-lap-slow", "lap-slow")]
+             ("on-lap-slow", "lap-slow"),
+             # progress charts: text on the heatmap shades (month chips), rings and lines on cards
+             ("text", "heat-0"), ("text", "heat-1"), ("text", "heat-2"), ("text", "heat-3"),
+             ("text", "heat-4"), ("ring-focus", "surface"), ("ring-tasks", "surface"),
+             ("ring-solved", "surface"), ("chart-line", "surface"), ("on-accent", "chart-bar")]
     ACCENT_COLOURS = {"lavender": ("#B8A9E8", "#3B2F63"), "mint": ("#A8E6CF", "#0F5A43"),
                       "peach": ("#FFD1B8", "#7A3B1C"), "sky": ("#A7D8F5", "#0C447C")}
 
@@ -3207,7 +3211,8 @@ class AccountTests(AccountTestCase):
         self.assertEqual(res.status_code, 201)
         columns = {r[1] for r in self.rows("PRAGMA table_info(users)")}
         self.assertEqual(columns, {"id", "username", "password_hash", "audience", "created_on",
-                                   "journal_salt"})  # random bytes for the journal key
+                                   "journal_salt",  # random bytes for the journal key
+                                   "daily_goal"})  # focus minutes a day (a number)
         salt = self.rows("SELECT journal_salt FROM users")[0][0]
         self.assertIsInstance(salt, bytes)
         self.assertEqual(len(salt), 16)
@@ -4584,7 +4589,7 @@ class JournalApiTests(AccountTestCase):
         finally:
             conn.close()
         db._migrated.clear()
-        self.assertEqual(db.schema_version(), 3)
+        self.assertEqual(db.schema_version(), db.SCHEMA_VERSION)  # 3 (journal), then 4 (progress)
         self.assertEqual(self.rows("SELECT username, journal_salt FROM users"), [("old_one", None)])
         self.assertEqual(self.rows("SELECT COUNT(*) FROM journal"), [(0,)])
 
@@ -4673,3 +4678,435 @@ class JournalFrontendTests(AccountTestCase):
         self.assertIn("clearJournal();", leave)
         logout = re.search(r"function logOut\(\) \{(.*?)\n  \}", page, re.S).group(1)
         self.assertLess(logout.index("saveJournal(false)"), logout.index('"/api/logout"'))
+
+
+# ---------------------------------------------------------------- progress (day, week, year)
+
+import progress
+
+D = _dt.date
+
+
+def _focus(date, minutes):
+    return {"date": date, "kind": "focus", "value": minutes}
+
+
+def _done(due_date, done_at, due_time=None):
+    return {"due_date": due_date, "due_time": due_time, "done_at": done_at}
+
+
+class ProgressLogicTests(unittest.TestCase):
+    """progress.py is pure: fixture data around day, week, month and year boundaries."""
+
+    # Monday 5 January 2026: a new day, week, month (Jan) and year (2026) all close by
+    TODAY = D(2026, 1, 5)
+    ACTIVITY = [
+        _focus("2026-01-05", 30), _focus("2026-01-05", 20),            # today (Monday)
+        {"date": "2026-01-05", "kind": "solved", "value": 4},
+        _focus("2026-01-04", 40),                                       # Sunday: last week
+        {"date": "2026-01-01", "kind": "solved", "value": 2},           # new year's day
+        _focus("2025-12-31", 25),                                       # last day of 2025
+        {"date": "2025-12-31", "kind": "memorized", "value": 5},
+        _focus("2025-12-29", 60),                                       # Monday last week
+        _focus("2025-01-06", 10),                                       # first day of the 365
+        _focus("2025-01-05", 100),                                      # one day too old
+    ]
+
+    def summary(self, rng, activity=None, tasks=(), journal_dates=(), goal=60, today=None,
+                open_due=0):
+        return progress.summary(rng, self.ACTIVITY if activity is None else activity,
+                                list(tasks), list(journal_dates), today or self.TODAY, goal,
+                                open_due)
+
+    def test_day_totals_and_rings(self):
+        d = self.summary("day", tasks=[_done("2026-01-05", "2026-01-05T10:00")], open_due=2)
+        self.assertEqual((d["start"], d["end"]), ("2026-01-05", "2026-01-05"))
+        t = d["totals"]
+        self.assertEqual((t["focus_minutes"], t["focus_sessions"], t["solved"], t["memorized"]),
+                         (50, 2, 1, 0))
+        self.assertEqual(d["rings"], {"focus": {"value": 50, "goal": 60},
+                                      "tasks": {"value": 1, "goal": 3},
+                                      "solved": {"value": 1, "goal": progress.SOLVED_GOAL}})
+        # yesterday's work is not today's
+        self.assertEqual(self.summary("day", today=D(2026, 1, 4))["totals"]["focus_minutes"], 40)
+
+    def test_week_runs_monday_to_sunday(self):
+        d = self.summary("week")
+        self.assertEqual((d["start"], d["end"]), ("2026-01-05", "2026-01-11"))
+        self.assertEqual([x["date"] for x in d["days"]][0], "2026-01-05")
+        self.assertEqual([x["focus_minutes"] for x in d["days"]], [50, 0, 0, 0, 0, 0, 0])
+        self.assertEqual([x["future"] for x in d["days"]], [False] + [True] * 6)
+        self.assertEqual(d["totals"]["focus_minutes"], 50)  # Sunday the 4th is last week
+        # on Sunday the 4th, the week is 29 Dec - 4 Jan: it crosses the month and the year
+        last = self.summary("week", today=D(2026, 1, 4))
+        self.assertEqual((last["start"], last["end"]), ("2025-12-29", "2026-01-04"))
+        self.assertEqual(last["totals"]["focus_minutes"], 60 + 25 + 40)
+        self.assertEqual((last["totals"]["solved"], last["totals"]["memorized"]), (1, 1))
+        self.assertEqual(last["best_day"], {"date": "2025-12-29", "focus_minutes": 60})
+
+    def test_week_over_week_percentage(self):
+        d = self.summary("week")
+        # this week so far (Monday) against the same day last week (Monday 29 Dec)
+        self.assertEqual(d["compare"], {"this_week": 50, "last_week": 60, "percent": -17,
+                                        "last_week_total": 125})
+        up = self.summary("week", activity=[_focus("2026-01-05", 120), _focus("2025-12-29", 100)])
+        self.assertEqual(up["compare"]["percent"], 20)
+        new = self.summary("week", activity=[_focus("2026-01-05", 30)])
+        self.assertIsNone(new["compare"]["percent"])  # nothing to compare with: no "+inf%"
+        self.assertEqual(progress.percent_change(120, 100), 20)
+        self.assertEqual(progress.percent_change(50, 60), -17)
+        self.assertEqual(progress.percent_change(0, 40), -100)
+        self.assertIsNone(progress.percent_change(10, 0))
+        self.assertIsNone(progress.percent_change(0, 0))
+
+    def test_best_day_ties_go_to_the_earlier_day_and_none_when_empty(self):
+        d = self.summary("week", activity=[_focus("2026-01-07", 30), _focus("2026-01-06", 30)],
+                         today=D(2026, 1, 8))
+        self.assertEqual(d["best_day"], {"date": "2026-01-06", "focus_minutes": 30})
+        self.assertIsNone(self.summary("week", activity=[])["best_day"])
+
+    def test_year_is_the_last_365_days_with_monthly_totals(self):
+        d = self.summary("year")
+        self.assertEqual(len(d["days"]), 365)
+        self.assertEqual((d["start"], d["end"]), ("2025-01-06", "2026-01-05"))
+        self.assertEqual((d["days"][0]["date"], d["days"][-1]["date"]), ("2025-01-06", "2026-01-05"))
+        self.assertEqual(d["totals"]["focus_minutes"], 50 + 40 + 25 + 60 + 10)  # not the 100
+        months = {m["month"]: m for m in d["months"]}
+        self.assertEqual(len(d["months"]), 13)  # Jan 2025 (from the 6th) to Jan 2026
+        self.assertEqual((months["2025-01"]["start"], months["2025-01"]["focus_minutes"]),
+                         ("2025-01-06", 10))
+        self.assertEqual(months["2025-12"]["focus_minutes"], 85)
+        self.assertEqual((months["2026-01"]["end"], months["2026-01"]["focus_minutes"],
+                          months["2026-01"]["active_days"], months["2026-01"]["solved"]),
+                         ("2026-01-05", 90, 3, 2))
+        self.assertEqual(sum(m["focus_minutes"] for m in d["months"]), d["totals"]["focus_minutes"])
+        self.assertEqual(sum(m["active_days"] for m in d["months"]), d["totals"]["active_days"])
+        # leap years: still 365 days, ending today
+        leap = self.summary("year", activity=[], today=D(2028, 3, 1))
+        self.assertEqual((leap["days"][0]["date"], len(leap["days"])), ("2027-03-03", 365))
+
+    def test_heat_levels_follow_the_goal(self):
+        cells = {c["date"]: c["level"] for c in self.summary("year", goal=40)["days"]}
+        self.assertEqual(cells["2026-01-05"], 3)   # 50 min: the goal (40) reached
+        self.assertEqual(cells["2025-12-29"], 3)   # 60
+        self.assertEqual(cells["2026-01-01"], 1)   # solved only: active, no focus
+        self.assertEqual(cells["2025-01-06"], 1)   # 10 min: under half the goal
+        self.assertEqual(cells["2026-01-02"], 0)   # nothing
+        self.assertEqual(progress.heat_level({**progress._empty(), "focus_sessions": 1,
+                                              "focus_minutes": 80}, 40), 4)
+        self.assertEqual(progress.heat_level({**progress._empty(), "focus_sessions": 1,
+                                              "focus_minutes": 20}, 40), 2)
+
+    def test_tasks_on_time_and_late(self):
+        tasks = [_done("2026-01-05", "2026-01-05T23:30"),            # no due time: end of day
+                 _done("2026-01-05", "2026-01-06T00:10"),            # just after midnight: late
+                 _done("2026-01-06", "2026-01-06T17:00", "17:00"),   # on the minute: on time
+                 _done("2026-01-06", "2026-01-06T17:01", "17:00"),   # a minute late
+                 _done("2026-01-09", "2026-01-04T12:00")]            # early (last week)
+        self.assertEqual([progress.on_time(t) for t in tasks], [True, False, True, False, True])
+        week = self.summary("week", activity=[], tasks=tasks, today=D(2026, 1, 6))
+        t = week["totals"]
+        self.assertEqual((t["tasks_done"], t["tasks_on_time"], t["tasks_late"]), (4, 2, 2))
+        day = self.summary("day", activity=[], tasks=tasks, today=D(2026, 1, 6))["totals"]
+        self.assertEqual((day["tasks_done"], day["tasks_on_time"], day["tasks_late"]), (3, 1, 2))
+        # a task is counted on the day it was finished, not the day it was due
+        self.assertEqual(self.summary("day", activity=[], tasks=tasks, today=D(2026, 1, 4))
+                         ["totals"]["tasks_on_time"], 1)
+
+    def test_streaks_with_gaps(self):
+        t = self.TODAY
+        ago = lambda n: (t - _dt.timedelta(days=n)).isoformat()  # noqa: E731
+        self.assertEqual(progress.streaks([], t), {"current": 0, "best": 0})
+        # today, -1, -2, gap, -5 .. -9
+        dates = [ago(n) for n in (0, 1, 2, 5, 6, 7, 8, 9)]
+        self.assertEqual(progress.streaks(dates, t), {"current": 3, "best": 5})
+        # nothing yet today: the streak still runs from yesterday
+        self.assertEqual(progress.streaks([ago(n) for n in (1, 2, 3)], t), {"current": 3, "best": 3})
+        # a whole day missed: the streak is broken
+        self.assertEqual(progress.streaks([ago(n) for n in (2, 3)], t), {"current": 0, "best": 2})
+        # a one-day gap splits the run; order and duplicates don't matter
+        self.assertEqual(progress.streaks([ago(4), ago(0), ago(3), ago(0), ago(1)], t),
+                         {"current": 2, "best": 2})
+        # across the new year and a month end
+        self.assertEqual(progress.streaks(["2025-12-30", "2025-12-31", "2026-01-01"], D(2026, 1, 1)),
+                         {"current": 3, "best": 3})
+        self.assertEqual(progress.streaks(["2026-02-28", "2026-03-01"], D(2026, 3, 1))["current"], 2)
+        # days after "today" (another time zone) never count
+        self.assertEqual(progress.streaks([ago(-1), ago(0)], t), {"current": 1, "best": 1})
+
+    def test_any_activity_counts_for_the_streak(self):
+        # focus, solving, memorizing, a finished task or a journal entry: each one counts
+        d = self.summary("day", activity=[{"date": "2026-01-05", "kind": "memorized", "value": 3},
+                                          {"date": "2026-01-03", "kind": "solved", "value": 1}],
+                         tasks=[_done("2026-01-09", "2026-01-04T09:00")],
+                         journal_dates=["2026-01-02"])
+        self.assertEqual(d["streak"], {"current": 4, "best": 4})
+        y = self.summary("year", activity=[], journal_dates=["2026-01-05", "2026-01-04"])
+        self.assertEqual((y["totals"]["journal_days"], y["totals"]["active_days"]), (2, 2))
+
+    def test_bad_range_and_goal(self):
+        with self.assertRaises(progress.Invalid):
+            self.summary("month")
+        self.assertEqual((progress.default_goal("senior"), progress.default_goal("junior")), (60, 30))
+        for bad in (4, 601, 30.5, "60", True, None):
+            with self.subTest(goal=bad), self.assertRaises(progress.Invalid):
+                progress.validate_goal(bad)
+        self.assertEqual(progress.validate_goal(45), 45)
+
+    def test_pure_module(self):
+        source = pathlib.Path(progress.__file__).read_text(encoding="utf-8")
+        for banned in ("import flask", "from flask", "import db", "import tutor_ai",
+                       "import requests", ".today()", ".now()", "os.environ"):
+            self.assertNotIn(banned, source)
+
+    def test_demo_data_is_a_deterministic_year(self):
+        a = progress.demo_data(self.TODAY)
+        self.assertEqual(a, progress.demo_data(self.TODAY))
+        activity, tasks, dates = a
+        first = (self.TODAY - _dt.timedelta(days=364)).isoformat()
+        self.assertTrue(all(first <= r["date"] <= "2026-01-05" for r in activity))
+        self.assertTrue(all(r["kind"] in db.ACTIVITY_KINDS and 0 <= r["value"] <= 1000
+                            for r in activity))
+        self.assertGreater(len({r["date"] for r in activity}), 200)
+        self.assertLessEqual(len(tasks), planner.MAX_TASKS)
+        self.assertTrue(any(not progress.on_time(t) for t in tasks if t["done_at"]))
+        self.assertTrue(all(first <= d <= "2026-01-05" for d in dates))
+
+
+import planner  # noqa: E402
+
+
+class ProgressApiTestCase(PlannerApiTestCase):
+    def get(self, rng="day", client=None, **params):
+        query = "&".join(f"{k}={v}" for k, v in {"range": rng, **params}.items())
+        return (client or self.client).get(f"/api/progress?{query}")
+
+    def data(self, rng="day", client=None, **params):
+        res = self.get(rng, client, **params)
+        self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
+        return res.get_json()
+
+    def rows_conn(self):
+        test = self
+
+        class _Conn:
+            def __enter__(self):
+                self.conn = sqlite3.connect(config.database_path())
+                return self.conn
+
+            def __exit__(self, *exc):
+                self.conn.commit()
+                self.conn.close()
+                test.assertIsNone(exc[0])
+        return _Conn()
+
+
+class ProgressApiTests(ProgressApiTestCase):
+    def test_guests_get_401_and_nothing_is_saved(self):
+        for method, path, body in (("GET", "/api/progress", None),
+                                   ("GET", "/api/progress?range=year", None),
+                                   ("GET", "/api/progress/goal", None),
+                                   ("PUT", "/api/progress/goal", {"minutes": 30})):
+            with self.subTest(method=method, path=path):
+                self.assertEqual(self.client.open(path, method=method, json=body).status_code, 401)
+        self.assertFalse(pathlib.Path(config.database_path()).exists())
+
+    def test_bad_range(self):
+        self.signup()
+        for rng in ("month", "", "DAY"):
+            with self.subTest(rng=rng):
+                self.assertEqual(self.get(rng).status_code, 400)
+
+    def test_totals_from_the_activity_log_tasks_and_journal(self):
+        self.signup()
+        self.solve()
+        self.client.post("/api/activity/focus", json={"minutes": 25})
+        self.client.post("/api/activity/focus", json={"minutes": 20})
+        sid = self.client.post("/api/session", json={"mode": "memorize", "material": MATERIAL}
+                               ).get_json()["session_id"]
+        for _ in range(3):
+            self.client.post("/api/chat", json={"session_id": sid, "message": "ok"})
+        self.assertEqual(self.client.put(f"/api/journal/{self.today.isoformat()}",
+                                         json={"mood": "good", "text": "hi"}).status_code, 200)
+        done = self.add_task(due_date=self.day(0))
+        self.add_task(title="Still to do", due_date=self.day(0))
+        self.client.patch(f"/api/tasks/{done['id']}", json={"status": "done"})
+        d = self.data("day")
+        t = d["totals"]
+        self.assertEqual((t["focus_minutes"], t["focus_sessions"], t["solved"], t["memorized"],
+                          t["journal_days"], t["tasks_done"], t["tasks_on_time"], t["tasks_late"]),
+                         (45, 2, 1, 1, 1, 1, 1, 0))
+        self.assertEqual(d["rings"]["tasks"], {"value": 1, "goal": 2})  # one more due today
+        self.assertEqual(d["rings"]["focus"], {"value": 45, "goal": 60})
+        self.assertEqual((d["streak"], d["audience"], d["today"]),
+                         ({"current": 1, "best": 1}, "senior", self.today.isoformat()))
+        self.assertEqual(self.data("week")["totals"]["focus_minutes"], 45)
+        year = self.data("year")
+        self.assertEqual((len(year["days"]), year["days"][-1]["active"]), (365, True))
+        # nothing from the chats or the journal's words in the answer
+        text = self.get("year").get_data(as_text=True)
+        for hidden in (PROBLEM, SECRET, MATERIAL, "Maths worksheet", '"hi"'):
+            self.assertNotIn(hidden, text)
+
+    def test_done_at_marks_on_time_and_late(self):
+        self.signup()
+        late = self.add_task(title="Late one", due_date=self.day(-1))
+        early = self.add_task(title="Early one", due_date=self.day(2), due_time="09:00")
+        self.assertIsNone(late["done_at"])
+        late = self.client.patch(f"/api/tasks/{late['id']}", json={"status": "done"}).get_json()["task"]
+        self.assertRegex(late["done_at"], rf"^{self.today.isoformat()}T\d\d:\d\d$")
+        self.client.put(f"/api/tasks/{early['id']}", json={"status": "done"})
+        t = self.data("day")["totals"]
+        self.assertEqual((t["tasks_done"], t["tasks_on_time"], t["tasks_late"]), (2, 1, 1))
+        # editing a done task keeps its finishing time; opening it again clears it
+        with self.rows_conn() as conn:
+            conn.execute("UPDATE tasks SET done_at = ? WHERE id = ?",
+                         (f"{self.day(-1)}T08:00", late["id"]))
+        kept = self.client.patch(f"/api/tasks/{late['id']}", json={"notes": "x"}).get_json()["task"]
+        self.assertEqual(kept["done_at"], f"{self.day(-1)}T08:00")
+        reopened = self.client.patch(f"/api/tasks/{late['id']}", json={"status": "todo"}).get_json()["task"]
+        self.assertIsNone(reopened["done_at"])
+        t = self.data("day")["totals"]
+        self.assertEqual((t["tasks_done"], t["tasks_on_time"], t["tasks_late"]), (1, 1, 0))
+        # a task made as done is finished now
+        made = self.add_task(title="Already done", status="done")
+        self.assertIsNotNone(made["done_at"])
+
+
+    def test_fixture_rows_across_week_boundaries(self):
+        """Rows dated in the database (this week, last week, last year) land in the right range."""
+        self.signup()
+        uid = self.uid()
+        monday = self.today - _dt.timedelta(days=self.today.weekday())
+        rows = [(monday.isoformat(), 30), ((monday - _dt.timedelta(days=1)).isoformat(), 40),
+                ((monday - _dt.timedelta(days=7)).isoformat(), 20),
+                ((self.today - _dt.timedelta(days=364)).isoformat(), 5),
+                ((self.today - _dt.timedelta(days=365)).isoformat(), 500)]
+        for date, minutes in rows:
+            db.add_activity(uid, "focus", minutes, date)
+        week = self.data("week")
+        self.assertEqual(week["start"], monday.isoformat())
+        self.assertEqual(week["compare"]["last_week_total"], 60)
+        self.assertEqual(week["compare"]["this_week"], 30)
+        self.assertEqual(week["totals"]["focus_minutes"], 30)
+        self.assertEqual(self.data("year")["totals"]["focus_minutes"], 95)  # not the 500
+
+    def test_daily_goal_defaults_and_setting(self):
+        self.signup()
+        self.assertEqual(self.client.get("/api/progress/goal").get_json(), {"goal": 60, "default": 60})
+        junior = app.app.test_client()
+        self.signup("kid_1", audience="junior", client=junior)
+        self.assertEqual(junior.get("/api/progress/goal").get_json()["goal"], 30)
+        self.assertEqual(self.data("day", client=junior)["rings"]["focus"]["goal"], 30)
+        for bad in (4, 601, "45", 45.5, None, True):
+            with self.subTest(minutes=bad):
+                res = self.client.put("/api/progress/goal", json={"minutes": bad})
+                self.assertEqual(res.status_code, 400)
+        res = self.client.put("/api/progress/goal", json={"minutes": 45})
+        self.assertEqual(res.get_json(), {"goal": 45, "default": 60})
+        self.assertEqual(self.data("day")["goal"], 45)
+        self.assertEqual(self.data("day", client=junior)["goal"], 30)  # only her own
+        export = self.client.get("/api/account/export").get_json()
+        self.assertEqual(export["progress_settings"], {"daily_goal_minutes": 45})
+
+    def test_browser_date_within_a_day(self):
+        self.signup()
+        tomorrow, far = self.day(1), self.day(5)
+        self.assertEqual(self.data("day", today=tomorrow)["today"], tomorrow)
+        self.assertEqual(self.data("day", today=far)["today"], self.today.isoformat())
+        self.assertEqual(self.data("day", today="nonsense")["today"], self.today.isoformat())
+
+
+class ProgressIsolationTests(ProgressApiTestCase):
+    def test_only_your_own_data_and_others_get_404(self):
+        self.signup("alice_1")
+        alice_id = self.uid()
+        self.solve()
+        self.client.post("/api/activity/focus", json={"minutes": 50})
+        bob = app.app.test_client()
+        self.signup("bob_2", client=bob)
+        bob_id = self.uid(client=bob)
+        d = self.data("day", client=bob)
+        self.assertEqual((d["totals"]["focus_minutes"], d["totals"]["solved"], d["streak"]["best"]),
+                         (0, 0, 0))
+        for key, value in (("user_id", alice_id), ("user", alice_id), ("uid", alice_id),
+                           ("username", "alice_1"), ("username", "ALICE_1"), ("user_id", 999)):
+            for rng in ("day", "week", "year"):
+                with self.subTest(key=key, value=value, rng=rng):
+                    self.assertEqual(self.get(rng, client=bob, **{key: value}).status_code, 404)
+        # naming yourself is fine
+        self.assertEqual(self.get("day", client=bob, user_id=bob_id).status_code, 200)
+        self.assertEqual(self.get("day", client=bob, username="Bob_2").status_code, 200)
+        # Alice still sees her own
+        self.assertEqual(self.data("day")["totals"]["focus_minutes"], 50)
+
+    def test_goal_belongs_to_one_student(self):
+        self.signup("alice_1")
+        bob = app.app.test_client()
+        self.signup("bob_2", client=bob)
+        bob.put("/api/progress/goal", json={"minutes": 120, "user_id": 1})
+        self.assertEqual(self.client.get("/api/progress/goal").get_json()["goal"], 60)
+        self.assertEqual(bob.get("/api/progress/goal").get_json()["goal"], 120)
+
+
+class ProgressDemoTests(ProgressApiTestCase):
+    def test_demo_data_only_in_mock_mode(self):
+        os.environ["MOCK_MODE"] = "0"
+        res = self.client.post("/api/progress/demo", json={})
+        self.assertEqual(res.status_code, 404)
+        self.assertIsNone(self.uid())
+        self.assertFalse(pathlib.Path(config.database_path()).exists())
+        os.environ.pop("MOCK_MODE")
+        self.assertEqual(self.client.post("/api/progress/demo", json={}).status_code, 404)
+
+    def test_demo_account_with_a_year_of_activity(self):
+        self.signup("alice_1")
+        self.client.post("/api/activity/focus", json={"minutes": 10})
+        demo = app.app.test_client()
+        res = demo.post("/api/progress/demo", json={})
+        self.assertEqual(res.status_code, 201, res.get_data(as_text=True))
+        self.assertEqual(res.get_json(), {"logged_in": True, "username": "demo_student",
+                                          "audience": "senior", "demo": True})
+        year = self.data("year", client=demo)
+        self.assertGreater(year["totals"]["active_days"], 200)
+        self.assertGreater(year["totals"]["tasks_late"], 0)
+        self.assertGreater(year["streak"]["current"], 10)
+        self.assertEqual(demo.get("/api/journal").status_code, 200)  # its journal opens
+        # again: a fresh demo replaces the old one (still one demo account)
+        self.assertEqual(demo.post("/api/progress/demo", json={"audience": "junior"}).status_code, 201)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM users WHERE username = 'demo_student'"), [(1,)])
+        self.assertEqual(self.data("day", client=demo)["audience"], "junior")
+        # other students are untouched
+        self.assertEqual(self.data("day")["totals"]["focus_minutes"], 10)
+        self.assertEqual(demo.post("/api/progress/demo", json={"audience": "x"}).status_code, 400)
+
+
+class ProgressFrontendTests(TutorTestCase):
+    def test_progress_page_markup(self):
+        page = self.frontend()
+        for needle in ('data-view="progress"', 'id="progress"', 'id="progress-year"',
+                       'id="progress-day"', 'id="progress-week"', 'id="progress-rings"',
+                       'id="progress-heatmap"', 'id="progress-months"', 'id="progress-streaks"',
+                       'id="progress-day-summary"', 'id="progress-week-summary"',
+                       'id="progress-year-summary"', 'id="goal-input"', 'id="demo-btn"',
+                       '<div id="goal-section" class="goal-section" hidden>',
+                       '<div id="demo-section" class="demo-section" hidden>'):
+            self.assertIn(needle, page)
+
+    def test_charts_are_inline_svg_with_text_summaries(self):
+        page = self.frontend()
+        self.assertIn("document.createElementNS(SVG_NS, tag)", page)
+        for needle in ('"aria-describedby": "progress-week-summary"',
+                       '"aria-describedby": "progress-year-summary"', 'role: "img"',
+                       '$("progress-day-summary").textContent', '$("progress-week-summary").textContent',
+                       '$("progress-year-summary").textContent', "% vs the same days last week",
+                       "You studied \" + num(s.current) + \" days in a row! "):
+            self.assertIn(needle, page)
+        for banned in ("innerHTML", "<canvas", "requestAnimationFrame", "Chart(", "d3."):
+            self.assertNotIn(banned, page)
+
+    def test_demo_button_only_in_mock_mode_and_page_cleared_on_logout(self):
+        page = self.frontend().replace("\r\n", "\n")
+        self.assertIn('$("demo-section").hidden = !d.mock_mode;', page)
+        leave = re.search(r"function leaveAccount\(note\) \{(.*?)\n  \}", page, re.S).group(1)
+        self.assertIn("clearProgress();", leave)

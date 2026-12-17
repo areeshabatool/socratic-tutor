@@ -265,6 +265,7 @@ def export():
         "planner_settings": db.planner_settings_for(user["id"]),
         "tasks": db.tasks_for(user["id"]),
         "journal": _journal_export(user["id"]),
+        "progress_settings": {"daily_goal_minutes": user["daily_goal"]},
         "note": "This is all the tutor stores about you. Chats, problems, answers and study "
                 "material are never saved.",
     })

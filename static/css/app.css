@@ -103,6 +103,19 @@ body {
   --on-lap-fast: #0F5A43;
   --lap-slow: #FFD1B8;
   --on-lap-slow: #7A3B1C;
+
+  /* progress charts: heatmap shades (from "nothing" to "twice the goal", with --text on
+     them) and ring colours that stand out on --surface, in both themes */
+  --heat-0: #F4F1F9;
+  --heat-1: #E6DFF7;
+  --heat-2: #D2C6F1;
+  --heat-3: #BBAEEA;
+  --heat-4: #A898E0;
+  --ring-focus: var(--accent-ink);
+  --ring-tasks: var(--ok);
+  --ring-solved: #8A2F5E;
+  --chart-bar: var(--accent);
+  --chart-line: var(--accent-ink);
 }
 
 /* ================================================================ tokens: accents */
@@ -176,6 +189,12 @@ html[data-theme="dark"] body {
   --bad-bg: #45232B;
   --butter-soft: #3D3220;
   --on-butter-soft: #FFE1A0;
+  --heat-0: #2E2A40;
+  --heat-1: #3A3260;
+  --heat-2: #4A3E7E;
+  --heat-3: #5B4C99;
+  --heat-4: #6C5CB0;
+  --ring-solved: #FFC9DE;
 }
 html[data-theme="dark"] body[data-audience="junior"] {
   --tutor: #4A2B3B;
@@ -205,6 +224,12 @@ html[data-theme="dark"] body[data-audience="junior"] {
     --bad-bg: #45232B;
     --butter-soft: #3D3220;
     --on-butter-soft: #FFE1A0;
+    --heat-0: #2E2A40;
+    --heat-1: #3A3260;
+    --heat-2: #4A3E7E;
+    --heat-3: #5B4C99;
+    --heat-4: #6C5CB0;
+    --ring-solved: #FFC9DE;
   }
   html:not([data-theme="light"]) body[data-audience="junior"] {
     --tutor: #4A2B3B;
@@ -961,6 +986,8 @@ body[data-audience="junior"] .avatar.hop { animation: owl-hop .4s ease-out; }
   .solved-check path, .solved-check::before, .brand-mark.hop, .avatar.hop,
   .banner, .xfade, .quote-in, .mic-btn.recording .mic-ring::after { animation: none; }
   .mic-ring, .composer textarea { transition: none; }
+  .pg-ring-bar { transition: none; }
+  .pg-bar { animation: none; }
   .step::after, .banner, .segmented button, .accent-dot, .timer-pill, .speak-btn { transition: none; }
   .audience-card:focus-visible, .audience-card:active, .btn:active:not(:disabled),
   .segmented button:active, .accent-dot:active, .timer-pill:active, .speak-btn:active { transform: none; }
@@ -991,7 +1018,7 @@ input[type=date], input[type=time] {
   min-height: var(--control-h); padding: 0 var(--s1); border-radius: var(--radius-sm);
   border: 1px solid var(--border); background: var(--surface); color: var(--text);
 }
-.view-switch { max-width: 330px; }
+.view-switch { max-width: 440px; }
 .today { max-width: 1100px; margin: 0 auto; display: flex; flex-direction: column; gap: var(--s3); }
 .today-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
 .today-hello { flex: 1 1 260px; }
@@ -1116,3 +1143,70 @@ input:disabled { opacity: .55; }
 @media (max-width: 800px) {
   .journal-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* ================================================================ progress (logged-in students)
+   Charts are inline SVG made by app.js; every one has a text summary for screen readers. */
+.progress-page { max-width: 1100px; margin: 0 auto; display: flex; flex-direction: column; gap: var(--s3); }
+.progress-page .welcome-title { font-size: var(--fs-2xl); }
+.progress-page > .card { display: flex; flex-direction: column; gap: var(--s2); }
+.streak-cards { display: grid; gap: var(--s2); grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
+.streak-card {
+  display: flex; flex-direction: column; gap: var(--s-half); padding: var(--s2);
+  border-radius: var(--radius); background: var(--butter-soft); color: var(--on-butter-soft);
+}
+.streak-card .streak-num { font-size: var(--fs-3xl); font-weight: 800; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.streak-card .streak-label { font-weight: 700; }
+.streak-card .streak-words { color: var(--text); font-size: var(--fs-sm); }
+.streak-card.best { background: var(--accent-soft); color: var(--accent-ink); }
+.pg-rings { display: grid; gap: var(--s2); grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+.pg-ring { display: flex; flex-direction: column; align-items: center; gap: var(--s1); margin: 0; text-align: center; }
+.pg-ring svg { width: 132px; height: 132px; }
+.pg-ring-track { fill: none; stroke: var(--surface-2); stroke-width: 12; }
+.pg-ring-bar { fill: none; stroke-width: 12; stroke-linecap: round; transition: stroke-dashoffset .8s ease-out; }
+.pg-ring-focus { stroke: var(--ring-focus); }
+.pg-ring-tasks { stroke: var(--ring-tasks); }
+.pg-ring-solved { stroke: var(--ring-solved); }
+.pg-ring-value { fill: var(--text); font-size: 22px; font-weight: 800; }
+.pg-ring-of { fill: var(--muted); font-size: 12px; }
+.pg-ring figcaption { font-weight: 700; color: var(--text); }
+.chart-summary { margin: 0; color: var(--muted); font-size: var(--fs-sm); }
+.pg-chart { width: 100%; max-width: 640px; height: auto; display: block; }
+.pg-bar { fill: var(--chart-bar); stroke: var(--chart-line); stroke-width: 1.5; transform-box: fill-box; transform-origin: bottom; animation: bar-grow .6s ease-out both; }
+.pg-bar.is-today { stroke-width: 3; }
+.pg-axis { stroke: var(--border-strong); stroke-width: 1; }
+.pg-goal-line { stroke: var(--chart-line); stroke-width: 1.5; stroke-dasharray: 4 4; }
+.pg-label { fill: var(--muted); font-size: 12px; }
+.pg-label.is-today { fill: var(--text); font-weight: 700; }
+.pg-value { fill: var(--text); font-size: 12px; font-weight: 700; }
+@keyframes bar-grow { from { transform: scaleY(0); } to { transform: scaleY(1); } }
+.pg-facts { display: flex; flex-wrap: wrap; gap: var(--s1); }
+.pg-fact {
+  display: inline-flex; align-items: center; gap: var(--s-half); padding: var(--s-half) 12px;
+  border-radius: var(--radius-pill); background: var(--surface-2); color: var(--text); font-weight: 600; font-size: var(--fs-sm);
+}
+.pg-fact.up { background: var(--ok-bg); color: var(--ok); }
+.pg-fact.down { background: var(--warn-bg); color: var(--warn); }
+.heatmap-scroll { overflow-x: auto; padding-bottom: var(--s-half); }
+.heatmap { display: block; height: auto; }
+.heat-cell { stroke: var(--border); stroke-width: 1; }
+.heat-cell.is-today { stroke: var(--chart-line); stroke-width: 2; }
+.heat-0 { fill: var(--heat-0); } .heat-1 { fill: var(--heat-1); } .heat-2 { fill: var(--heat-2); }
+.heat-3 { fill: var(--heat-3); } .heat-4 { fill: var(--heat-4); }
+.heat-legend { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-half); color: var(--muted); font-size: var(--fs-xs); }
+.heat-swatch { display: inline-block; width: 14px; height: 14px; border-radius: 3px; border: 1px solid var(--border); }
+.month-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s1); grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); }
+.month-chip { display: flex; flex-direction: column; padding: var(--s1) 12px; border-radius: var(--radius-sm); color: var(--text); font-size: var(--fs-sm); }
+.month-chip strong { font-size: var(--fs-md); }
+.month-chip.heat-0 { background: var(--heat-0); } .month-chip.heat-1 { background: var(--heat-1); }
+.month-chip.heat-2 { background: var(--heat-2); } .month-chip.heat-3 { background: var(--heat-3); }
+.month-chip.heat-4 { background: var(--heat-4); }
+.heat-swatch.heat-0 { background: var(--heat-0); } .heat-swatch.heat-1 { background: var(--heat-1); }
+.heat-swatch.heat-2 { background: var(--heat-2); } .heat-swatch.heat-3 { background: var(--heat-3); }
+.heat-swatch.heat-4 { background: var(--heat-4); }
+.pg-totals { display: grid; gap: var(--s1); grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); margin: 0; }
+.pg-totals div { padding: var(--s1) 12px; border-radius: var(--radius-sm); background: var(--surface-2); }
+.pg-totals dt { color: var(--muted); font-size: var(--fs-xs); font-weight: 700; }
+.pg-totals dd { margin: 0; color: var(--text); font-size: var(--fs-lg); font-weight: 800; font-variant-numeric: tabular-nums; }
+.goal-section, .demo-section { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s1); }
+.goal-row { display: flex; gap: var(--s1); align-items: center; }
+.goal-row input { width: 96px; }

@@ -253,6 +253,7 @@
     api("GET", "/api/health").then(function (res) {
       var d = res.data;
       if (!res.ok) { setStatus("bad", "Ollama offline"); return; }
+      $("demo-section").hidden = !d.mock_mode;  // "Load demo data" exists only in mock mode
       if (d.mock_mode) setStatus("warn", "Mock mode");
       else if (d.provider === "groq") setStatus("ok", "Online tutor ready");
       else if (d.ollama === "up") setStatus("ok", (d.model || "Model") + " ready");
@@ -480,6 +481,7 @@
   function chooseAudience(audience) {
     setAudience(audience);
     hideJournal();
+    $("progress").hidden = true;
     $("welcome").hidden = true;
     $("today-view").hidden = true;
     setViewSwitch("tutor");
@@ -2118,6 +2120,7 @@
     $("app-view").hidden = true;
     $("audience-switch").hidden = true;
     $("new-session").hidden = true;
+    $("progress").hidden = true;
     $("today-view").hidden = false;
     setViewSwitch("today");
     $("today-title").textContent = greeting();
@@ -2587,7 +2590,10 @@
   function initPlanner() {
     onEach("#view-switch button", function () {
       var view = this.getAttribute("data-view");
-      if (view === "today") showToday(); else if (view === "journal") showJournal(); else showTutor();
+      if (view === "today") showToday();
+      else if (view === "journal") showJournal();
+      else if (view === "progress") showProgress();
+      else showTutor();
     });
     $("open-tutor").addEventListener("click", showTutor);
     $("quick-add").addEventListener("submit", addQuickTask);
@@ -2843,6 +2849,7 @@
     $("today-view").hidden = true;
     $("audience-switch").hidden = true;
     $("new-session").hidden = true;
+    $("progress").hidden = true;
     $("journal").hidden = false;
     setViewSwitch("journal");
     journalLabels();
@@ -2894,9 +2901,344 @@
     });
   }
 
+  // ---------- Progress (logged-in students): totals worked out by the server (progress.py)
+  // from the activity log, finished tasks and journal dates. Charts are inline SVG built here
+  // with createElementNS (no libraries); every chart has a text summary for screen readers.
+  var SVG_NS = "http://www.w3.org/2000/svg";  // the SVG namespace NAME: nothing is loaded from it
+  var SHORT_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  var pg = { token: 0, goal: null, defaultGoal: null };
+
+  function svgEl(tag, attrs, parent) {
+    var e = document.createElementNS(SVG_NS, tag);
+    for (var k in attrs) if (Object.prototype.hasOwnProperty.call(attrs, k)) e.setAttribute(k, String(attrs[k]));
+    if (parent) parent.appendChild(e);
+    return e;
+  }
+  function svgText(parent, x, y, text, cls, anchor) {
+    var t = svgEl("text", { x: x, y: y, "class": cls || "pg-label", "text-anchor": anchor || "middle" }, parent);
+    t.textContent = String(text);
+    return t;
+  }
+  function svgTitle(parent, text) { svgEl("title", {}, parent).textContent = String(text); }
+
+  function isoDate(iso) { var p = String(iso).split("-"); return new Date(+p[0], +p[1] - 1, +p[2]); }
+  function num(n) { return Number(n || 0).toLocaleString(); }
+  function mins(n) { return num(n) + (n === 1 ? " minute" : " minutes"); }
+  function plural(n, one, many) { return num(n) + " " + (n === 1 ? one : many); }
+  function weekdayName(iso) { return DAY_NAMES[(isoDate(iso).getDay() + 6) % 7]; }
+  function progressJunior(d) { return (d && d.audience) === "junior"; }
+
+  function progressOpen() { return !$("progress").hidden; }
+
+  function progressMsg(text, ok) {
+    var el = $("progress-msg");
+    el.textContent = text || "";
+    el.className = "status-msg " + (ok ? "ok" : "bad");
+    el.hidden = !text;
+  }
+
+  // ---- streak cards
+  function renderStreaks(d) {
+    var box = $("progress-streaks");
+    clearChildren(box);
+    var s = d.streak || { current: 0, best: 0 };
+    var junior = progressJunior(d);
+    var cur = make("div", "streak-card");
+    cur.appendChild(make("span", "streak-num", (junior && s.current ? "⭐ " : "🔥 ") + num(s.current)));
+    cur.appendChild(make("span", "streak-label", s.current === 1 ? "day in a row" : "days in a row"));
+    var words;
+    if (junior) {
+      words = s.current >= 2 ? "You studied " + num(s.current) + " days in a row! " + "⭐".repeat(Math.min(s.current, 5))
+        : s.current === 1 ? "You studied today! ⭐ Come back tomorrow for two in a row."
+        : "Do a little study today to start a new streak! ⭐";
+    } else {
+      words = s.current ? "Any study counts: focus, solving, memorizing, tasks or your journal."
+        : "Study today to start a new streak.";
+    }
+    cur.appendChild(make("span", "streak-words", words));
+    var best = make("div", "streak-card best");
+    best.appendChild(make("span", "streak-num", (junior ? "🏆 " : "") + num(s.best)));
+    best.appendChild(make("span", "streak-label", "best streak (" + (s.best === 1 ? "day" : "days") + ")"));
+    best.appendChild(make("span", "streak-words", s.best && s.current >= s.best
+      ? (junior ? "This is your best streak ever! 🌟" : "You're on your best streak ever.")
+      : junior ? "Can you beat it? 💪" : "Your longest run so far."));
+    box.appendChild(cur);
+    box.appendChild(best);
+  }
+
+  // ---- today: three rings
+  function ring(kind, label, value, goal, unit) {
+    var fig = make("figure", "pg-ring");
+    var r = 54, c = 2 * Math.PI * r;
+    var frac = goal > 0 ? Math.min(1, value / goal) : 0;
+    var text = label + ": " + num(value) + (goal > 0 ? " of " + num(goal) : "") + " " + unit;
+    var s = svgEl("svg", { viewBox: "0 0 132 132", role: "img", "aria-label": text }, fig);
+    svgEl("circle", { "class": "pg-ring-track", cx: 66, cy: 66, r: r }, s);
+    var bar = svgEl("circle", { "class": "pg-ring-bar pg-ring-" + kind, cx: 66, cy: 66, r: r,
+                                transform: "rotate(-90 66 66)", "stroke-dasharray": c.toFixed(2),
+                                "stroke-dashoffset": c.toFixed(2) }, s);
+    if (frac === 0) bar.setAttribute("visibility", "hidden");  // no dot for nothing yet
+    var target = (c * (1 - frac)).toFixed(2);
+    if (motionOK()) setTimeout(function () { bar.setAttribute("stroke-dashoffset", target); }, 30);
+    else bar.setAttribute("stroke-dashoffset", target);
+    svgText(s, 66, 70, num(value), "pg-ring-value");
+    svgText(s, 66, 90, goal > 0 ? "of " + num(goal) : "nothing due", "pg-ring-of");
+    fig.appendChild(make("figcaption", null, label));
+    return fig;
+  }
+
+  function renderDay(d) {
+    var box = $("progress-rings");
+    clearChildren(box);
+    var r = d.rings, t = d.totals, junior = progressJunior(d);
+    box.appendChild(ring("focus", "Focus minutes", r.focus.value, r.focus.goal, "minutes"));
+    box.appendChild(ring("tasks", "Tasks done", r.tasks.value, r.tasks.goal, "tasks"));
+    box.appendChild(ring("solved", "Problems solved", r.solved.value, r.solved.goal, "problems"));
+    var left = Math.max(0, r.focus.goal - r.focus.value);
+    var parts = [];
+    parts.push(left ? "You focused for " + mins(r.focus.value) + " today, " + mins(left) + " to go for your goal of " + num(r.focus.goal) + "."
+                    : "You focused for " + mins(r.focus.value) + " today and reached your goal of " + num(r.focus.goal) + (junior ? "! ⭐" : "."));
+    parts.push(r.tasks.goal ? "Tasks: " + num(r.tasks.value) + " of " + num(r.tasks.goal) + " done." : "Tasks done: " + num(t.tasks_done) + ".");
+    parts.push("Problems solved: " + num(r.solved.value) + " of " + num(r.solved.goal) + (junior && r.solved.value >= r.solved.goal ? " ⭐" : "") + ".");
+    if (t.memorized) parts.push("Memorize sessions: " + num(t.memorized) + ".");
+    $("progress-day-summary").textContent = parts.join(" ");
+  }
+
+  function renderTotals(id, t) {
+    var dl = $(id);
+    clearChildren(dl);
+    [["Focus minutes", num(t.focus_minutes)], ["Focus sessions", num(t.focus_sessions)],
+     ["Tasks done", num(t.tasks_done) + " (" + num(t.tasks_on_time) + " on time, " + num(t.tasks_late) + " late)"],
+     ["Problems solved", num(t.solved)], ["Memorize sessions", num(t.memorized)],
+     ["Journal days", num(t.journal_days)]].forEach(function (pair) {
+      var div = make("div");
+      div.appendChild(make("dt", null, pair[0]));
+      div.appendChild(make("dd", null, pair[1]));
+      dl.appendChild(div);
+    });
+  }
+
+  // ---- this week: 7-day bar chart of focus minutes
+  function renderWeek(d) {
+    var W = 640, H = 230, top = 24, bottom = 36, left = 12, right = 12;
+    var chartH = H - top - bottom, slot = (W - left - right) / 7, barW = Math.min(56, slot * 0.6);
+    var max = Math.max(d.goal || 0, 1);
+    d.days.forEach(function (day) { max = Math.max(max, day.focus_minutes); });
+    var box = $("progress-week-chart");
+    clearChildren(box);
+    var s = svgEl("svg", { "class": "pg-chart", viewBox: "0 0 " + W + " " + H, role: "img",
+                           "aria-label": "Bar chart: focus minutes for each day this week",
+                           "aria-describedby": "progress-week-summary" }, box);
+    svgEl("line", { "class": "pg-axis", x1: left, x2: W - right, y1: top + chartH, y2: top + chartH }, s);
+    var goalY = top + chartH - (d.goal / max) * chartH;
+    svgEl("line", { "class": "pg-goal-line", x1: left, x2: W - right, y1: goalY, y2: goalY }, s);
+    svgText(s, W - right, goalY - 4, "goal " + num(d.goal), "pg-label", "end");
+    d.days.forEach(function (day, i) {
+      var h = (day.focus_minutes / max) * chartH, x = left + slot * i + (slot - barW) / 2;
+      var isToday = day.date === d.today;
+      if (day.focus_minutes > 0) {
+        var bar = svgEl("rect", { "class": "pg-bar" + (isToday ? " is-today" : ""), x: x.toFixed(1),
+                                  y: (top + chartH - h).toFixed(1), width: barW.toFixed(1), height: h.toFixed(1), rx: 6 }, s);
+        svgTitle(bar, weekdayName(day.date) + ": " + mins(day.focus_minutes));
+        svgText(s, x + barW / 2, top + chartH - h - 6, num(day.focus_minutes), "pg-value");
+      }
+      svgText(s, x + barW / 2, H - 14, SHORT_DAYS[i], "pg-label" + (isToday ? " is-today" : ""));
+    });
+    // facts: total, week-over-week and the best day
+    var facts = $("progress-week-facts");
+    clearChildren(facts);
+    var c = d.compare, junior = progressJunior(d);
+    facts.appendChild(make("span", "pg-fact", "⏱ " + mins(d.totals.focus_minutes) + " this week"));
+    var change;
+    if (c.percent === null) {
+      change = c.this_week ? "New this week: nothing on the same days last week" : "No focus time yet this week";
+      facts.appendChild(make("span", "pg-fact", change));
+    } else {
+      change = (c.percent > 0 ? "+" : "") + c.percent + "% vs the same days last week";
+      facts.appendChild(make("span", "pg-fact " + (c.percent >= 0 ? "up" : "down"), (c.percent >= 0 ? "▲ " : "▼ ") + change));
+    }
+    if (d.best_day) facts.appendChild(make("span", "pg-fact", (junior ? "🌟 " : "🏅 ") + "Best day: " + weekdayName(d.best_day.date) + " (" + mins(d.best_day.focus_minutes) + ")"));
+    var listed = d.days.filter(function (x) { return !x.future; }).map(function (x) {
+      return weekdayName(x.date) + " " + mins(x.focus_minutes);
+    });
+    $("progress-week-summary").textContent = "This week you focused for " + mins(d.totals.focus_minutes) + ". " +
+      (c.percent === null ? change + ". " : "That is " + change + " (" + mins(c.this_week) + " against " + mins(c.last_week) + "). ") +
+      (d.best_day ? "Best day: " + weekdayName(d.best_day.date) + ". " : "") +
+      "Day by day: " + listed.join(", ") + ".";
+    renderTotals("progress-week-totals", d.totals);
+  }
+
+  // ---- this year: a GitHub-style heatmap of 365 days, weeks as columns, Monday on top
+  function renderYear(d) {
+    var cell = 12, gap = 3, step = cell + gap, leftPad = 30, topPad = 18;
+    var lead = (isoDate(d.days[0].date).getDay() + 6) % 7;
+    var cols = Math.ceil((lead + d.days.length) / 7);
+    var W = leftPad + cols * step, H = topPad + 7 * step;
+    var box = $("progress-heatmap");
+    clearChildren(box);
+    var s = svgEl("svg", { "class": "heatmap", width: W, height: H, viewBox: "0 0 " + W + " " + H, role: "img",
+                           "aria-label": "Heatmap of study on each of the last 365 days",
+                           "aria-describedby": "progress-year-summary" }, box);
+    [[0, "Mon"], [2, "Wed"], [4, "Fri"]].forEach(function (p) {
+      svgText(s, 0, topPad + p[0] * step + cell - 2, p[1], "pg-label", "start");
+    });
+    var lastLabelCol = -9;
+    d.days.forEach(function (day, i) {
+      var n = lead + i, col = Math.floor(n / 7), row = n % 7, date = isoDate(day.date);
+      // a month name above the week where the month starts (if there is room for it)
+      if ((i === 0 || date.getDate() === 1) && col - lastLabelCol >= 3) {
+        svgText(s, leftPad + col * step, 12, MONTH_NAMES[date.getMonth()].slice(0, 3), "pg-label", "start");
+        lastLabelCol = col;
+      }
+      var rect = svgEl("rect", { "class": "heat-cell heat-" + day.level + (day.date === d.today ? " is-today" : ""),
+                                 x: leftPad + col * step, y: topPad + row * step, width: cell, height: cell, rx: 2 }, s);
+      svgTitle(rect, niceDate(day.date) + ": " + (day.active ? mins(day.focus_minutes) + " of focus" : "no study"));
+    });
+    var months = $("progress-months");
+    clearChildren(months);
+    var busiest = null;
+    d.months.forEach(function (m) {
+      var p = m.month.split("-");
+      var name = MONTH_NAMES[+p[1] - 1].slice(0, 3) + " " + p[0];
+      var li = make("li", "month-chip heat-" + m.level);
+      li.appendChild(make("strong", null, name));
+      li.appendChild(make("span", null, num(m.focus_minutes) + " min · " + plural(m.active_days, "day", "days")));
+      months.appendChild(li);
+      if (!busiest || m.focus_minutes > busiest.m.focus_minutes) busiest = { m: m, name: MONTH_NAMES[+p[1] - 1] + " " + p[0] };
+    });
+    var t = d.totals, junior = progressJunior(d);
+    $("progress-year-summary").textContent = "In the last 365 days you studied on " + plural(t.active_days, "day", "days") +
+      ", with " + mins(t.focus_minutes) + " of focus, " + plural(t.solved, "problem", "problems") + " solved and " +
+      plural(t.tasks_done, "task", "tasks") + " done (" + num(t.tasks_on_time) + " on time)." +
+      (busiest && busiest.m.focus_minutes ? " Busiest month: " + busiest.name + " (" + mins(busiest.m.focus_minutes) + ")." : "") +
+      (junior && t.active_days ? " Amazing work! ⭐" : "");
+    renderTotals("progress-year-totals", t);
+  }
+
+  function loadProgress() {
+    if (!account.user) return;
+    var token = ++pg.token;
+    var today = localDate(new Date());
+    Promise.all(["day", "week", "year"].map(function (range) {
+      return api("GET", "/api/progress?range=" + range + "&today=" + today);
+    })).then(function (results) {
+      if (token !== pg.token || !account.user) return;
+      for (var i = 0; i < results.length; i++) {
+        if (!results[i].ok) {
+          if (results[i].status === 401) { leaveAccount("Please log in again."); return; }
+          progressMsg(errorText(results[i], "Couldn't load your progress."), false);
+          return;
+        }
+      }
+      progressMsg("");
+      var junior = progressJunior(results[0].data);
+      $("progress-sub").textContent = junior ? "Look how much you've learned! ⭐" : "Every bit of study counts.";
+      renderStreaks(results[0].data);
+      renderDay(results[0].data);
+      renderWeek(results[1].data);
+      renderYear(results[2].data);
+    }).catch(function () { if (token === pg.token) progressMsg(MSG_NET, false); });
+  }
+
+  function showProgress() {
+    if (!account.user) return;
+    hideJournal();
+    $("welcome").hidden = true;
+    $("app-view").hidden = true;
+    $("today-view").hidden = true;
+    $("audience-switch").hidden = true;
+    $("new-session").hidden = true;
+    $("progress").hidden = false;
+    setViewSwitch("progress");
+    crossFade($("progress"));
+    loadProgress();
+  }
+
+  // Log out or account deleted: empty the page.
+  function clearProgress() {
+    pg.token += 1;
+    pg.goal = null;
+    ["progress-streaks", "progress-rings", "progress-week-facts", "progress-week-chart",
+     "progress-week-totals", "progress-heatmap", "progress-months", "progress-year-totals"].forEach(function (id) {
+      clearChildren($(id));
+    });
+    ["progress-day-summary", "progress-week-summary", "progress-year-summary"].forEach(function (id) {
+      $(id).textContent = "";
+    });
+    progressMsg("");
+    $("progress").hidden = true;
+    $("goal-section").hidden = true;
+    $("goal-input").value = "";
+    goalMsg("");
+  }
+
+  // ---- the daily goal (Settings) and the MOCK_MODE demo button
+  function goalMsg(text, ok) {
+    var el = $("goal-msg");
+    el.textContent = text || "";
+    el.className = "status-msg " + (ok ? "ok" : "bad");
+    el.hidden = !text;
+  }
+
+  function loadGoal() {
+    api("GET", "/api/progress/goal").then(function (res) {
+      if (!res.ok || !account.user) return;
+      pg.goal = res.data.goal;
+      pg.defaultGoal = res.data.default;
+      $("goal-input").value = String(res.data.goal);
+      $("goal-section").hidden = false;
+    }).catch(function () { return null; });
+  }
+
+  function saveGoal() {
+    var minutes = Number($("goal-input").value);
+    if (!Number.isInteger(minutes) || minutes < 5 || minutes > 600) {
+      goalMsg("Choose a whole number of minutes from 5 to 600.", false);
+      return;
+    }
+    api("PUT", "/api/progress/goal", { minutes: minutes }).then(function (res) {
+      if (!res.ok) {
+        if (res.status === 401) { leaveAccount("Please log in again."); return; }
+        goalMsg(errorText(res, "Couldn't save the goal."), false);
+        return;
+      }
+      pg.goal = res.data.goal;
+      goalMsg("Saved: " + mins(res.data.goal) + " a day.", true);
+      if (progressOpen()) loadProgress();
+    }).catch(function () { goalMsg(MSG_NET, false); });
+  }
+
+  function loadDemo() {
+    if (!window.confirm("Log in as demo_student with a year of made-up activity?")) return;
+    var go = account.user ? saveJournal(false) : Promise.resolve();
+    go.then(function () {
+      return api("POST", "/api/progress/demo", { audience: state.audience === "junior" ? "junior" : "senior" });
+    }).then(function (res) {
+      if (!res.ok) { showBanner(errorText(res, "Couldn't load the demo data.")); return; }
+      setSettingsOpen(false, false);
+      clearJournal();
+      clearProgress();
+      clearPlanner();
+      enterAsUser(res.data);
+      showProgress();
+    }).catch(function () { showBanner(MSG_NET); });
+  }
+
+  function initProgress() {
+    $("goal-save").addEventListener("click", saveGoal);
+    $("goal-input").addEventListener("keydown", function (evt) {
+      if (evt.key === "Enter") { evt.preventDefault(); saveGoal(); }
+    });
+    $("demo-btn").addEventListener("click", loadDemo);
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden && account.user && progressOpen()) loadProgress();
+    });
+  }
+
   // ---------- accounts: log in / sign up, or continue as a guest (nothing saved)
   function showAuth() {
     hideJournal();
+    $("progress").hidden = true;
     $("welcome").hidden = true;
     $("app-view").hidden = true;
     $("today-view").hidden = true;
@@ -2989,11 +3331,13 @@
     showToday();  // logged in: the Today screen comes first
     renderTimer();
     loadServerStats();
+    loadGoal();
   }
 
   // After logging out or deleting the account: back to the start screen as nobody.
   function leaveAccount(note) {
     clearJournal();
+    clearProgress();
     account.user = null;
     timer.server = null;
     clearPlanner();
@@ -3217,6 +3561,7 @@
   initInstall();
   initPlanner();
   initJournal();
+  initProgress();
   setAudience(document.body.getAttribute("data-audience"));
   setMode("socratic");
   checkHealth();

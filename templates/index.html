@@ -64,6 +64,7 @@
         <button type="button" data-view="today" aria-pressed="true"><span aria-hidden="true">📅</span> Today</button>
         <button type="button" data-view="tutor" aria-pressed="false"><span aria-hidden="true">🦉</span> Tutor</button>
         <button type="button" data-view="journal" aria-pressed="false"><span aria-hidden="true">📔</span> Journal</button>
+        <button type="button" data-view="progress" aria-pressed="false"><span aria-hidden="true">📈</span> Progress</button>
       </div>
       <div id="audience-switch" class="segmented compact" role="group" aria-label="Who is learning (changing it starts a new session)" hidden>
         <button type="button" data-audience-choice="junior" aria-pressed="false">Junior</button>
@@ -143,6 +144,19 @@
           <div id="intro-select" class="segmented compact" role="group" aria-labelledby="intro-label">
             <button type="button" data-intro-choice="on" aria-pressed="true">On</button>
             <button type="button" data-intro-choice="off" aria-pressed="false">Off</button>
+          </div>
+          <div id="goal-section" class="goal-section" hidden>
+            <label for="goal-input" class="field-label">Daily focus goal (minutes)</label>
+            <div class="goal-row">
+              <input id="goal-input" type="number" min="5" max="600" step="5" inputmode="numeric">
+              <button id="goal-save" class="btn btn-secondary" type="button">Save goal</button>
+            </div>
+            <p id="goal-msg" class="status-msg" role="status" hidden></p>
+          </div>
+          <div id="demo-section" class="demo-section" hidden>
+            <span class="field-label">Demo (mock mode only)</span>
+            <button id="demo-btn" class="btn btn-secondary" type="button">Load demo data</button>
+            <p class="hint">Logs you in as "demo_student" with a year of made-up activity, for screenshots and demos.</p>
           </div>
           <div id="install-section" class="install-section" hidden>
             <span class="field-label">Install the app</span>
@@ -403,6 +417,46 @@
     </div>
 
     <p class="journal-care">If something is worrying you, talk to a parent, teacher or someone you trust.</p>
+  </section>
+
+  <!-- ---------- Progress: daily, weekly and yearly totals for logged-in students, worked out
+       by code on the server (progress.py). Charts are inline SVG; each has a text summary. -->
+  <section id="progress" class="progress-page" aria-labelledby="progress-title" hidden>
+    <div class="today-head">
+      <div class="today-hello">
+        <h1 id="progress-title" class="welcome-title">My progress</h1>
+        <p id="progress-sub" class="welcome-sub">Every bit of study counts.</p>
+      </div>
+    </div>
+    <p id="progress-msg" class="status-msg" role="status" hidden></p>
+
+    <div id="progress-streaks" class="streak-cards" aria-label="Streaks"></div>
+
+    <section id="progress-day" class="card" aria-labelledby="progress-day-title">
+      <h2 id="progress-day-title" class="card-title"><span aria-hidden="true">☀</span> Today</h2>
+      <div id="progress-rings" class="pg-rings"></div>
+      <p id="progress-day-summary" class="chart-summary"></p>
+    </section>
+
+    <section id="progress-week" class="card" aria-labelledby="progress-week-title">
+      <h2 id="progress-week-title" class="card-title"><span aria-hidden="true">📊</span> This week</h2>
+      <div id="progress-week-facts" class="pg-facts"></div>
+      <div id="progress-week-chart"></div>
+      <p id="progress-week-summary" class="chart-summary"></p>
+      <dl id="progress-week-totals" class="pg-totals"></dl>
+    </section>
+
+    <section id="progress-year" class="card" aria-labelledby="progress-year-title">
+      <h2 id="progress-year-title" class="card-title"><span aria-hidden="true">🗓</span> This year</h2>
+      <div id="progress-heatmap" class="heatmap-scroll"></div>
+      <div class="heat-legend" aria-hidden="true">Less
+        <span class="heat-swatch heat-0"></span><span class="heat-swatch heat-1"></span><span class="heat-swatch heat-2"></span><span class="heat-swatch heat-3"></span><span class="heat-swatch heat-4"></span>
+        More</div>
+      <p id="progress-year-summary" class="chart-summary"></p>
+      <h3 class="form-title">Monthly totals</h3>
+      <ul id="progress-months" class="month-list"></ul>
+      <dl id="progress-year-totals" class="pg-totals"></dl>
+    </section>
   </section>
 
   <!-- ---------- the tutor -->

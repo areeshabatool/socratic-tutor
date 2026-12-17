@@ -26,6 +26,7 @@ import accounts
 import config
 import journal_api
 import planner_api
+import progress_api
 import quota
 import speech
 import tutor_ai
@@ -107,6 +108,7 @@ app.debug = False
 app.register_blueprint(accounts.bp)
 app.register_blueprint(planner_api.bp)  # timetable, tasks and the plan (logged-in students)
 app.register_blueprint(journal_api.bp)  # the private, encrypted journal (logged-in students)
+app.register_blueprint(progress_api.bp)  # daily, weekly and yearly progress (logged-in students)
 
 _sessions = OrderedDict()
 _lock = threading.Lock()

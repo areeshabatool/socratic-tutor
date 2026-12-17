@@ -12,6 +12,9 @@ What is stored, and nothing more:
   (mood, prompts, free writing) ENCRYPTED with a key from the student's password
   (journal.py). users.journal_salt is the random salt for that key. This file never sees a
   key or a word of the journal.
+- (version 4) tasks.done_at: when the student marked a task done (local "YYYY-MM-DDTHH:MM",
+  for on-time vs late on the Progress page), and users.daily_goal: focus minutes a day
+  (NULL = the audience's default, progress.default_goal()).
 
 The schema version is kept in PRAGMA user_version. To change the schema later, append a new
 entry to MIGRATIONS (never edit an old one): every database is brought up to date, one
@@ -93,6 +96,12 @@ MIGRATIONS = [
             PRIMARY KEY (user_id, date)
         )""",
     ],
+    # version 4: progress (when each task was finished, and the daily focus goal)
+    [
+        "ALTER TABLE tasks ADD COLUMN done_at TEXT CHECK (done_at IS NULL OR length(done_at) = 16)",
+        "ALTER TABLE users ADD COLUMN daily_goal INTEGER "
+        "CHECK (daily_goal IS NULL OR daily_goal BETWEEN 5 AND 600)",
+    ],
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 # every table with a user_id column (all deleted with the account)
@@ -104,6 +113,11 @@ _migrate_lock = threading.Lock()
 
 def today() -> str:
     return datetime.date.today().isoformat()
+
+
+def now_minute() -> str:
+    """The laptop's local time to the minute: "YYYY-MM-DDTHH:MM"."""
+    return datetime.datetime.now().strftime("%Y-%m-%dT%H:%M")
 
 
 def _open(path):
@@ -203,6 +217,11 @@ def set_journal_salt(user_id, salt):
     with transaction() as conn:
         conn.execute("UPDATE users SET journal_salt = ? WHERE id = ? AND journal_salt IS NULL",
                      (salt, user_id))
+
+
+def set_daily_goal(user_id, minutes):
+    with transaction() as conn:
+        conn.execute("UPDATE users SET daily_goal = ? WHERE id = ?", (minutes, user_id))
 
 
 def delete_user(user_id):
@@ -309,7 +328,7 @@ TASK_FIELDS = ("title", "subject", "due_date", "due_time", "estimated_minutes", 
 
 
 def _task(row):
-    task = {k: row[k] for k in ("id",) + TASK_FIELDS + ("spent_minutes", "created_on")}
+    task = {k: row[k] for k in ("id",) + TASK_FIELDS + ("spent_minutes", "created_on", "done_at")}
     task["remaining_minutes"] = max(0, row["estimated_minutes"] - row["spent_minutes"])
     return task
 
@@ -335,17 +354,22 @@ def add_task(user_id, t, limit):
         if count >= limit:
             raise TooMany()
         task_id = conn.execute(
-            f"INSERT INTO tasks (user_id, {', '.join(TASK_FIELDS)}, created_on) "
-            f"VALUES (?, {', '.join('?' * len(TASK_FIELDS))}, ?)",
-            (user_id, *(t[k] for k in TASK_FIELDS), today())).lastrowid
+            f"INSERT INTO tasks (user_id, {', '.join(TASK_FIELDS)}, created_on, done_at) "
+            f"VALUES (?, {', '.join('?' * len(TASK_FIELDS))}, ?, ?)",
+            (user_id, *(t[k] for k in TASK_FIELDS), today(),
+             now_minute() if t["status"] == "done" else None)).lastrowid
     return task_for(user_id, task_id)
 
 
 def update_task(user_id, task_id, t):
+    """Save the task. done_at is set the moment it becomes done (kept while it stays done)
+    and cleared if it is opened again."""
     with transaction() as conn:
-        conn.execute(f"UPDATE tasks SET {', '.join(k + ' = ?' for k in TASK_FIELDS)} "
+        conn.execute(f"UPDATE tasks SET {', '.join(k + ' = ?' for k in TASK_FIELDS)}, "
+                     "done_at = CASE WHEN ? != 'done' THEN NULL "
+                     "WHEN status = 'done' AND done_at IS NOT NULL THEN done_at ELSE ? END "
                      "WHERE id = ? AND user_id = ?",
-                     (*(t[k] for k in TASK_FIELDS), task_id, user_id))
+                     (*(t[k] for k in TASK_FIELDS), t["status"], now_minute(), task_id, user_id))
     return task_for(user_id, task_id)
 
 
@@ -386,6 +410,37 @@ def save_planner_settings(user_id, s):
                      "break_minutes = excluded.break_minutes",
                      (user_id, json.dumps(s["windows"]), s["max_daily"], s["session_minutes"],
                       s["break_minutes"]))
+
+
+# ---------------------------------------------------------------- progress
+
+def done_tasks_for(user_id):
+    """[{due_date, due_time, done_at}] of the student's finished tasks (no titles)."""
+    with transaction() as conn:
+        rows = conn.execute("SELECT due_date, due_time, done_at FROM tasks WHERE user_id = ? "
+                            "AND status = 'done' AND done_at IS NOT NULL", (user_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def open_tasks_due(user_id, date):
+    """How many of the student's tasks due on that day are not done yet."""
+    with transaction() as conn:
+        return conn.execute("SELECT COUNT(*) FROM tasks WHERE user_id = ? AND due_date = ? "
+                            "AND status != 'done'", (user_id, date)).fetchone()[0]
+
+
+def load_demo(user_id, activity, tasks, journal_rows):
+    """Insert made-up demo rows for one (demo) user, all in one transaction."""
+    with transaction() as conn:
+        conn.executemany("INSERT INTO activity (user_id, date, kind, value) VALUES (?, ?, ?, ?)",
+                         [(user_id, a["date"], a["kind"], a["value"]) for a in activity])
+        conn.executemany(
+            f"INSERT INTO tasks (user_id, {', '.join(TASK_FIELDS)}, spent_minutes, created_on, "
+            f"done_at) VALUES (?, {', '.join('?' * len(TASK_FIELDS))}, ?, ?, ?)",
+            [(user_id, *(t[k] for k in TASK_FIELDS), t["spent_minutes"], t["created_on"],
+              t["done_at"]) for t in tasks])
+        conn.executemany("INSERT INTO journal (user_id, date, data) VALUES (?, ?, ?)",
+                         [(user_id, date, token) for date, token in journal_rows])
 
 
 # ---------------------------------------------------------------- journal
