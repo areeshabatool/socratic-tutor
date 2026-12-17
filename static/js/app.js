@@ -479,6 +479,7 @@
   // Welcome card: choose the audience and open the tutor.
   function chooseAudience(audience) {
     setAudience(audience);
+    hideJournal();
     $("welcome").hidden = true;
     $("today-view").hidden = true;
     setViewSwitch("tutor");
@@ -2112,6 +2113,7 @@
 
   function showToday() {
     if (!account.user) return;
+    hideJournal();
     $("welcome").hidden = true;
     $("app-view").hidden = true;
     $("audience-switch").hidden = true;
@@ -2584,7 +2586,8 @@
 
   function initPlanner() {
     onEach("#view-switch button", function () {
-      if (this.getAttribute("data-view") === "today") showToday(); else showTutor();
+      var view = this.getAttribute("data-view");
+      if (view === "today") showToday(); else if (view === "journal") showJournal(); else showTutor();
     });
     $("open-tutor").addEventListener("click", showTutor);
     $("quick-add").addEventListener("submit", addQuickTask);
@@ -2614,8 +2617,286 @@
     });
   }
 
+  // ---------- Journal: a private diary (logged-in students only). The server encrypts every
+  // entry with a key made from the student's password. Nothing here goes to the AI or into
+  // browser storage, and the page is emptied on log out (a shared laptop).
+  var JOURNAL_PROMPTS = {
+    senior: { learned: "What did I learn today?", hard: "What was hard?",
+              proud: "One thing I'm proud of", text: "Free writing", mood: "How do I feel today?" },
+    junior: { learned: "What new thing did I learn?", hard: "What was tricky?",
+              proud: "What made me happy or proud?", text: "Write anything you like",
+              mood: "How do I feel?" }
+  };
+  var JOURNAL_FIELDS = ["learned", "hard", "proud"];
+  var JOURNAL_MAX_WORDS = 1000;
+  var JOURNAL_AUTOSAVE_MS = 10000;  // the draft is saved every 10 seconds while it changes
+  var MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July",
+                     "August", "September", "October", "November", "December"];
+  var jr = { today: null, dates: [], streak: 0, viewing: null, mood: null, dirty: false,
+             saving: null, interval: null, month: null, token: 0 };
+
+  function wordCount(text) {
+    var t = String(text || "").trim();
+    return t ? t.split(/\s+/).length : 0;
+  }
+
+  function journalMsg(text, ok) {
+    var el = $("journal-msg");
+    el.textContent = text || "";
+    el.className = "status-msg " + (ok ? "ok" : "bad");
+    el.hidden = !text;
+  }
+
+  function journalOpen() { return !$("journal").hidden; }
+
+  // A failed journal request: 401 means the login ended, or the key is gone from the server's
+  // memory (it restarted): logging in again makes the key again.
+  function journalFailed(res, fallback) {
+    if (res.status === 401) {
+      clearJournal();
+      leaveAccount(res.data && res.data.locked
+        ? "Your journal is locked. Please log in again to open it." : "Please log in again.");
+      return;
+    }
+    journalMsg(errorText(res, fallback), false);
+  }
+
+  function journalLabels() {
+    var words = JOURNAL_PROMPTS[state.audience] || JOURNAL_PROMPTS.senior;
+    JOURNAL_FIELDS.concat(["text"]).forEach(function (k) { $("jp-" + k + "-label").textContent = words[k]; });
+    $("mood-label").textContent = words.mood;
+  }
+
+  function setMood(mood) {
+    jr.mood = mood || null;
+    var buttons = $("mood-picker").querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].setAttribute("aria-pressed", String(buttons[i].getAttribute("data-mood") === jr.mood));
+    }
+  }
+
+  function renderWords() {
+    var n = wordCount($("jp-text").value);
+    var el = $("jp-words");
+    el.textContent = n.toLocaleString() + " / " + JOURNAL_MAX_WORDS.toLocaleString() + " words";
+    el.classList.toggle("over", n > JOURNAL_MAX_WORDS);
+    return n;
+  }
+
+  function fillJournal(entry) {
+    entry = entry || {};
+    var prompts = entry.prompts || {};
+    JOURNAL_FIELDS.forEach(function (k) { $("jp-" + k).value = String(prompts[k] || ""); });
+    $("jp-text").value = String(entry.text || "");
+    setMood(entry.mood);
+    renderWords();
+  }
+
+  function setReadOnly(on) {
+    JOURNAL_FIELDS.concat(["text"]).forEach(function (k) { $("jp-" + k).readOnly = on; });
+    var buttons = $("mood-picker").querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) buttons[i].disabled = on;
+    $("journal-save").hidden = on;
+  }
+
+  function journalBody() {
+    var prompts = {};
+    JOURNAL_FIELDS.forEach(function (k) { prompts[k] = $("jp-" + k).value; });
+    return { mood: jr.mood, prompts: prompts, text: $("jp-text").value };
+  }
+
+  function markDirty() {
+    if (jr.viewing) return;
+    jr.dirty = true;
+    $("journal-saved").textContent = "Not saved yet";
+  }
+
+  function savedAt() {
+    return "Saved at " + new Date().toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  }
+
+  // Save today's page (autosave, the Save button, leaving the page). Always resolves.
+  function saveJournal(manual) {
+    if (jr.saving) return jr.saving;
+    if (!account.user || !jr.today || jr.viewing || (!jr.dirty && !manual)) return Promise.resolve();
+    if (renderWords() > JOURNAL_MAX_WORDS) {
+      journalMsg("Free writing can be at most 1,000 words. Please make it a little shorter.", false);
+      return Promise.resolve();
+    }
+    jr.dirty = false;
+    var token = jr.token;
+    $("journal-saved").textContent = "Saving…";
+    jr.saving = api("PUT", "/api/journal/" + jr.today, journalBody()).then(function (res) {
+      if (token !== jr.token) return;
+      if (!res.ok) { jr.dirty = true; $("journal-saved").textContent = ""; journalFailed(res, "Couldn't save your page."); return; }
+      journalMsg("");
+      jr.dates = res.data.dates || [];
+      jr.streak = res.data.streak || 0;
+      if (!jr.dirty) $("journal-saved").textContent = savedAt();
+      renderStreak();
+      renderCalendar();
+    }).catch(function () {
+      if (token !== jr.token) return;
+      jr.dirty = true;
+      $("journal-saved").textContent = "";
+      journalMsg(MSG_NET, false);
+    }).then(function () { jr.saving = null; });
+    return jr.saving;
+  }
+
+  function renderStreak() {
+    var n = jr.streak;
+    $("journal-streak").textContent = n ? "🔥 " + n + (n === 1 ? " day" : " days") + " in a row" : "";
+  }
+
+  function isoOf(y, m, d) { return y + "-" + pad2(m + 1) + "-" + pad2(d); }
+
+  function renderCalendar() {
+    var box = $("cal-days");
+    clearChildren(box);
+    if (!jr.month) return;
+    var y = jr.month.getFullYear(), m = jr.month.getMonth();
+    $("cal-title").textContent = MONTH_NAMES[m] + " " + y;
+    var lead = (new Date(y, m, 1).getDay() + 6) % 7;  // Monday first
+    for (var i = 0; i < lead; i++) box.appendChild(make("span", "cal-blank"));
+    var days = new Date(y, m + 1, 0).getDate();
+    var selected = jr.viewing || jr.today;
+    for (var d = 1; d <= days; d++) {
+      var iso = isoOf(y, m, d);
+      var has = jr.dates.indexOf(iso) !== -1;
+      var cell = make(has ? "button" : "span", "cal-day", d);
+      if (iso === jr.today) { cell.classList.add("is-today"); cell.setAttribute("aria-current", "date"); }
+      if (jr.today && iso > jr.today) cell.classList.add("is-future");
+      if (iso === selected) cell.classList.add("is-selected");
+      if (has) {
+        cell.type = "button";
+        cell.classList.add("has-entry");
+        cell.setAttribute("aria-label", "Read your page from " + niceDate(iso));
+        cell.addEventListener("click", openDay.bind(null, iso));
+      }
+      box.appendChild(cell);
+    }
+  }
+
+  function moveMonth(step) {
+    if (!jr.month) return;
+    jr.month = new Date(jr.month.getFullYear(), jr.month.getMonth() + step, 1);
+    renderCalendar();
+  }
+
+  function showViewing(iso) {
+    jr.viewing = iso;
+    setReadOnly(!!iso);
+    $("journal-viewing").hidden = !iso;
+    $("journal-viewing-text").textContent = iso ? "Reading your page from " + niceDate(iso) : "";
+    $("journal-page-title").textContent = iso ? "An earlier page" : "Today's page";
+    $("journal-saved").textContent = "";
+  }
+
+  // Open an earlier page to read (today's page is saved first).
+  function openDay(iso) {
+    if (iso === jr.today) { loadJournal(); return; }
+    saveJournal(false).then(function () {
+      var token = ++jr.token;
+      return api("GET", "/api/journal/" + iso).then(function (res) {
+        if (token !== jr.token) return;
+        if (!res.ok) { journalFailed(res, "Couldn't open that page."); return; }
+        showViewing(iso);
+        fillJournal(res.data.entry);
+        renderCalendar();
+      });
+    }).catch(function () { journalMsg(MSG_NET, false); });
+  }
+
+  function loadJournal() {
+    if (!account.user) return;
+    var token = ++jr.token;
+    api("GET", "/api/journal?today=" + localDate(new Date())).then(function (res) {
+      if (token !== jr.token || !account.user) return;
+      if (!res.ok) { journalFailed(res, "Couldn't open your journal."); return; }
+      journalMsg("");
+      jr.today = res.data.today;
+      jr.dates = res.data.dates || [];
+      jr.streak = res.data.streak || 0;
+      jr.dirty = false;
+      var p = jr.today.split("-");
+      jr.month = new Date(+p[0], +p[1] - 1, 1);
+      showViewing(null);
+      fillJournal(res.data.entry);
+      $("journal-date").textContent = niceDate(jr.today);
+      renderStreak();
+      renderCalendar();
+    }).catch(function () {
+      if (token === jr.token) journalMsg(MSG_NET, false);
+    });
+  }
+
+  function stopAutosave() {
+    if (jr.interval) clearInterval(jr.interval);
+    jr.interval = null;
+  }
+
+  function showJournal() {
+    if (!account.user) return;
+    $("welcome").hidden = true;
+    $("app-view").hidden = true;
+    $("today-view").hidden = true;
+    $("audience-switch").hidden = true;
+    $("new-session").hidden = true;
+    $("journal").hidden = false;
+    setViewSwitch("journal");
+    journalLabels();
+    crossFade($("journal"));
+    loadJournal();
+    stopAutosave();
+    jr.interval = setInterval(function () { saveJournal(false); }, JOURNAL_AUTOSAVE_MS);
+  }
+
+  // Leaving the journal for another screen: save the draft, stop the autosave.
+  function hideJournal() {
+    if (!journalOpen()) return;
+    saveJournal(false);
+    stopAutosave();
+    $("journal").hidden = true;
+  }
+
+  // Log out or account deleted: forget everything on the page (no save).
+  function clearJournal() {
+    stopAutosave();
+    jr.token += 1;  // ignore answers still on their way
+    jr.today = null; jr.dates = []; jr.streak = 0; jr.mood = null; jr.dirty = false;
+    jr.month = null; jr.saving = null;
+    showViewing(null);
+    fillJournal(null);
+    journalMsg("");
+    renderStreak();
+    clearChildren($("cal-days"));
+    $("cal-title").textContent = "";
+    $("journal-date").textContent = "";
+    $("journal").hidden = true;
+  }
+
+  function initJournal() {
+    onEach("#mood-picker button", function () {
+      if (jr.viewing) return;
+      var mood = this.getAttribute("data-mood");
+      setMood(jr.mood === mood ? null : mood);  // choose it again to clear it
+      markDirty();
+    });
+    JOURNAL_FIELDS.concat(["text"]).forEach(function (k) { $("jp-" + k).addEventListener("input", markDirty); });
+    $("jp-text").addEventListener("input", renderWords);
+    $("journal-form").addEventListener("submit", function (evt) { evt.preventDefault(); saveJournal(true); });
+    $("journal-back").addEventListener("click", loadJournal);
+    $("cal-prev").addEventListener("click", function () { moveMonth(-1); });
+    $("cal-next").addEventListener("click", function () { moveMonth(1); });
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden && account.user && journalOpen()) saveJournal(false);
+    });
+  }
+
   // ---------- accounts: log in / sign up, or continue as a guest (nothing saved)
   function showAuth() {
+    hideJournal();
     $("welcome").hidden = true;
     $("app-view").hidden = true;
     $("today-view").hidden = true;
@@ -2648,6 +2929,7 @@
     $("auth-submit").textContent = signup ? "Create account" : "Log in";
     $("auth-username-hint").hidden = !signup;
     $("auth-password-hint").hidden = !signup;
+    $("auth-journal-note").hidden = !signup;
     $("auth-audience-wrap").hidden = !signup;
     $("auth-password").setAttribute("autocomplete", signup ? "new-password" : "current-password");
     $("auth-error").hidden = true;
@@ -2711,6 +2993,7 @@
 
   // After logging out or deleting the account: back to the start screen as nobody.
   function leaveAccount(note) {
+    clearJournal();
     account.user = null;
     timer.server = null;
     clearPlanner();
@@ -2785,7 +3068,10 @@
   }
 
   function logOut() {
-    api("POST", "/api/logout").then(function (res) {
+    // save the journal draft first: the key leaves the server's memory with the login
+    saveJournal(false).then(function () {
+      return api("POST", "/api/logout");
+    }).then(function (res) {
       if (!res.ok) { accountMsg(errorText(res, "Couldn't log out."), false); return; }
       leaveAccount("You're logged out.");
     }).catch(function () { accountMsg(MSG_NET, false); });
@@ -2930,6 +3216,7 @@
   initMic();
   initInstall();
   initPlanner();
+  initJournal();
   setAudience(document.body.getAttribute("data-audience"));
   setMode("socratic");
   checkHealth();

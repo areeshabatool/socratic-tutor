@@ -9,6 +9,7 @@ os.environ["TUTOR_PIN"] = "2468"
 _IMPORT_DIR = tempfile.TemporaryDirectory(prefix="tutor-test-")
 os.environ["INSTANCE_DIR"] = _IMPORT_DIR.name
 
+import base64
 import io
 import json
 import logging
@@ -3047,7 +3048,7 @@ class PythonAnywhereTests(TutorTestCase):
         web = (ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
         for heavy in ("faster-whisper", "faster_whisper", "av<19", "ctranslate2"):
             self.assertNotIn(heavy, web)
-        for needed in ("flask", "requests"):
+        for needed in ("flask", "requests", "cryptography"):
             self.assertRegex(web, rf"(?m)^{needed}\b")
         local = (ROOT / "requirements-local.txt").read_text(encoding="utf-8")
         for line in ("-r requirements.txt", "faster-whisper", "av<19"):
@@ -3135,6 +3136,7 @@ import sqlite3
 
 import accounts
 import db
+import journal
 
 PASSWORD = "correct horse"
 
@@ -3204,7 +3206,11 @@ class AccountTests(AccountTestCase):
             "birthday": "2015-01-02"})
         self.assertEqual(res.status_code, 201)
         columns = {r[1] for r in self.rows("PRAGMA table_info(users)")}
-        self.assertEqual(columns, {"id", "username", "password_hash", "audience", "created_on"})
+        self.assertEqual(columns, {"id", "username", "password_hash", "audience", "created_on",
+                                   "journal_salt"})  # random bytes for the journal key
+        salt = self.rows("SELECT journal_salt FROM users")[0][0]
+        self.assertIsInstance(salt, bytes)
+        self.assertEqual(len(salt), 16)
         raw = self.db_bytes()
         for detail in (b"Carol Smith", b"carol@example.org", b"2015-01-02"):
             self.assertNotIn(detail, raw)
@@ -3322,8 +3328,14 @@ class AccountTests(AccountTestCase):
             self.assertIn(flag, cookie)
         value = cookie.split(";", 1)[0].split("=", 1)[1]
         data = app.app.session_interface.get_signing_serializer(app.app).loads(value)
-        self.assertEqual(set(data) - {"_permanent"}, {"uid"})
+        self.assertEqual(set(data) - {"_permanent"}, {"uid", "jt"})
         self.assertIsInstance(data["uid"], int)
+        # jt is only a random token that finds the journal key in server memory: never the key
+        self.assertRegex(data["jt"], r"^[A-Za-z0-9_-]{43}$")
+        key = journal.keys.get(data["jt"], data["uid"])
+        self.assertIsNotNone(key)
+        self.assertNotIn(key.decode(), value)
+        self.assertNotEqual(data["jt"], key.decode())
         expires = email.utils.parsedate_to_datetime(cookie.split("Expires=", 1)[1].split(";")[0])
         left = expires - _dt.datetime.now(_dt.timezone.utc)
         self.assertLess(abs(left - _dt.timedelta(hours=12)), _dt.timedelta(minutes=2))
@@ -3363,7 +3375,7 @@ class AccountTests(AccountTestCase):
         self.assertEqual(db.schema_version(), db.SCHEMA_VERSION)
         self.assertEqual({r[0] for r in self.rows(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")},
-            {"users", "activity", "timetable", "tasks", "planner_settings"})
+            {"users", "activity", "timetable", "tasks", "planner_settings", "journal"})
 
     def test_version_1_database_upgrades_to_the_planner_schema(self):
         """A database made before the planner (version 1) keeps its rows and gains the tables."""
@@ -4238,3 +4250,426 @@ class TodayScreenTests(TutorTestCase):
         read = re.search(r"function readSchedule\(\) \{(.*?)\n  \}", js, re.S).group(1)
         self.assertNotIn("/api/timetable/confirm", read)
         self.assertIn('$("schedule-save").addEventListener("click", saveSchedule);', js)
+
+
+# ---------------------------------------------------------------- private journal (encrypted)
+
+import journal_api
+
+DIARY = "Zebrafish secret: I cried at lunch because Maya ignored me"
+LEARNED = "Quokka fractions with unlike denominators"
+
+
+def _entry_body(text=DIARY, mood="sad", **prompts):
+    return {"mood": mood, "text": text,
+            "prompts": {"learned": prompts.get("learned", LEARNED),
+                        "hard": prompts.get("hard", "Narwhal long division"),
+                        "proud": prompts.get("proud", "Pangolin presentation went well")}}
+
+
+class JournalCryptoTests(unittest.TestCase):
+    def test_encrypt_decrypt_round_trip(self):
+        salt = journal.new_salt()
+        self.assertEqual(len(salt), 16)
+        key = journal.derive_key(PASSWORD, salt)
+        self.assertEqual(key, journal.derive_key(PASSWORD, salt))  # same password, same key
+        entry = {"mood": "good", "prompts": {"learned": "ünïcode ✓", "hard": "", "proud": "x"},
+                 "text": DIARY}
+        token = journal.encrypt(key, entry)
+        self.assertIsInstance(token, bytes)
+        for plain in (DIARY, "Zebrafish", "good", "mood"):
+            self.assertNotIn(plain.encode(), token)
+        self.assertEqual(journal.decrypt(key, token), entry)
+        self.assertNotEqual(journal.encrypt(key, entry), token)  # a fresh IV every time
+
+    def test_wrong_key_cannot_decrypt(self):
+        salt = journal.new_salt()
+        token = journal.encrypt(journal.derive_key(PASSWORD, salt), _entry_body())
+        for key in (journal.derive_key("wrong password", salt),          # wrong password
+                    journal.derive_key(PASSWORD, journal.new_salt()),     # another user's salt
+                    journal.derive_key(PASSWORD.upper(), salt)):
+            with self.subTest(key=key[:6]), self.assertRaises(journal.Locked):
+                journal.decrypt(key, token)
+        tampered = token[:-5] + (b"A" if token[-5:-4] != b"A" else b"B") + token[-4:]
+        with self.assertRaises(journal.Locked):
+            journal.decrypt(journal.derive_key(PASSWORD, salt), tampered)
+
+    def test_key_store_expires_and_checks_the_user(self):
+        store = journal.KeyStore()
+        with mock.patch("journal.time.monotonic", return_value=1000.0):
+            token = store.put(7, b"k" * 44, ttl_seconds=60)
+            self.assertEqual(store.get(token, 7), b"k" * 44)
+            self.assertIsNone(store.get(token, 8))   # another user's id: nothing
+            self.assertIsNone(store.get("made-up", 7))
+            self.assertIsNone(store.get(None, 7))
+        with mock.patch("journal.time.monotonic", return_value=1061.0):  # the session ended
+            self.assertIsNone(store.get(token, 7))
+            self.assertFalse(store.has_token(token))
+        self.assertNotIn("k" * 10, repr(store))
+
+    def test_validation_and_streak(self):
+        ok = journal.validate_entry(_entry_body())
+        self.assertEqual(ok["mood"], "sad")
+        for bad in ({"mood": "angry"}, {"prompts": "x"}, {"prompts": {"learned": 5}},
+                    {"prompts": {"hard": "x" * 301}}, {"text": 3},
+                    {"text": "word " * 1001}, {"text": "x" * 9000}, []):
+            with self.subTest(bad=str(bad)[:30]), self.assertRaises(journal.Invalid):
+                journal.validate_entry(bad)
+        self.assertEqual(journal.validate_entry({"text": "word " * 1000})["text"], "word " * 1000)
+        self.assertTrue(journal.is_empty(journal.validate_entry({"text": "  "})))
+        for bad in ("2026-02-30", "2026-1-01", "today", None, "2026-01-01T00:00"):
+            with self.subTest(date=bad), self.assertRaises(journal.Invalid):
+                journal.parse_date(bad)
+        day = _dt.date(2026, 3, 10)
+        dates = ["2026-03-07", "2026-03-08", "2026-03-09", "2026-03-10", "2026-03-05"]
+        self.assertEqual(journal.streak(dates, day), 4)
+        self.assertEqual(journal.streak(dates[:3], day), 3)   # today not written yet
+        self.assertEqual(journal.streak(dates[:2], day), 0)   # yesterday missed
+        self.assertEqual(journal.streak([], day), 0)
+
+
+class JournalApiTests(AccountTestCase):
+    def setUp(self):
+        super().setUp()
+        self.today = db.today()
+        self.yesterday = (_dt.date.today() - _dt.timedelta(days=1)).isoformat()
+
+    def write(self, body=None, date=None, client=None):
+        return (client or self.client).put(f"/api/journal/{date or self.today}",
+                                           json=body if body is not None else _entry_body())
+
+    def read(self, date=None, client=None):
+        return (client or self.client).get(f"/api/journal/{date or self.today}")
+
+    def jt(self, client=None):
+        with (client or self.client).session_transaction() as sess:
+            return sess.get("jt")
+
+    def test_guests_get_401(self):
+        for method, path in (("GET", "/api/journal"), ("GET", f"/api/journal/{self.today}"),
+                             ("PUT", f"/api/journal/{self.today}")):
+            with self.subTest(path=path):
+                self.assertEqual(self.client.open(path, method=method, json={}).status_code, 401)
+        self.assertEqual(self.client.put(f"/api/journal/{self.today}", data="x",
+                                         content_type="text/plain").status_code, 415)
+
+    def test_write_read_and_overview(self):
+        self.signup()
+        res = self.write()
+        self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
+        data = res.get_json()
+        self.assertEqual(data["entry"]["text"], DIARY)
+        self.assertEqual(data["dates"], [self.today])
+        self.assertEqual(data["streak"], 1)
+        self.assertEqual(self.write(date=self.yesterday).status_code, 200)
+        entry = self.read().get_json()["entry"]
+        self.assertEqual(entry, {"date": self.today, **_entry_body()})
+        over = self.client.get(f"/api/journal?today={self.today}").get_json()
+        self.assertEqual(over["dates"], [self.yesterday, self.today])
+        self.assertEqual(over["streak"], 2)
+        self.assertEqual(over["entry"]["text"], DIARY)
+        # one entry per day: saving again replaces it (the autosaved draft)
+        self.write(_entry_body(text="second draft"))
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM journal")[0][0], 2)
+        self.assertEqual(self.read().get_json()["entry"]["text"], "second draft")
+        # clearing everything removes the day (no dot in the calendar)
+        res = self.write({"mood": None, "text": " ", "prompts": {}})
+        self.assertIsNone(res.get_json()["entry"])
+        self.assertEqual(res.get_json()["dates"], [self.yesterday])
+        self.assertEqual(self.read().status_code, 404)
+
+    def test_bad_input(self):
+        self.signup()
+        far = (_dt.date.today() - _dt.timedelta(days=5)).isoformat()
+        future = (_dt.date.today() + _dt.timedelta(days=3)).isoformat()
+        for date, body, status in ((self.today, {"mood": "furious"}, 400),
+                                   (self.today, {"text": "w " * 1001}, 400),
+                                   (self.today, {"prompts": {"proud": "p" * 301}}, 400),
+                                   ("2026-13-01", _entry_body(), 400),
+                                   ("not-a-day", _entry_body(), 400),
+                                   (far, _entry_body(), 400), (future, _entry_body(), 400)):
+            with self.subTest(date=date, body=str(body)[:30]):
+                self.assertEqual(self.write(body, date=date).status_code, status)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM journal")[0][0], 0)
+        self.assertEqual(self.read(far).status_code, 404)
+
+    def test_raw_database_never_contains_the_entry_text(self):
+        self.signup()
+        self.write()
+        self.write(_entry_body(mood="great", text="Okapi day " * 50), date=self.yesterday)
+        rows = self.rows("SELECT date, data FROM journal ORDER BY date")
+        self.assertEqual([r[0] for r in rows], [self.yesterday, self.today])  # dates are plain
+        for _, data in rows:
+            self.assertIsInstance(data, bytes)
+        files = [p for p in pathlib.Path(self.instance_dir).rglob("*") if p.is_file()]
+        self.assertTrue(files)
+        key = journal.keys.get(self.jt(), self.uid())
+        for path in files:  # the database (and anything else on disk)
+            raw = path.read_bytes()
+            for secret in (DIARY, "Zebrafish", "Maya", LEARNED, "Quokka", "Narwhal", "Pangolin",
+                           "Okapi", '"mood"', '"sad"', '"great"', PASSWORD):
+                with self.subTest(file=path.name, text=secret):
+                    self.assertNotIn(secret.encode(), raw)
+                    self.assertNotIn(secret.encode("utf-16-le"), raw)
+            self.assertNotIn(key, raw)  # the key is never on disk
+            self.assertNotIn(base64.urlsafe_b64decode(key), raw)
+
+    def test_wrong_key_cannot_read_the_stored_entry(self):
+        self.signup()
+        self.write()
+        salt = bytes(self.rows("SELECT journal_salt FROM users")[0][0])
+        token = bytes(self.rows("SELECT data FROM journal")[0][0])
+        with self.assertRaises(journal.Locked):
+            journal.decrypt(journal.derive_key("not the password", salt), token)
+        self.assertEqual(journal.decrypt(journal.derive_key(PASSWORD, salt), token)["text"], DIARY)
+
+    def test_change_password_keeps_entries_readable(self):
+        self.signup()
+        self.write()
+        self.write(_entry_body(text="yesterday's page"), date=self.yesterday)
+        other = app.app.test_client()  # the same student logged in on another device
+        self.login(client=other)
+        self.assertEqual(self.read(client=other).status_code, 200)
+        before = self.rows("SELECT date, data FROM journal ORDER BY date")
+        salt_before = self.rows("SELECT journal_salt FROM users")[0][0]
+        new = "a brand new pass"
+        res = self.client.post("/api/account/password",
+                               json={"old_password": PASSWORD, "new_password": new})
+        self.assertEqual(res.get_json(), {"ok": True})
+        after = self.rows("SELECT date, data FROM journal ORDER BY date")
+        self.assertEqual([r[0] for r in after], [r[0] for r in before])
+        for (_, old), (_, now) in zip(before, after):
+            self.assertNotEqual(old, now)  # every entry was re-encrypted
+        self.assertNotEqual(self.rows("SELECT journal_salt FROM users")[0][0], salt_before)
+        # still readable in this login, and after logging in with the new password
+        self.assertEqual(self.read().get_json()["entry"]["text"], DIARY)
+        self.client.post("/api/logout", json={})
+        self.assertEqual(self.login(password=PASSWORD).status_code, 401)
+        self.assertEqual(self.login(password=new).status_code, 200)
+        self.assertEqual(self.read().get_json()["entry"]["text"], DIARY)
+        self.assertEqual(self.read(self.yesterday).get_json()["entry"]["text"], "yesterday's page")
+        # the old password's key can't open the new entries
+        with self.assertRaises(journal.Locked):
+            journal.decrypt(journal.derive_key(PASSWORD, bytes(salt_before)), after[0][1])
+        # the other device's old key was dropped: it has to log in again
+        res = self.read(client=other)
+        self.assertEqual(res.status_code, 401)
+        self.assertTrue(res.get_json()["locked"])
+
+    def test_change_password_after_a_restart_still_re_encrypts(self):
+        self.signup()
+        self.write()
+        journal.keys.clear()  # the server restarted; the cookie still says logged in
+        res = self.client.post("/api/account/password",
+                               json={"old_password": PASSWORD, "new_password": "after restart"})
+        self.assertEqual(res.status_code, 200)
+        self.client.post("/api/logout", json={})
+        self.login(password="after restart")
+        self.assertEqual(self.read().get_json()["entry"]["text"], DIARY)
+
+    def test_logout_removes_the_key_from_memory(self):
+        self.signup()
+        self.write()
+        token, uid = self.jt(), self.uid()
+        self.assertIsNotNone(journal.keys.get(token, uid))
+        stolen = app.app.test_client()  # a copy of the cookie, kept after logging out
+        stolen.set_cookie("tutor_session", self.client.get_cookie("tutor_session").value)
+        self.assertEqual(self.read(client=stolen).status_code, 200)
+        self.client.post("/api/logout", json={})
+        self.assertFalse(journal.keys.has_token(token))
+        self.assertIsNone(journal.keys.get(token, uid))
+        res = self.read(client=stolen)
+        self.assertEqual(res.status_code, 401)
+        self.assertNotIn(DIARY, res.get_data(as_text=True))
+        # logging in again makes a new token and a new key in memory
+        self.login()
+        self.assertNotEqual(self.jt(), token)
+        self.assertEqual(self.read().get_json()["entry"]["text"], DIARY)
+
+    def test_session_expiry_removes_the_key(self):
+        self.signup()
+        self.write()
+        later = journal.time.monotonic() + 12 * 3600 + 1
+        with mock.patch("journal.time.monotonic", return_value=later):
+            res = self.read()
+        self.assertEqual(res.status_code, 401)
+        self.assertTrue(res.get_json()["locked"])
+
+    def test_server_restart_means_logging_in_again(self):
+        self.signup()
+        self.write()
+        journal.keys.clear()  # a restart forgets every key
+        res = self.client.get(f"/api/journal?today={self.today}")
+        self.assertEqual(res.status_code, 401)
+        self.assertEqual(res.get_json()["error"], journal_api.LOCKED)
+        self.assertEqual(self.client.get("/api/me").get_json(), {"logged_in": False})
+        self.login()
+        self.assertEqual(self.read().get_json()["entry"]["text"], DIARY)
+
+    def test_another_user_gets_404(self):
+        self.signup()
+        self.write()
+        alice_token, alice_uid = self.jt(), self.uid()
+        bob = app.app.test_client()
+        self.signup("bob_2", client=bob)
+        res = self.read(client=bob)
+        self.assertEqual(res.status_code, 404)
+        self.assertNotIn(DIARY, res.get_data(as_text=True))
+        over = bob.get("/api/journal").get_json()
+        self.assertEqual((over["dates"], over["entry"], over["streak"]), ([], None, 0))
+        self.write(_entry_body(text="bob's own day"), client=bob)
+        self.assertEqual(self.read().get_json()["entry"]["text"], DIARY)  # alice's is unchanged
+        self.assertEqual(self.read(client=bob).get_json()["entry"]["text"], "bob's own day")
+        # alice's token never opens anything for another user id
+        self.assertIsNone(journal.keys.get(alice_token, self.uid(client=bob)))
+        self.assertIsNotNone(journal.keys.get(alice_token, alice_uid))
+
+    def test_export_includes_entries_only_for_the_owner(self):
+        self.signup()
+        self.write()
+        bob = app.app.test_client()
+        self.signup("bob_2", client=bob)
+        mine = self.client.get("/api/account/export").get_json()
+        self.assertEqual(mine["journal"], {"locked": False, "entries": [
+            {"date": self.today, **_entry_body()}]})
+        theirs = bob.get("/api/account/export")
+        self.assertEqual(theirs.get_json()["journal"], {"locked": False, "entries": []})
+        self.assertNotIn("Zebrafish", theirs.get_data(as_text=True))
+        # without the key in memory the words stay locked, even in the export
+        journal.keys.clear()
+        res = self.client.get("/api/account/export")
+        self.assertEqual(res.get_json()["journal"]["dates"], [self.today])
+        self.assertTrue(res.get_json()["journal"]["locked"])
+        self.assertNotIn("Zebrafish", res.get_data(as_text=True))
+
+    def test_delete_account_removes_the_entries(self):
+        bob = app.app.test_client()
+        self.signup("bob_2", client=bob)
+        self.write(client=bob)
+        self.signup()
+        self.write()
+        self.write(date=self.yesterday)
+        uid, token = self.uid(), self.jt()
+        res = self.client.open("/api/account", method="DELETE", json={"password": PASSWORD})
+        self.assertEqual(res.get_json(), {"deleted": True})
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM journal WHERE user_id = ?", (uid,))[0][0], 0)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM journal")[0][0], 1)  # bob's stays
+        self.assertFalse(journal.keys.has_token(token))
+        self.assertEqual(self.read(client=bob).status_code, 200)
+
+    def test_account_from_before_the_journal_gets_a_salt_at_login(self):
+        from werkzeug.security import generate_password_hash
+        uid = db.create_user("old_timer", generate_password_hash(PASSWORD), "junior")
+        self.assertIsNone(self.rows("SELECT journal_salt FROM users WHERE id = ?", (uid,))[0][0])
+        self.assertEqual(self.login("old_timer").status_code, 200)
+        salt = self.rows("SELECT journal_salt FROM users WHERE id = ?", (uid,))[0][0]
+        self.assertEqual(len(salt), 16)
+        self.assertEqual(self.write().status_code, 200)
+        self.client.post("/api/logout", json={})
+        self.login("old_timer")
+        self.assertEqual(self.read().get_json()["entry"]["text"], DIARY)
+        self.assertEqual(self.rows("SELECT journal_salt FROM users WHERE id = ?", (uid,))[0][0], salt)
+
+    def test_version_2_database_upgrades_to_the_journal(self):
+        path = config.database_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        conn = sqlite3.connect(path)
+        try:
+            for statement in db.MIGRATIONS[0] + db.MIGRATIONS[1]:
+                conn.execute(statement)
+            conn.execute("INSERT INTO users (username, password_hash, audience, created_on) "
+                         "VALUES ('old_one', 'x', 'junior', '2026-01-01')")
+            conn.execute("PRAGMA user_version = 2")
+            conn.commit()
+        finally:
+            conn.close()
+        db._migrated.clear()
+        self.assertEqual(db.schema_version(), 3)
+        self.assertEqual(self.rows("SELECT username, journal_salt FROM users"), [("old_one", None)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM journal"), [(0,)])
+
+    def test_journal_never_reaches_the_ai_or_the_logs(self):
+        records = []
+        handler = logging.Handler(logging.DEBUG)
+        handler.emit = records.append
+        root = logging.getLogger()
+        old_level = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        self.addCleanup(root.removeHandler, handler)
+        self.addCleanup(root.setLevel, old_level)
+        with mock.patch("tutor_ai.call_model", side_effect=AssertionError("journal sent to the AI")):
+            self.signup()
+            self.write()
+            self.read()
+            self.client.get("/api/journal")
+            self.client.post("/api/account/password",
+                             json={"old_password": PASSWORD, "new_password": "another one!"})
+            self.client.get("/api/account/export")
+        for record in records:
+            message = record.getMessage()
+            for secret in ("Zebrafish", "Quokka", "Narwhal", "Pangolin"):
+                self.assertNotIn(secret, message)
+        for module in ("journal.py", "journal_api.py"):
+            source = (ROOT / module).read_text(encoding="utf-8")
+            self.assertNotRegex(source, r"(?m)^\s*(import|from)\s+tutor_ai")
+            self.assertNotRegex(source, r"\blog(ging)?\.")  # nothing in them logs at all
+            self.assertNotIn("os.environ", source)
+
+    def test_state_changing_journal_requests_must_send_json(self):
+        self.signup()
+        res = self.client.put(f"/api/journal/{self.today}", data="text=hi",
+                              content_type="application/x-www-form-urlencoded")
+        self.assertEqual(res.status_code, 415)
+        res = self.client.put(f"/api/journal/{self.today}", json=_entry_body(),
+                              headers={"Origin": "https://evil.example"})
+        self.assertEqual(res.status_code, 403)
+
+
+class JournalFrontendTests(AccountTestCase):
+    LOCK = ("Your journal is locked with your password. If you forget your password, "
+            "your journal can't be recovered.")
+    CARE = "If something is worrying you, talk to a parent, teacher or someone you trust."
+
+    def section(self, page):
+        start = page.index("// ---------- Journal")
+        return page[start:page.index("// ---------- accounts", start)]
+
+    def test_journal_page_parts(self):
+        page = self.frontend()
+        self.assertRegex(page, r'<section id="journal"[^>]*hidden>')
+        for needle in ('data-view="journal"', 'id="mood-picker"', 'id="jp-learned"', 'id="jp-hard"',
+                       'id="jp-proud"', 'id="jp-text"', 'id="jp-words"', 'id="cal-days"',
+                       'id="journal-streak"', '"/api/journal/"', '"/api/journal?today="',
+                       "JOURNAL_AUTOSAVE_MS = 10000", "JOURNAL_MAX_WORDS = 1000",
+                       "What did I learn today?", "What was hard?", "One thing I'm proud of",
+                       "What new thing did I learn?", "What was tricky?", ".journal {",
+                       ".cal-day.has-entry::after", ".mood-face {"):
+            self.assertIn(needle, page)
+        self.assertEqual(len(re.findall(r'class="mood" data-mood="(\w+)"', page)), 5)
+        self.assertEqual(re.findall(r'data-mood="(\w+)"', page), list(journal.MOODS))
+
+    def test_lock_warning_at_sign_up_and_on_the_journal_page(self):
+        page = self.client.get("/").get_data(as_text=True).replace("&#39;", "'")
+        auth = page[page.index('id="auth"'):page.index('id="welcome"')]
+        self.assertIn(self.LOCK, auth)
+        self.assertIn('id="auth-journal-note"', auth)
+        jpage = page[page.index('<section id="journal"'):page.index("<!-- ---------- the tutor")]
+        self.assertIn(self.LOCK, jpage)
+        self.assertIn(self.CARE, jpage)
+        self.assertLess(jpage.index('id="journal-form"'), jpage.index(self.CARE))  # at the bottom
+        js = self.frontend()
+        self.assertIn('$("auth-journal-note").hidden = !signup;', js)
+
+    def test_journal_code_keeps_nothing_in_the_browser(self):
+        js = self.section(self.frontend())
+        for word in ("localStorage", "sessionStorage", "innerHTML", "indexedDB",
+                     "document.cookie", "/api/chat", "/api/session"):
+            self.assertNotIn(word, js)
+        self.assertIn("textContent", js)
+        # logging out empties the page and saves the draft before the key is gone
+        page = self.frontend().replace("\r\n", "\n")
+        leave = re.search(r"function leaveAccount\(note\) \{(.*?)\n  \}", page, re.S).group(1)
+        self.assertIn("clearJournal();", leave)
+        logout = re.search(r"function logOut\(\) \{(.*?)\n  \}", page, re.S).group(1)
+        self.assertLess(logout.index("saveJournal(false)"), logout.index('"/api/logout"'))

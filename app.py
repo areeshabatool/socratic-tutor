@@ -2,7 +2,8 @@
 
 Stage/step progression lives here and is fully deterministic; the model never decides it.
 Tutor sessions are kept server-side only. Flask's cookie session holds ONLY the logged-in
-student's user id (accounts.py); chats, problems and answers are never stored anywhere.
+student's user id and a random journal token (accounts.py); chats, problems and answers are
+never stored anywhere.
 Runs the same code offline on a laptop (python app.py, Ollama + local Whisper) and online
 (gunicorn behind Render's proxy, Groq): see config.py for the settings.
 """
@@ -23,6 +24,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 import accounts
 import config
+import journal_api
 import planner_api
 import quota
 import speech
@@ -104,6 +106,7 @@ app.config.update(
 app.debug = False
 app.register_blueprint(accounts.bp)
 app.register_blueprint(planner_api.bp)  # timetable, tasks and the plan (logged-in students)
+app.register_blueprint(journal_api.bp)  # the private, encrypted journal (logged-in students)
 
 _sessions = OrderedDict()
 _lock = threading.Lock()

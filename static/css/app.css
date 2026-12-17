@@ -991,7 +991,7 @@ input[type=date], input[type=time] {
   min-height: var(--control-h); padding: 0 var(--s1); border-radius: var(--radius-sm);
   border: 1px solid var(--border); background: var(--surface); color: var(--text);
 }
-.view-switch { max-width: 220px; }
+.view-switch { max-width: 330px; }
 .today { max-width: 1100px; margin: 0 auto; display: flex; flex-direction: column; gap: var(--s3); }
 .today-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
 .today-hello { flex: 1 1 260px; }
@@ -1053,3 +1053,66 @@ input[type=date], input[type=time] {
 input:disabled { opacity: .55; }
 .timer-task { display: flex; align-items: center; gap: var(--s1); margin: 0; font-weight: 600; color: var(--text); }
 .timer-task span { flex: 1 1 auto; overflow-wrap: anywhere; }
+
+/* ================================================================ journal (logged-in students) */
+.journal { max-width: 1100px; margin: 0 auto; display: flex; flex-direction: column; gap: var(--s3); }
+.journal .welcome-title { font-size: var(--fs-2xl); }
+.streak-chip {
+  display: inline-block; padding: var(--s-half) var(--s2); border-radius: var(--radius-pill);
+  background: var(--butter-soft); color: var(--on-butter-soft); font-weight: 700;
+}
+.streak-chip:empty { display: none; }
+.journal-lock {
+  margin: 0; padding: var(--s1) var(--s2); border-radius: var(--radius-sm);
+  background: var(--accent-soft); color: var(--text); font-size: var(--fs-sm); font-weight: 600;
+}
+.journal-grid { display: grid; gap: var(--s2); grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr); align-items: start; }
+.journal-page { display: flex; flex-direction: column; }
+.journal-page textarea { width: 100%; }
+.journal-viewing { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1); margin: var(--s1) 0 0; color: var(--muted); font-weight: 600; }
+.journal-viewing span { flex: 1 1 auto; }
+.mood-picker { display: flex; flex-wrap: wrap; gap: var(--s1); }
+.mood {
+  display: flex; flex-direction: column; align-items: center; gap: var(--s-half);
+  min-width: 64px; padding: var(--s1); border: 2px solid transparent; border-radius: var(--radius-sm);
+  background: transparent; color: var(--muted); font: inherit; font-size: var(--fs-sm); cursor: pointer;
+}
+.mood:hover:not(:disabled) { color: var(--text); }
+.mood[aria-pressed="true"] { border-color: var(--accent-ink); color: var(--text); font-weight: 700; }
+.mood:disabled { cursor: default; opacity: .55; }
+.mood:disabled[aria-pressed="true"] { opacity: 1; }
+.mood-face {
+  display: grid; place-items: center; width: 48px; height: 48px; border-radius: 50%;
+  font-size: 26px; line-height: 1;
+}
+.mood-great { background: var(--ok-bg); }
+.mood-good { background: var(--accent-soft); }
+.mood-okay { background: var(--butter-soft); }
+.mood-low { background: var(--warn-bg); }
+.mood-sad { background: var(--bad-bg); }
+.word-count { margin: var(--s-half) 0 0; color: var(--muted); font-size: var(--fs-sm); text-align: right; }
+.word-count.over { color: var(--bad); font-weight: 700; }
+.journal-saved { flex: 1 1 auto; color: var(--muted); font-size: var(--fs-sm); }
+.journal-cal { display: flex; flex-direction: column; gap: var(--s1); }
+.cal-head { display: flex; align-items: center; gap: var(--s1); }
+.cal-head .card-title { text-align: center; }
+.cal-weekdays, .cal-days { display: grid; grid-template-columns: repeat(7, 1fr); gap: var(--s-half); text-align: center; }
+.cal-weekdays span { color: var(--muted); font-size: var(--fs-xs); font-weight: 700; }
+.cal-day {
+  position: relative; display: grid; place-items: center; aspect-ratio: 1; min-height: 32px;
+  border: 1px solid transparent; border-radius: 10px; background: var(--surface); color: var(--text);
+  font: inherit; font-size: var(--fs-sm); font-variant-numeric: tabular-nums;
+}
+.cal-day.is-future { color: var(--muted); }
+.cal-day.is-today { border-color: var(--accent-ink); font-weight: 700; }
+.cal-day.is-selected { background: var(--accent-soft); color: var(--text); }
+.cal-day.has-entry { cursor: pointer; }
+.cal-day.has-entry::after {
+  content: ""; position: absolute; bottom: 3px; left: 50%; width: 6px; height: 6px;
+  margin-left: -3px; border-radius: 50%; background: var(--accent-ink);
+}
+.cal-day.has-entry:hover { background: var(--accent-soft); }
+.journal-care { margin: 0; text-align: center; color: var(--muted); font-size: var(--fs-sm); }
+@media (max-width: 800px) {
+  .journal-grid { grid-template-columns: minmax(0, 1fr); }
+}

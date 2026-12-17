@@ -8,6 +8,10 @@ What is stored, and nothing more:
   names, emails, ages or birthdays, and never a plain password.
 - activity: (user_id, date, kind, value): a kind from ACTIVITY_KINDS, a date and a whole
   number. NEVER chat text, problems, secret answers or study material.
+- journal (version 3): one row per user and day: the date in plain text and the entry
+  (mood, prompts, free writing) ENCRYPTED with a key from the student's password
+  (journal.py). users.journal_salt is the random salt for that key. This file never sees a
+  key or a word of the journal.
 
 The schema version is kept in PRAGMA user_version. To change the schema later, append a new
 entry to MIGRATIONS (never edit an old one): every database is brought up to date, one
@@ -79,10 +83,20 @@ MIGRATIONS = [
             break_minutes   INTEGER NOT NULL CHECK (break_minutes BETWEEN 0 AND 30)
         )""",
     ],
+    # version 3: the private journal (encrypted; older accounts get a salt at their next login)
+    [
+        "ALTER TABLE users ADD COLUMN journal_salt BLOB",
+        """CREATE TABLE journal (
+            user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            date    TEXT    NOT NULL CHECK (length(date) = 10),  -- plain: calendar and streak
+            data    BLOB    NOT NULL,  -- Fernet token: mood, prompts and free writing
+            PRIMARY KEY (user_id, date)
+        )""",
+    ],
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 # every table with a user_id column (all deleted with the account)
-USER_TABLES = ("activity", "timetable", "tasks", "planner_settings")
+USER_TABLES = ("activity", "timetable", "tasks", "planner_settings", "journal")
 
 _migrated = set()
 _migrate_lock = threading.Lock()
@@ -161,13 +175,14 @@ def schema_version() -> int:
 
 # ---------------------------------------------------------------- users
 
-def create_user(username, password_hash, audience):
+def create_user(username, password_hash, audience, journal_salt=None):
     """The new user's id, or None if the username is taken (case-insensitive)."""
     try:
         with transaction() as conn:
             cur = conn.execute(
-                "INSERT INTO users (username, password_hash, audience, created_on) "
-                "VALUES (?, ?, ?, ?)", (username, password_hash, audience, today()))
+                "INSERT INTO users (username, password_hash, audience, created_on, journal_salt) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (username, password_hash, audience, today(), journal_salt))
             return cur.lastrowid
     except sqlite3.IntegrityError:
         return None
@@ -183,9 +198,11 @@ def user_by_name(username):
         return conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
 
 
-def set_password_hash(user_id, password_hash):
+def set_journal_salt(user_id, salt):
+    """Give an account made before the journal its salt (only if it has none yet)."""
     with transaction() as conn:
-        conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (password_hash, user_id))
+        conn.execute("UPDATE users SET journal_salt = ? WHERE id = ? AND journal_salt IS NULL",
+                     (salt, user_id))
 
 
 def delete_user(user_id):
@@ -369,3 +386,55 @@ def save_planner_settings(user_id, s):
                      "break_minutes = excluded.break_minutes",
                      (user_id, json.dumps(s["windows"]), s["max_daily"], s["session_minutes"],
                       s["break_minutes"]))
+
+
+# ---------------------------------------------------------------- journal
+# Only encrypted tokens go in and out here; encrypting and decrypting is journal.py's job.
+
+def journal_dates(user_id):
+    with transaction() as conn:
+        rows = conn.execute("SELECT date FROM journal WHERE user_id = ? ORDER BY date",
+                            (user_id,)).fetchall()
+    return [r["date"] for r in rows]
+
+
+def journal_entry(user_id, date):
+    """The encrypted token for that day, or None."""
+    with transaction() as conn:
+        row = conn.execute("SELECT data FROM journal WHERE user_id = ? AND date = ?",
+                           (user_id, date)).fetchone()
+    return bytes(row["data"]) if row else None
+
+
+def journal_entries(user_id):
+    """[(date, encrypted token)] oldest first."""
+    with transaction() as conn:
+        rows = conn.execute("SELECT date, data FROM journal WHERE user_id = ? ORDER BY date",
+                            (user_id,)).fetchall()
+    return [(r["date"], bytes(r["data"])) for r in rows]
+
+
+def save_journal_entry(user_id, date, token):
+    with transaction() as conn:
+        conn.execute("INSERT INTO journal (user_id, date, data) VALUES (?, ?, ?) "
+                     "ON CONFLICT (user_id, date) DO UPDATE SET data = excluded.data",
+                     (user_id, date, token))
+
+
+def delete_journal_entry(user_id, date) -> bool:
+    with transaction() as conn:
+        return conn.execute("DELETE FROM journal WHERE user_id = ? AND date = ?",
+                            (user_id, date)).rowcount > 0
+
+
+def change_password(user_id, password_hash, journal_salt, reencrypt):
+    """New password hash and salt, and every journal entry re-encrypted, all in ONE
+    transaction: reencrypt(old token) -> new token. If it raises, nothing changes."""
+    with transaction() as conn:
+        rows = conn.execute("SELECT date, data FROM journal WHERE user_id = ?",
+                            (user_id,)).fetchall()
+        for row in rows:
+            conn.execute("UPDATE journal SET data = ? WHERE user_id = ? AND date = ?",
+                         (reencrypt(bytes(row["data"])), user_id, row["date"]))
+        conn.execute("UPDATE users SET password_hash = ?, journal_salt = ? WHERE id = ?",
+                     (password_hash, journal_salt, user_id))

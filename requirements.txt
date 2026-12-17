@@ -1,5 +1,7 @@
 flask
 requests
+# encrypts the private journal (Fernet) with a key made from the student's password
+cryptography
 # production web server for the online site (Render). Not needed on Windows or on
 # PythonAnywhere (which uses its own WSGI server): run the app locally with `python app.py`.
 gunicorn; platform_system != "Windows"

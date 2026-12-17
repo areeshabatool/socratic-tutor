@@ -63,6 +63,7 @@
       <div id="view-switch" class="segmented compact view-switch" role="group" aria-label="Screen" hidden>
         <button type="button" data-view="today" aria-pressed="true"><span aria-hidden="true">📅</span> Today</button>
         <button type="button" data-view="tutor" aria-pressed="false"><span aria-hidden="true">🦉</span> Tutor</button>
+        <button type="button" data-view="journal" aria-pressed="false"><span aria-hidden="true">📔</span> Journal</button>
       </div>
       <div id="audience-switch" class="segmented compact" role="group" aria-label="Who is learning (changing it starts a new session)" hidden>
         <button type="button" data-audience-choice="junior" aria-pressed="false">Junior</button>
@@ -89,7 +90,7 @@
             <h2 id="account-title" class="card-title">My account</h2>
             <button id="account-close" class="btn btn-ghost btn-icon" type="button" aria-label="Close account menu">✕</button>
           </div>
-          <p class="hint">Saved: your username, your password (scrambled), progress numbers and your planner (timetable and tasks). Never your chats, problems or answers.</p>
+          <p class="hint">Saved: your username, your password (scrambled), progress numbers, your planner (timetable and tasks) and your journal (locked with your password). Never your chats, problems or answers.</p>
           <div class="account-actions">
             <button id="pw-open" class="btn btn-secondary" type="button" aria-expanded="false" aria-controls="pw-form">Change password</button>
             <a id="export-link" class="btn btn-secondary" href="/api/account/export" download>Download my data</a>
@@ -101,6 +102,7 @@
             <input id="pw-old" type="password" autocomplete="current-password" maxlength="200">
             <label for="pw-new">New password (at least 8 characters)</label>
             <input id="pw-new" type="password" autocomplete="new-password" maxlength="200">
+            <p class="hint">Your journal is locked again with the new password.</p>
             <button class="btn btn-primary" type="submit">Save new password</button>
           </form>
           <form id="delete-form" class="account-form" novalidate hidden>
@@ -173,6 +175,7 @@
         <label for="auth-password">Password</label>
         <input id="auth-password" type="password" autocomplete="current-password" maxlength="200">
         <p id="auth-password-hint" class="hint" hidden>At least 8 characters.</p>
+        <p id="auth-journal-note" class="journal-lock" hidden><span aria-hidden="true">🔒</span> Your journal is locked with your password. If you forget your password, your journal can't be recovered.</p>
         <div id="auth-audience-wrap" hidden>
           <span class="field-label" id="auth-audience-label">Who's learning?</span>
           <div id="auth-audience" class="segmented compact" role="group" aria-labelledby="auth-audience-label">
@@ -341,6 +344,65 @@
         </div>
       </form>
     </details>
+  </section>
+
+  <!-- ---------- Journal: a private diary for logged-in students. The server encrypts every
+       entry with a key made from the student's password. Never sent to the AI and never kept
+       in browser storage; the page is emptied on log out. -->
+  <section id="journal" class="journal" aria-labelledby="journal-title" hidden>
+    <div class="today-head">
+      <div class="today-hello">
+        <h1 id="journal-title" class="welcome-title">My journal</h1>
+        <p id="journal-date" class="welcome-sub"></p>
+      </div>
+      <span id="journal-streak" class="streak-chip" role="status"></span>
+    </div>
+    <p class="journal-lock"><span aria-hidden="true">🔒</span> Your journal is locked with your password. If you forget your password, your journal can't be recovered.</p>
+    <p id="journal-msg" class="status-msg" role="status" hidden></p>
+
+    <div class="journal-grid">
+      <form id="journal-form" class="card journal-page" novalidate aria-labelledby="journal-page-title">
+        <h2 id="journal-page-title" class="card-title">Today's page</h2>
+        <p id="journal-viewing" class="journal-viewing" hidden>
+          <span id="journal-viewing-text"></span>
+          <button id="journal-back" class="btn btn-secondary" type="button">Back to today</button>
+        </p>
+        <span class="field-label" id="mood-label">How do I feel today?</span>
+        <div id="mood-picker" class="mood-picker" role="group" aria-labelledby="mood-label">
+          <button type="button" class="mood" data-mood="great" aria-pressed="false"><span class="mood-face mood-great" aria-hidden="true">😄</span><span class="mood-name">Great</span></button>
+          <button type="button" class="mood" data-mood="good" aria-pressed="false"><span class="mood-face mood-good" aria-hidden="true">🙂</span><span class="mood-name">Good</span></button>
+          <button type="button" class="mood" data-mood="okay" aria-pressed="false"><span class="mood-face mood-okay" aria-hidden="true">😐</span><span class="mood-name">Okay</span></button>
+          <button type="button" class="mood" data-mood="low" aria-pressed="false"><span class="mood-face mood-low" aria-hidden="true">😕</span><span class="mood-name">Low</span></button>
+          <button type="button" class="mood" data-mood="sad" aria-pressed="false"><span class="mood-face mood-sad" aria-hidden="true">😢</span><span class="mood-name">Sad</span></button>
+        </div>
+        <label for="jp-learned" id="jp-learned-label">What did I learn today?</label>
+        <textarea id="jp-learned" rows="2" maxlength="300"></textarea>
+        <label for="jp-hard" id="jp-hard-label">What was hard?</label>
+        <textarea id="jp-hard" rows="2" maxlength="300"></textarea>
+        <label for="jp-proud" id="jp-proud-label">One thing I'm proud of</label>
+        <textarea id="jp-proud" rows="2" maxlength="300"></textarea>
+        <label for="jp-text" id="jp-text-label">Free writing</label>
+        <textarea id="jp-text" rows="8" maxlength="8000"></textarea>
+        <p id="jp-words" class="word-count">0 / 1,000 words</p>
+        <div class="row end">
+          <span id="journal-saved" class="journal-saved" role="status"></span>
+          <button id="journal-save" class="btn btn-primary" type="submit">Save</button>
+        </div>
+      </form>
+
+      <section class="card journal-cal" aria-labelledby="cal-title">
+        <div class="cal-head">
+          <button id="cal-prev" class="btn btn-ghost btn-icon" type="button" aria-label="Previous month">◀</button>
+          <h2 id="cal-title" class="card-title"></h2>
+          <button id="cal-next" class="btn btn-ghost btn-icon" type="button" aria-label="Next month">▶</button>
+        </div>
+        <div class="cal-weekdays" aria-hidden="true"><span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span><span>Su</span></div>
+        <div id="cal-days" class="cal-days"></div>
+        <p class="hint">A dot means you wrote that day. Choose a dot to read that page.</p>
+      </section>
+    </div>
+
+    <p class="journal-care">If something is worrying you, talk to a parent, teacher or someone you trust.</p>
   </section>
 
   <!-- ---------- the tutor -->
