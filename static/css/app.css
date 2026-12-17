@@ -1189,6 +1189,7 @@ input[type=date], input[type=time] {
 .task-text { flex: 1 1 220px; display: flex; flex-direction: column; }
 .task-item.is-done .plan-title { text-decoration: line-through; color: var(--muted); }
 .week { display: grid; gap: var(--s1); grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
+.week > .plan-empty { grid-column: 1 / -1; }  /* "Still loading…" or a section error */
 .week-day { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--s1); background: var(--surface); }
 .week-day.is-today { border-color: var(--accent-ink); }
 .week-name { font-size: var(--fs-sm); font-weight: 700; margin-bottom: var(--s-half); }

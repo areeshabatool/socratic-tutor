@@ -205,18 +205,60 @@
 
   // ---------- helpers
   // Every request that changes something sends JSON (the server refuses anything else).
-  function api(method, path, body) {
+  // When fetch itself fails (no connection, server down) the promise rejects with an Error
+  // marked network: true; with options.timeout (ms) a slow answer is cancelled and the
+  // Error is marked timeout: true. Every other problem (a bug in our own code) has neither
+  // mark, so failText() never blames the connection for it.
+  function api(method, path, body, options) {
     var opts = { method: method, headers: {} };
     if (body === undefined && method !== "GET") body = {};
     if (body !== undefined) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
     }
+    var request = method + " " + String(path).split("?")[0];  // for error logs (no query)
+    var wait = options && options.timeout, timedOut = false, timeoutId = null;
+    if (wait && typeof AbortController === "function") {
+      var ctrl = new AbortController();
+      opts.signal = ctrl.signal;
+      timeoutId = setTimeout(function () { timedOut = true; ctrl.abort(); }, wait);
+    }
+    function failed(cause) {
+      clearTimeout(timeoutId);
+      var err = new Error(timedOut ? request + " took longer than " + wait / 1000 + " s"
+                                   : request + " could not reach the server");
+      err.network = !timedOut;
+      err.timeout = timedOut;
+      err.request = request;
+      err.cause = cause;
+      throw err;
+    }
     return fetch(path, opts).then(function (res) {
-      return res.json().catch(function () { return {}; }).then(function (data) {
-        return { ok: res.ok, status: res.status, data: data || {} };
+      return res.json().catch(function (cause) {
+        if (timedOut) failed(cause);  // cancelled while the body was still arriving
+        return {};
+      }).then(function (data) {
+        clearTimeout(timeoutId);
+        return { ok: res.ok, status: res.status, data: data || {}, request: request };
       });
-    });
+    }, failed);
+  }
+
+  // The text to show after a request's promise was rejected, and a console.error saying what
+  // really happened (which section, which request, which status). "Can't reach the tutor
+  // server" ONLY when fetch itself failed; anything else is our own bug, shown as fallback.
+  var MSG_SECTION = "Something went wrong loading this section.";
+  var MSG_ACTION = "Something went wrong. Please try again.";
+  var MSG_SLOW = "The tutor server is taking too long to answer. Please try again in a moment.";
+  function failText(where, err, fallback, res) {
+    var parts = ["[tutor] " + where + " failed"];
+    if (err && err.request) parts.push("request: " + err.request);
+    else if (res && res.request) parts.push("request: " + res.request);
+    if (res && res.status) parts.push("status: " + res.status);
+    console.error(parts.join(" | "), err);
+    if (err && err.timeout) return MSG_SLOW;
+    if (err && err.network) return MSG_NET;
+    return fallback || MSG_ACTION;
   }
 
   // Errors show as a toast at the top that hides itself after 6 seconds (or on a click).
@@ -268,7 +310,7 @@
       else if (d.provider === "groq") setStatus("ok", "Online tutor ready");
       else if (d.ollama === "up") setStatus("ok", (d.model || "Model") + " ready");
       else setStatus("bad", "Ollama offline");
-    }).catch(function () { setStatus("bad", "Ollama offline"); });
+    }).catch(function (err) { failText("checkHealth", err); setStatus("bad", "Ollama offline"); });
   }
 
   // ---------- chat rendering
@@ -655,8 +697,8 @@
       if (state.mode === "socratic") stopwatchProblemStarted(d.session_id);
       setComposerEnabled(true);
       $("message").focus();
-    }).catch(function () {
-      errEl.textContent = MSG_NET;
+    }).catch(function (err) {
+      errEl.textContent = failText("startSession", err);
       errEl.hidden = false;
     }).then(function () {
       $("start-btn").disabled = false;
@@ -851,6 +893,12 @@
       return res.json().catch(function () { return {}; }).then(function (data) {
         return { ok: res.ok, status: res.status, data: data || {} };
       });
+    }, function (cause) {
+      var err = new Error("POST /api/transcribe could not reach the server");
+      err.network = true;
+      err.request = "POST /api/transcribe";
+      err.cause = cause;
+      throw err;
     }).then(function (res) {
       if (sid !== state.sessionId) return;
       if (!res.ok) {
@@ -861,8 +909,8 @@
       var text = typeof res.data.text === "string" ? res.data.text.trim() : "";
       if (!text) { showBanner("I didn't catch any words. Please try again a little closer to the mic."); return; }
       putVoiceText(text);
-    }).catch(function () {
-      if (sid === state.sessionId) showBanner(MSG_NET);
+    }).catch(function (err) {
+      if (sid === state.sessionId) showBanner(failText("uploadRecording", err));
     }).then(function () {
       mic.busy = false;
       setMicStatus("");
@@ -956,10 +1004,10 @@
       var voiced = !preset && mic.used;
       if (!preset) mic.used = false;
       if (tts.on || voiced) speak(reply);
-    }).catch(function () {
+    }).catch(function (err) {
       thinking.remove();
       if (sid !== state.sessionId) return;
-      showBanner(MSG_NET);
+      showBanner(failText("sendMessage", err));
       if (!preset) input.value = text;
     }).then(function () {
       if (sid !== state.sessionId) return;
@@ -1494,10 +1542,10 @@
       $("lesson-homework").hidden = !d.homework;
       showLessonScene(0, true);
       $("lesson-play").focus();  // so Space and the arrow keys work straight away
-    }).catch(function () {
+    }).catch(function (err) {
       if (sid !== state.sessionId) return;
       setPose("idle");
-      showBanner(MSG_NET);
+      showBanner(failText("requestLesson", err));
       lesson.loading = false;
       if (before) showLessonScene(lesson.index, false);
       else renderTeacher();
@@ -1535,10 +1583,10 @@
       }
       data.scenes[index] = scene;
       showLessonScene(index, true);
-    }).catch(function () {
+    }).catch(function (err) {
       if (sid !== state.sessionId) return;
       setPose("idle");
-      showBanner(MSG_NET);
+      showBanner(failText("askFollowup", err));
     }).then(function () {
       if (sid === state.sessionId) lessonBusy(false);
     });
@@ -1758,8 +1806,8 @@
       $("story-panel").hidden = false;
       showScene(0);
       $("story-panel").scrollIntoView({ block: "nearest" });
-    }).catch(function () {
-      if (sid === state.sessionId) showBanner(MSG_NET);
+    }).catch(function (err) {
+      if (sid === state.sessionId) showBanner(failText("loadStory", err));
     }).then(function () {
       story.loading = false;
       btn.disabled = false;
@@ -1804,8 +1852,8 @@
       }
       msg.textContent = text;
       msg.hidden = false;
-    }).catch(function () {
-      msg.textContent = MSG_NET;
+    }).catch(function (err) {
+      msg.textContent = failText("reveal", err);
       msg.hidden = false;
     }).then(function () {
       $("reveal-btn").disabled = false;
@@ -1948,7 +1996,7 @@
       if (!res.ok || !account.user) return;
       timer.server = { sessions: res.data.focus_sessions || 0, minutes: res.data.focus_minutes || 0 };
       renderTimer();
-    }).catch(function () { return null; });
+    }).catch(function (err) { failText("loadServerStats", err); });
   }
 
   function recordFocus(minutes) {
@@ -1962,7 +2010,7 @@
       timer.server = { sessions: res.data.focus_sessions || 0, minutes: res.data.focus_minutes || 0 };
       renderTimer();
       if (res.data.task) loadPlanner();  // less time left on the task: plan again
-    }).catch(function () { return null; });
+    }).catch(function (err) { failText("recordFocus", err); });
   }
 
   function rollDay() {
@@ -2676,7 +2724,7 @@
       showQuote("welcome");
       if (!$("today-view").hidden) showQuote("today");
       if (timer.stage !== "focus") showQuote("break");
-    }).catch(function () { /* no quotes: their boxes stay hidden */ });
+    }).catch(function (err) { failText("loadQuotes", err); });  // no quotes: their boxes stay hidden
   }
 
   // ---------- opening animation
@@ -2734,10 +2782,9 @@
   var DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
   var BLOCK_TYPES = ["school", "tuition", "sports", "other"];
   var QUICK_ADD_MINUTES = 30;
-  var planner = { plan: null, tasks: [], blocks: [], settings: null, defaults: null,
+  var planner = { data: null, res: null, tasks: [], blocks: [], settings: null, defaults: null,
                   editing: null, studyDirty: false, token: 0 };
 
-  function pad2(n) { return (n < 10 ? "0" : "") + n; }
   function localDate(d) { return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()); }
   function localNow() { var d = new Date(); return localDate(d) + "T" + pad2(d.getHours()) + ":" + pad2(d.getMinutes()); }
   function niceDate(iso) {
@@ -2765,6 +2812,7 @@
 
   // A failed planner request: 401 means the login ran out; anything else is shown by the form.
   function plannerFailed(res, msgId, fallback) {
+    failText("Planner (" + msgId + ")", null, null, res);
     if (res.status === 401) { leaveAccount("Please log in again."); return; }
     plannerMsg(msgId, errorText(res, fallback), false);
   }
@@ -2804,34 +2852,87 @@
 
   function showTutor() { chooseAudience(state.audience); }
 
+  // The Today screen loads with ONE request, GET /api/today: on a server with a single worker
+  // (PythonAnywhere free plan) parallel requests only wait in line behind each other.
+  // Sections show "Still loading…" while it is on its way; after 30 s it is cancelled.
+  var TODAY_TIMEOUT_MS = 30000;
+  var MSG_LOADING = "Still loading…";
+
+  // Every Today section draws itself from the /api/today answer on its own: a problem in one
+  // shows "Something went wrong loading this section" there and never blanks the others.
+  var TODAY_SECTIONS = [
+    { id: "today-blocks", name: "Today's timetable", draw: drawTodayBlocks },
+    { id: "today-sessions", name: "Today's study plan", draw: drawTodaySessions },
+    { id: "due-soon", name: "Due soon", draw: drawDueSoon },
+    { id: "at-risk", name: "At risk", draw: drawAtRisk },
+    { id: "week-view", name: "This week", draw: drawPlannerWeek },
+    { id: "task-list", name: "My tasks", draw: renderTasks },
+    { id: "block-list", name: "Timetable", draw: renderBlocks }
+  ];
+
+  // A one-line note inside a section (a list gets an <li>, the week box a <p>).
+  function sectionNote(box, text, cls) {
+    clearChildren(box);
+    box.appendChild(make(box.tagName === "UL" || box.tagName === "OL" ? "li" : "p", "plan-empty " + cls, text));
+  }
+
+  function needList(value, what) {
+    if (!Array.isArray(value)) throw new Error("/api/today sent no " + what);
+    return value;
+  }
+
   function loadPlanner() {
     if (!account.user) return;
     var token = ++planner.token;
-    Promise.all([
-      api("GET", "/api/plan?now=" + encodeURIComponent(localNow())),
-      api("GET", "/api/tasks"),
-      api("GET", "/api/timetable")
-    ]).then(function (all) {
+    TODAY_SECTIONS.forEach(function (sec) {
+      var box = $(sec.id);
+      if (!box.firstChild) sectionNote(box, MSG_LOADING, "plan-loading");  // the first load only
+    });
+    api("GET", "/api/today?now=" + encodeURIComponent(localNow()), undefined,
+        { timeout: TODAY_TIMEOUT_MS }).then(function (res) {
       if (token !== planner.token || !account.user) return;  // a newer request is on its way
-      for (var i = 0; i < all.length; i++) {
-        if (!all[i].ok) { plannerFailed(all[i], "planner-msg", "Couldn't load your planner."); return; }
+      if (!res.ok) {
+        failText("Today screen", null, null, res);
+        if (res.status === 401) { leaveAccount("Please log in again."); return; }
+        dropLoadingNotes(MSG_SECTION);
+        plannerMsg("planner-msg", errorText(res, "Couldn't load your planner."), false);
+        return;
       }
-      plannerMsg("planner-msg", "");
-      planner.plan = all[0].data;
-      planner.tasks = all[1].data.tasks || [];
-      planner.blocks = all[2].data.blocks || [];
-      planner.settings = all[2].data.settings || null;
-      planner.defaults = all[2].data.defaults || null;
+      plannerMsg("planner-msg", "");  // an earlier error is gone once a load works
+      var d = res.data;
+      planner.data = d;
+      planner.res = res;
+      planner.tasks = d.tasks;
+      planner.blocks = d.timetable;
+      planner.settings = d.settings || null;
+      planner.defaults = d.defaults || null;
       renderPlanner();
-    }).catch(function () {
-      if (token === planner.token) plannerMsg("planner-msg", MSG_NET, false);
+    }).catch(function (err) {
+      if (token !== planner.token) return;
+      var text = failText("Today screen", err, MSG_SECTION);
+      if (err && (err.network || err.timeout)) {
+        dropLoadingNotes("");
+        plannerMsg("planner-msg", text, false);
+      } else {
+        dropLoadingNotes(MSG_SECTION);
+      }
+    });
+  }
+
+  // After a failed load: sections still saying "Still loading…" say text instead (or go empty).
+  function dropLoadingNotes(text) {
+    TODAY_SECTIONS.forEach(function (sec) {
+      var box = $(sec.id);
+      if (!box.querySelector(".plan-loading")) return;
+      if (text) sectionNote(box, text, "section-error");
+      else clearChildren(box);
     });
   }
 
   function clearPlanner() {
     planner.token += 1;  // ignore answers still on their way
-    planner.plan = null; planner.tasks = []; planner.blocks = []; planner.settings = null;
-    planner.defaults = null; planner.editing = null; planner.studyDirty = false;
+    planner.data = null; planner.res = null; planner.tasks = []; planner.blocks = [];
+    planner.settings = null; planner.defaults = null; planner.editing = null; planner.studyDirty = false;
     ["today-blocks", "today-sessions", "due-soon", "at-risk", "week-view", "task-list",
      "block-list", "schedule-rows", "schedule-problems"].forEach(function (id) { clearChildren($(id)); });
     ["planner-msg", "task-form-msg", "block-form-msg", "schedule-msg", "study-msg"].forEach(function (id) {
@@ -2847,24 +2948,41 @@
   }
 
   function renderPlanner() {
-    var plan = planner.plan;
-    if (!plan || !plan.week) return;
-    var today = plan.week[0];
+    var d = planner.data;
+    if (!d) return;
+    TODAY_SECTIONS.forEach(function (sec) {
+      var box = $(sec.id);
+      try {
+        clearChildren(box);
+        sec.draw(box, d);
+      } catch (err) {
+        sectionNote(box, failText("Today section \"" + sec.name + "\"", err, MSG_SECTION, planner.res),
+                    "section-error");
+      }
+    });
+    if (planner.studyDirty) return;
+    try {
+      fillStudyForm(planner.settings);
+    } catch (err) {
+      plannerMsg("study-msg", failText("Study times", err, MSG_SECTION, planner.res), false);
+    }
+  }
 
-    var blocks = $("today-blocks");
-    clearChildren(blocks);
-    today.blocks.forEach(function (b) {
+  function drawTodayBlocks(box, d) {
+    var today = needList(d.week, "week")[0];
+    needList(today.blocks, "timetable for today").forEach(function (b) {
       var li = make("li", "plan-item block-item");
       li.appendChild(make("span", "plan-time", b.start + "–" + b.end));
       li.appendChild(make("span", "plan-title", b.title));
       li.appendChild(make("span", "tag", b.type));
-      blocks.appendChild(li);
+      box.appendChild(li);
     });
-    if (!today.blocks.length) emptyItem(blocks, "Nothing on your timetable today.");
+    if (!today.blocks.length) emptyItem(box, "Nothing on your timetable today.");
+  }
 
-    var sessions = $("today-sessions");
-    clearChildren(sessions);
-    today.sessions.forEach(function (s) {
+  function drawTodaySessions(box, d) {
+    var today = needList(d.week, "week")[0];
+    needList(today.sessions, "study plan for today").forEach(function (s) {
       var li = make("li", "plan-item session-item");
       li.appendChild(make("span", "plan-time", s.start + "–" + s.end));
       li.appendChild(make("span", "plan-title", s.title + (s.subject ? " (" + s.subject + ")" : "")));
@@ -2873,23 +2991,24 @@
       btn.setAttribute("aria-label", "Start focus: " + s.title + ", " + s.minutes + " minutes");
       btn.addEventListener("click", function () { startTaskFocus(s); });
       li.appendChild(btn);
-      sessions.appendChild(li);
+      box.appendChild(li);
     });
-    if (!today.sessions.length) emptyItem(sessions, "No study planned for the rest of today.");
+    if (!today.sessions.length) emptyItem(box, "No study planned for the rest of today.");
+  }
 
-    var soon = $("due-soon");
-    clearChildren(soon);
-    plan.due_soon.forEach(function (t) {
+  function drawDueSoon(box, d) {
+    needList(d.due_soon, "due soon list").forEach(function (t) {
       var li = make("li", "plan-item");
       li.appendChild(make("span", "plan-title", t.title));
       li.appendChild(make("span", "plan-meta", dueText(t) + " · " + t.remaining + " min left"));
-      soon.appendChild(li);
+      box.appendChild(li);
     });
-    if (!plan.due_soon.length) emptyItem(soon, "Nothing due in the next 3 days.");
+    if (!d.due_soon.length) emptyItem(box, "Nothing due in the next 3 days.");
+  }
 
-    var risk = $("at-risk");
-    clearChildren(risk);
-    plan.overdue.concat(plan.at_risk).forEach(function (t) {
+  function drawAtRisk(box, d) {
+    var items = needList(d.overdue, "overdue list").concat(needList(d.at_risk, "at risk list"));
+    items.forEach(function (t) {
       var li = make("li", "plan-item");
       var overdue = t.status === "overdue";
       li.appendChild(make("span", "tag " + (overdue ? "tag-bad" : "tag-warn"), overdue ? "Overdue" : "At risk"));
@@ -2897,20 +3016,14 @@
       li.appendChild(make("span", "plan-meta", overdue
         ? dueText(t) + " · " + t.remaining + " min left"
         : dueText(t) + " · " + t.missing + " min don't fit"));
-      risk.appendChild(li);
+      box.appendChild(li);
     });
-    if (!plan.overdue.length && !plan.at_risk.length) emptyItem(risk, "Everything fits. Nice work!");
-
-    renderWeek(plan.week);
-    renderTasks();
-    renderBlocks();
-    if (!planner.studyDirty) fillStudyForm(planner.settings);
+    if (!items.length) emptyItem(box, "Everything fits. Nice work!");
   }
 
-  function renderWeek(week) {
-    var box = $("week-view");
-    clearChildren(box);
-    week.forEach(function (day, i) {
+  // "This week" on the Today screen (the Progress page's chart is renderProgressWeek).
+  function drawPlannerWeek(box, d) {
+    needList(d.week, "week").forEach(function (day, i) {
       var col = make("section", "week-day" + (i === 0 ? " is-today" : ""));
       col.setAttribute("aria-label", day.name + " " + niceDate(day.date));
       col.appendChild(make("h3", "week-name", i === 0 ? "Today" : niceDate(day.date)));
@@ -2932,6 +3045,7 @@
   function renderTasks() {
     var list = $("task-list");
     clearChildren(list);
+    needList(planner.tasks, "task list");
     var open = planner.tasks.filter(function (t) { return t.status !== "done"; });
     var done = planner.tasks.filter(function (t) { return t.status === "done"; });
     open.concat(done).forEach(function (t) {
@@ -2962,7 +3076,7 @@
   function renderBlocks() {
     var list = $("block-list");
     clearChildren(list);
-    planner.blocks.forEach(function (b) {
+    needList(planner.blocks, "timetable").forEach(function (b) {
       var li = make("li", "plan-item block-item");
       li.appendChild(make("span", "plan-time", DAY_NAMES[b.day].slice(0, 3) + " " + b.start + "–" + b.end));
       li.appendChild(make("span", "plan-title", b.title));
@@ -2974,7 +3088,7 @@
         api("DELETE", "/api/timetable/" + b.id).then(function (res) {
           if (!res.ok) { plannerFailed(res, "block-form-msg", "Couldn't delete that block."); return; }
           loadPlanner();
-        }).catch(function () { plannerMsg("block-form-msg", MSG_NET, false); });
+        }).catch(function (err) { plannerMsg("block-form-msg", failText("renderBlocks", err), false); });
       });
       li.appendChild(del);
       list.appendChild(li);
@@ -3007,8 +3121,8 @@
       $("qa-title").value = "";
       plannerMsg("planner-msg", "Added. Edit it under My tasks to set the minutes and priority.", true);
       loadPlanner();
-    }).catch(function () {
-      plannerMsg("planner-msg", MSG_NET, false);
+    }).catch(function (err) {
+      plannerMsg("planner-msg", failText("addQuickTask", err), false);
     }).then(function () { $("qa-add").disabled = false; });
   }
 
@@ -3037,7 +3151,7 @@
       if (!res.ok) { plannerFailed(res, msgId, "Couldn't save the task."); return false; }
       loadPlanner();
       return true;
-    }).catch(function () { plannerMsg(msgId, MSG_NET, false); return false; });
+    }).catch(function (err) { plannerMsg(msgId, failText("saveTask", err), false); return false; });
   }
 
   function submitTaskForm(evt) {
@@ -3063,7 +3177,7 @@
       if (!res.ok) { plannerFailed(res, "task-form-msg", "Couldn't delete the task."); return; }
       closeTaskForm();
       loadPlanner();
-    }).catch(function () { plannerMsg("task-form-msg", MSG_NET, false); });
+    }).catch(function (err) { plannerMsg("task-form-msg", failText("deleteTask", err), false); });
   }
 
   // ---- timetable
@@ -3108,7 +3222,7 @@
       plannerMsg("block-form-msg", "");
       $("bf-title").value = "";
       loadPlanner();
-    }).catch(function () { plannerMsg("block-form-msg", MSG_NET, false); });
+    }).catch(function (err) { plannerMsg("block-form-msg", failText("addBlock", err), false); });
   }
 
   // "Type your schedule in words": the AI only makes a PREVIEW. The student checks and edits
@@ -3122,8 +3236,8 @@
       if (!res.ok) { plannerFailed(res, "schedule-msg", "Couldn't read that schedule."); return; }
       plannerMsg("schedule-msg", "");
       showPreview(res.data.blocks || [], res.data.problems || []);
-    }).catch(function () {
-      plannerMsg("schedule-msg", MSG_NET, false);
+    }).catch(function (err) {
+      plannerMsg("schedule-msg", failText("readSchedule", err), false);
     }).then(function () { $("schedule-read").disabled = false; });
   }
 
@@ -3194,8 +3308,8 @@
       $("schedule-text").value = "";
       plannerMsg("schedule-msg", "Saved " + blocks.length + " block" + (blocks.length === 1 ? "" : "s") + ".", true);
       loadPlanner();
-    }).catch(function () {
-      plannerMsg("schedule-msg", MSG_NET, false);
+    }).catch(function (err) {
+      plannerMsg("schedule-msg", failText("saveSchedule", err), false);
     }).then(function () { $("schedule-save").disabled = false; });
   }
 
@@ -3254,7 +3368,7 @@
       planner.studyDirty = false;
       plannerMsg("study-msg", "Saved. Your plan is updated.", true);
       loadPlanner();
-    }).catch(function () { plannerMsg("study-msg", MSG_NET, false); });
+    }).catch(function (err) { plannerMsg("study-msg", failText("saveStudy", err), false); });
   }
 
   function initPlanner() {
@@ -3411,11 +3525,11 @@
       if (!jr.dirty) $("journal-saved").textContent = savedAt();
       renderStreak();
       renderCalendar();
-    }).catch(function () {
+    }).catch(function (err) {
       if (token !== jr.token) return;
       jr.dirty = true;
       $("journal-saved").textContent = "";
-      journalMsg(MSG_NET, false);
+      journalMsg(failText("saveJournal", err), false);
     }).then(function () { jr.saving = null; });
     return jr.saving;
   }
@@ -3481,7 +3595,7 @@
         fillJournal(res.data.entry);
         renderCalendar();
       });
-    }).catch(function () { journalMsg(MSG_NET, false); });
+    }).catch(function (err) { journalMsg(failText("openDay", err), false); });
   }
 
   function loadJournal() {
@@ -3502,8 +3616,8 @@
       $("journal-date").textContent = niceDate(jr.today);
       renderStreak();
       renderCalendar();
-    }).catch(function () {
-      if (token === jr.token) journalMsg(MSG_NET, false);
+    }).catch(function (err) {
+      if (token === jr.token) journalMsg(failText("loadJournal", err), false);
     });
   }
 
@@ -3690,7 +3804,7 @@
   }
 
   // ---- this week: 7-day bar chart of focus minutes
-  function renderWeek(d) {
+  function renderProgressWeek(d) {
     var W = 640, H = 230, top = 24, bottom = 36, left = 12, right = 12;
     var chartH = H - top - bottom, slot = (W - left - right) / 7, barW = Math.min(56, slot * 0.6);
     var max = Math.max(d.goal || 0, 1);
@@ -3806,9 +3920,9 @@
       $("progress-sub").textContent = junior ? "Look how much you've learned! ⭐" : "Every bit of study counts.";
       renderStreaks(results[0].data);
       renderDay(results[0].data);
-      renderWeek(results[1].data);
+      renderProgressWeek(results[1].data);
       renderYear(results[2].data);
-    }).catch(function () { if (token === pg.token) progressMsg(MSG_NET, false); });
+    }).catch(function (err) { if (token === pg.token) progressMsg(failText("loadProgress", err), false); });
   }
 
   function showProgress() {
@@ -3859,7 +3973,7 @@
       pg.defaultGoal = res.data.default;
       $("goal-input").value = String(res.data.goal);
       $("goal-section").hidden = false;
-    }).catch(function () { return null; });
+    }).catch(function (err) { failText("loadGoal", err); });
   }
 
   function saveGoal() {
@@ -3877,7 +3991,7 @@
       pg.goal = res.data.goal;
       goalMsg("Saved: " + mins(res.data.goal) + " a day.", true);
       if (progressOpen()) loadProgress();
-    }).catch(function () { goalMsg(MSG_NET, false); });
+    }).catch(function (err) { goalMsg(failText("saveGoal", err), false); });
   }
 
   function loadDemo() {
@@ -3893,7 +4007,7 @@
       clearPlanner();
       enterAsUser(res.data);
       showProgress();
-    }).catch(function () { showBanner(MSG_NET); });
+    }).catch(function (err) { showBanner(failText("loadDemo", err)); });
   }
 
   function initProgress() {
@@ -3982,8 +4096,8 @@
       $("auth-password").value = "";
       $("auth-note").hidden = true;
       enterAsUser(res.data);
-    }).catch(function () {
-      authError(MSG_NET);
+    }).catch(function (err) {
+      authError(failText("submitAuth", err));
     }).then(function () {
       $("auth-submit").disabled = false;
     });
@@ -4069,7 +4183,7 @@
       if (!res.ok) { accountFailed(res, "Couldn't change the password."); return; }
       showAccountForm(null);
       accountMsg("Password changed.", true);
-    }).catch(function () { accountMsg(MSG_NET, false); });
+    }).catch(function (err) { accountMsg(failText("changePassword", err), false); });
   }
 
   function deleteAccount(evt) {
@@ -4080,7 +4194,7 @@
     api("DELETE", "/api/account", { password: password }).then(function (res) {
       if (!res.ok) { accountFailed(res, "Couldn't delete the account."); return; }
       leaveAccount("Your account and all its data were deleted.");
-    }).catch(function () { accountMsg(MSG_NET, false); });
+    }).catch(function (err) { accountMsg(failText("deleteAccount", err), false); });
   }
 
   function logOut() {
@@ -4090,7 +4204,7 @@
     }).then(function (res) {
       if (!res.ok) { accountMsg(errorText(res, "Couldn't log out."), false); return; }
       leaveAccount("You're logged out.");
-    }).catch(function () { accountMsg(MSG_NET, false); });
+    }).catch(function (err) { accountMsg(failText("logOut", err), false); });
   }
 
   function initAccount() {
@@ -4114,7 +4228,7 @@
     api("GET", "/api/me").then(function (res) {
       if (res.ok && res.data.logged_in) enterAsUser(res.data);
       else showAuth();
-    }).catch(function () { showAuth(); });
+    }).catch(function (err) { failText("checkLogin", err); showAuth(); });
   }
 
   // ---------- wiring
@@ -4165,8 +4279,8 @@
     renderInstall();
     if ("serviceWorker" in navigator) {
       window.addEventListener("load", function () {
-        navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function () {
-          return null;  // no offline page then; the app works the same
+        navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function (err) {
+          console.error("[tutor] service worker registration failed", err);  // no offline page then; the app works the same
         });
       });
     }

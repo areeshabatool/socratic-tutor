@@ -4232,7 +4232,7 @@ class TodayScreenTests(TutorTestCase):
         for needle in ('id="today-view"', 'id="quick-add"', 'id="qa-title"', 'id="qa-date"',
                        'id="today-blocks"', 'id="today-sessions"', 'id="due-soon"',
                        'id="at-risk"', 'id="week-view"', 'id="today-quote"',
-                       'id="schedule-preview"', '"Start focus"', '"/api/plan?now="',
+                       'id="schedule-preview"', '"Start focus"', '"/api/today?now="',
                        '"/api/tasks"', '"/api/timetable/parse"',
                        '"/api/timetable/confirm", { confirmed: true',
                        "showToday();  // logged in: the Today screen comes first",
@@ -4255,6 +4255,262 @@ class TodayScreenTests(TutorTestCase):
         read = re.search(r"function readSchedule\(\) \{(.*?)\n  \}", js, re.S).group(1)
         self.assertNotIn("/api/timetable/confirm", read)
         self.assertIn('$("schedule-save").addEventListener("click", saveSchedule);', js)
+
+
+class TodayApiTests(PlannerApiTestCase):
+    """GET /api/today: everything the Today screen needs in ONE response (the website runs
+    on a single worker, where parallel requests only queue)."""
+
+    KEYS = {"now", "timetable", "settings", "defaults", "plan", "due_soon", "at_risk",
+            "overdue", "week", "tasks", "problems"}
+
+    def today_data(self, now=None, client=None):
+        now = now or f"{self.today.isoformat()}T00:00"
+        res = (client or self.client).get(f"/api/today?now={now}")
+        self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
+        data = res.get_json()
+        self.assertEqual(set(data), self.KEYS)
+        return data
+
+    def assert_shape(self, d):
+        self.assertIsInstance(d["timetable"], list)
+        self.assertIsInstance(d["tasks"], list)
+        for key in ("due_soon", "at_risk", "overdue"):
+            self.assertIsInstance(d[key], list, key)
+        self.assertEqual(set(d["plan"]), {"sessions", "tasks"})
+        self.assertEqual(set(d["settings"]), {"windows", "max_daily", "session_minutes",
+                                              "break_minutes"})
+        self.assertEqual(set(d["defaults"]), set(d["settings"]))
+        self.assertEqual(len(d["week"]), 7)
+        for i, day in enumerate(d["week"]):
+            self.assertEqual(set(day), {"date", "day", "name", "blocks", "sessions"})
+            self.assertEqual(day["date"], self.day(i))
+        self.assertEqual(d["problems"], [])
+
+    def test_guests_get_401(self):
+        self.assertEqual(self.client.get("/api/today").status_code, 401)
+        self.assertFalse(pathlib.Path(config.database_path()).exists())
+
+    def test_bad_now_is_400(self):
+        self.signup()
+        for bad in ("yesterday", "2026-02-30T10:00", "2026-01-01T25:00"):
+            with self.subTest(now=bad):
+                self.assertEqual(self.client.get(f"/api/today?now={bad}").status_code, 400)
+
+    def test_without_now_uses_the_server_clock(self):
+        self.signup()
+        self.assertEqual(self.client.get("/api/today").status_code, 200)
+
+    def test_no_tasks_and_no_timetable(self):
+        self.signup(audience="junior")
+        d = self.today_data()
+        self.assert_shape(d)
+        self.assertEqual(d["timetable"], [])
+        self.assertEqual(d["tasks"], [])
+        self.assertEqual(d["plan"], {"sessions": [], "tasks": []})
+        self.assertEqual((d["due_soon"], d["at_risk"], d["overdue"]), ([], [], []))
+        self.assertTrue(all(day["blocks"] == [] and day["sessions"] == [] for day in d["week"]))
+        self.assertEqual(d["settings"], planner.default_settings("junior"))
+        self.assertEqual(d["defaults"], planner.default_settings("junior"))
+
+    def test_one_task(self):
+        self.signup()
+        task = self.add_task(title="Essay", due_date=self.day(1), due_time="18:00",
+                             estimated_minutes=60)
+        d = self.today_data()
+        self.assert_shape(d)
+        self.assertEqual(d["tasks"], [task])
+        self.assertEqual([t["id"] for t in d["plan"]["tasks"]], [task["id"]])
+        self.assertEqual([t["id"] for t in d["due_soon"]], [task["id"]])
+        self.assertEqual(d["due_soon"][0]["deadline"], f"{self.day(1)}T18:00")
+        planned = sum(s["minutes"] for s in d["plan"]["sessions"])
+        self.assertEqual(planned, 60)
+        week_sessions = [s for day in d["week"] for s in day["sessions"]]
+        self.assertEqual(week_sessions, d["plan"]["sessions"])
+        self.assertTrue(all(s["task_id"] == task["id"] for s in week_sessions))
+
+    def test_tasks_without_a_deadline_time(self):
+        self.signup()
+        a = self.add_task(title="Reading", due_date=self.day(2), estimated_minutes=30)
+        b = self.add_task(title="Project", due_date=self.day(5), estimated_minutes=45)
+        self.assertIsNone(a["due_time"])
+        d = self.today_data()
+        self.assert_shape(d)
+        self.assertEqual({t["id"] for t in d["tasks"]}, {a["id"], b["id"]})
+        entries = {t["id"]: t for t in d["plan"]["tasks"]}
+        self.assertIsNone(entries[a["id"]]["due_time"])
+        self.assertEqual(entries[a["id"]]["deadline"], f"{self.day(3)}T00:00")  # end of the day
+        self.assertEqual([t["id"] for t in d["due_soon"]], [a["id"]])
+        self.assertEqual(entries[b["id"]]["status"], "on_track")
+
+    def test_timetable_blocks(self):
+        self.signup()
+        weekday = self.today.weekday()
+        mine = self.add_block(day=weekday, start="08:00", end="14:00", title="School")
+        other = self.add_block(day=(weekday + 1) % 7, start="16:00", end="18:00",
+                               title="Tuition", type="tuition")
+        d = self.today_data()
+        self.assert_shape(d)
+        self.assertEqual(d["timetable"], self.client.get("/api/timetable").get_json()["blocks"])
+        self.assertEqual(d["week"][0]["blocks"], [mine])
+        self.assertEqual(d["week"][1]["blocks"], [other])
+        # the week shows each block on its weekday again a week later
+        self.assertEqual(sum(len(day["blocks"]) for day in d["week"]), 2)
+
+    def test_at_risk_and_overdue(self):
+        self.signup()
+        late = self.add_task(title="Late", due_date=self.day(-1), estimated_minutes=30)
+        big = self.add_task(title="Huge", due_date=self.day(0), due_time="23:00",
+                            estimated_minutes=600)
+        d = self.today_data()
+        self.assertEqual([t["id"] for t in d["overdue"]], [late["id"]])
+        self.assertEqual([t["id"] for t in d["at_risk"]], [big["id"]])
+        self.assertGreater(d["at_risk"][0]["missing"], 0)
+
+    def test_matches_the_single_routes(self):
+        self.signup()
+        self.add_block(day=self.today.weekday(), start="16:00", end="17:00", title="Swim",
+                       type="sports")
+        self.add_task(title="Essay", due_date=self.day(1), estimated_minutes=90)
+        self.add_task(title="Done one", due_date=self.day(2), status="done")
+        now = f"{self.today.isoformat()}T15:02"
+        d, plan = self.today_data(now), self.plan(now)
+        for key in ("due_soon", "at_risk", "overdue", "week", "now"):
+            self.assertEqual(d[key], plan[key], key)
+        self.assertEqual(d["plan"], {"sessions": plan["sessions"], "tasks": plan["tasks"]})
+        self.assertEqual(d["tasks"], self.client.get("/api/tasks").get_json()["tasks"])
+        timetable = self.client.get("/api/timetable").get_json()
+        self.assertEqual(d["settings"], timetable["settings"])
+        self.assertEqual(d["defaults"], timetable["defaults"])
+
+    def test_a_broken_plan_still_sends_the_other_parts(self):
+        self.signup()
+        task = self.add_task(title="Zanzibar essay")
+        block = self.add_block()
+        with mock.patch("planner.plan_schedule", side_effect=ValueError("Zanzibar essay")), \
+                self.assertLogs("planner_api", "ERROR") as logs:
+            d = self.today_data()
+        self.assertEqual(d["problems"], ["plan"])
+        for key in ("plan", "due_soon", "at_risk", "overdue", "week"):
+            self.assertIsNone(d[key], key)
+        self.assertEqual(d["tasks"], [task])
+        self.assertEqual(d["timetable"], [block])
+        self.assertIsNotNone(d["settings"])
+        self.assertNotIn("Zanzibar", "\n".join(logs.output))  # titles are never logged
+
+    def test_user_isolation(self):
+        self.signup("alice_1")
+        self.add_task(title="Alice's essay", due_date=self.day(1))
+        self.add_block(day=self.today.weekday(), title="Alice's school")
+        bob = app.app.test_client()
+        self.assertEqual(self.signup("bob_2", client=bob).status_code, 201)
+        alice_id = self.uid()
+        for query in ("", f"&user_id={alice_id}", f"&uid={alice_id}", "&username=alice_1"):
+            with self.subTest(query=query):
+                res = bob.get(f"/api/today?now={self.today.isoformat()}T00:00{query}")
+                self.assertEqual(res.status_code, 200)
+                d = res.get_json()
+                self.assertNotIn("Alice", res.get_data(as_text=True))
+                self.assertEqual((d["tasks"], d["timetable"], d["due_soon"]), ([], [], []))
+                self.assertEqual(d["plan"], {"sessions": [], "tasks": []})
+        mine = self.today_data()
+        self.assertEqual(len(mine["tasks"]), 1)
+        self.assertEqual(len(mine["timetable"]), 1)
+
+    def test_only_reads(self):
+        self.signup()
+        self.add_task()
+        before = (self.count("tasks"), self.count("timetable"), self.count("planner_settings"))
+        self.today_data()
+        self.assertEqual(before, (self.count("tasks"), self.count("timetable"),
+                                  self.count("planner_settings")))
+
+
+class TodayLoadingFrontendTests(TutorTestCase):
+    """The Today screen bug: the Progress page's renderWeek() silently replaced the planner's
+    renderWeek(), the Today render threw, and the catch showed "Can't reach the tutor server"
+    with nothing in the console."""
+
+    def js(self):
+        return (pathlib.Path(app.app.root_path) / "static" / "js" / "app.js").read_text(
+            encoding="utf-8").replace("\r\n", "\n")
+
+    def today_js(self):
+        js = self.js()
+        start = js.index("// ---------- Today screen")
+        return js[start:js.index("// ---------- accounts", start)]
+
+    def test_no_function_is_declared_twice_in_the_same_scope(self):
+        # The app is one IIFE: its own functions are indented by two spaces. A second
+        # declaration with the same name silently replaces the first one everywhere.
+        names = re.findall(r"^  function (\w+)\(", self.js(), re.M)
+        dupes = sorted({n for n in names if names.count(n) > 1})
+        self.assertEqual(dupes, [])
+        self.assertIn("function drawPlannerWeek(", self.js())
+        self.assertIn("function renderProgressWeek(", self.js())
+
+    def test_today_loads_with_one_request_and_a_30_second_timeout(self):
+        js = self.today_js()
+        load = re.search(r"function loadPlanner\(\) \{(.*?)\n  \}", js, re.S).group(1)
+        self.assertIn('"/api/today?now="', load)
+        self.assertIn("{ timeout: TODAY_TIMEOUT_MS }", load)
+        self.assertIn("var TODAY_TIMEOUT_MS = 30000;", js)
+        self.assertNotIn("Promise.all", load)
+        for old in ('"/api/plan', 'api("GET", "/api/tasks"', 'api("GET", "/api/timetable"'):
+            self.assertNotIn(old, js)
+        self.assertIn('var MSG_LOADING = "Still loading…";', js)
+        self.assertIn('sectionNote(box, MSG_LOADING, "plan-loading")', load)
+        # a later success clears an earlier error
+        self.assertIn('plannerMsg("planner-msg", "");', load)
+
+    def test_each_section_renders_on_its_own(self):
+        js = self.today_js()
+        for sid in ("today-blocks", "today-sessions", "due-soon", "at-risk", "week-view",
+                    "task-list", "block-list"):
+            self.assertIn('{ id: "%s"' % sid, js)
+        render = re.search(r"function renderPlanner\(\) \{(.*?)\n  \}", js, re.S).group(1)
+        self.assertIn("TODAY_SECTIONS.forEach", render)
+        self.assertIn("try {", render)
+        self.assertIn("catch (err)", render)
+        self.assertIn("MSG_SECTION", render)
+
+    def test_server_unreachable_only_when_fetch_fails(self):
+        js = self.js()
+        self.assertEqual(js.count("MSG_NET"), 2)  # the text, and failText's network case
+        self.assertIn("if (err && err.network) return MSG_NET;", js)
+        self.assertIn('var MSG_SECTION = "Something went wrong loading this section.";', js)
+        api_fn = re.search(r"function api\(method, path, body, options\) \{(.*?)\n  \}", js, re.S).group(1)
+        self.assertIn("err.network = !timedOut;", api_fn)
+        self.assertIn("}, failed);", api_fn)  # only fetch's own rejection is a network error
+        fail = re.search(r"function failText\(where, err, fallback, res\) \{(.*?)\n  \}", js, re.S).group(1)
+        self.assertIn("console.error(", fail)
+
+    def test_every_catch_logs_the_real_error(self):
+        js = self.js()
+        allowed = ("mic.audioCtx.close().catch(function () {})",
+                   "prompt.userChoice.catch(function () { return null; })")
+        for m in re.finditer(r"\.catch\(function \(([^)]*)\) \{([^\n]*)", js):
+            line = js[js.rfind("\n", 0, m.start()) + 1:js.find("\n", m.start())]
+            if any(a in line for a in allowed) or "res.json().catch" in line:
+                continue
+            body = js[m.end():m.end() + 400]
+            with self.subTest(line=line.strip()):
+                self.assertTrue(m.group(1), "catch without the error")
+                self.assertTrue("failText(" in m.group(2) + body[:250]
+                                or "console.error(" in m.group(2) + body[:250]
+                                or "micErrorText(" in body[:250])
+
+    def test_no_hard_coded_local_server(self):
+        for path in ("static/js/app.js", "static/sw.js", "templates/index.html"):
+            text = (pathlib.Path(app.app.root_path) / path).read_text(encoding="utf-8")
+            for host in ("localhost", "127.0.0.1"):
+                self.assertNotIn(host, text, path)
+
+    def test_service_worker_leaves_api_requests_alone(self):
+        sw = (pathlib.Path(app.app.root_path) / "static" / "sw.js").read_text(encoding="utf-8")
+        self.assertNotIn('var CACHE_VERSION = "v6";', sw)
+        self.assertLess(sw.index('if (url.pathname.indexOf("/api/") === 0) return;'),
+                        sw.index("event.respondWith"))
 
 
 # ---------------------------------------------------------------- private journal (encrypted)

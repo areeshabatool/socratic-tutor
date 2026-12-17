@@ -9,8 +9,11 @@ plan made by planner.plan_schedule() (code, never the AI).
 - "Type your schedule in words" (POST /api/timetable/parse) only returns a preview; blocks
   are saved only by POST /api/timetable/confirm with "confirmed": true.
 - Titles, subjects and notes are never logged and never sent to the AI.
+- GET /api/today gives the Today screen everything in ONE response: on a server with one
+  worker (PythonAnywhere free plan) several parallel requests would only queue.
 """
 import datetime
+import logging
 
 from flask import Blueprint, jsonify, request
 
@@ -21,6 +24,7 @@ import quota
 import tutor_ai
 
 bp = Blueprint("planner", __name__)
+log = logging.getLogger(__name__)
 
 TOO_MANY_TASKS = f"You can keep at most {planner.MAX_TASKS} tasks. Delete some finished ones first."
 TOO_MANY_BLOCKS = f"Your timetable can hold at most {planner.MAX_BLOCKS} blocks."
@@ -223,12 +227,54 @@ def plan():
     user, err = _user()
     if err:
         return err
-    raw = request.args.get("now")
     try:
-        now = planner.parse_now(raw) if raw else datetime.datetime.now()
+        now = _now_arg()
     except planner.Invalid as exc:
         return _invalid(exc)
     blocks = db.blocks_for(user["id"])
     result = planner.plan_schedule(db.tasks_for(user["id"]), blocks, _settings(user), now)
     result["week"] = planner.week_view(result, blocks, now.date())
     return jsonify(result)
+
+
+def _now_arg():
+    """The browser's local time (?now=YYYY-MM-DDTHH:MM), else the server's clock."""
+    raw = request.args.get("now")
+    return planner.parse_now(raw) if raw else datetime.datetime.now()
+
+
+@bp.get("/api/today")
+def today():
+    """Everything the Today screen shows, in one response:
+    {now, timetable, settings, defaults, plan: {sessions, tasks}, due_soon, at_risk, overdue,
+    week, tasks, problems}. The timetable and the task list come straight from the database;
+    if working out the plan fails, only the plan parts are null (named in problems) and the
+    rest still arrives, so one broken part never blanks the whole page."""
+    user, err = _user()
+    if err:
+        return err
+    try:
+        now = _now_arg()
+    except planner.Invalid as exc:
+        return _invalid(exc)
+    blocks = db.blocks_for(user["id"])
+    tasks = db.tasks_for(user["id"])
+    settings = _settings(user)
+    out = {"now": now.replace(second=0, microsecond=0).isoformat(timespec="minutes"),
+           "timetable": blocks, "settings": settings,
+           "defaults": planner.default_settings(user["audience"]),
+           "plan": None, "due_soon": None, "at_risk": None, "overdue": None, "week": None,
+           "tasks": tasks, "problems": []}
+    try:
+        result = planner.plan_schedule(tasks, blocks, settings, now)
+        out["week"] = planner.week_view(result, blocks, now.date())
+    except Exception as exc:  # noqa: BLE001: report it, still send the other parts
+        # only the exception type: task titles and notes are never logged
+        log.error("today: the plan could not be made (%s)", type(exc).__name__)
+        out["problems"] = ["plan"]
+        return jsonify(out)
+    out["now"] = result["now"]
+    out["plan"] = {"sessions": result["sessions"], "tasks": result["tasks"]}
+    for key in ("due_soon", "at_risk", "overdue"):
+        out[key] = result[key]
+    return jsonify(out)
