@@ -2056,6 +2056,564 @@
     fallback = setTimeout(function () { finish(false); }, 2100);
   }
 
+  // ---------- Today screen: timetable, tasks and the study plan (logged-in students only).
+  // The plan is made by code on the server (planner.py), never by the AI; every change asks
+  // for a fresh plan. Nothing here is kept in browser storage.
+  var DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+  var BLOCK_TYPES = ["school", "tuition", "sports", "other"];
+  var QUICK_ADD_MINUTES = 30;
+  var planner = { plan: null, tasks: [], blocks: [], settings: null, defaults: null,
+                  editing: null, studyDirty: false, token: 0 };
+
+  function pad2(n) { return (n < 10 ? "0" : "") + n; }
+  function localDate(d) { return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()); }
+  function localNow() { var d = new Date(); return localDate(d) + "T" + pad2(d.getHours()) + ":" + pad2(d.getMinutes()); }
+  function niceDate(iso) {
+    var p = String(iso || "").split("-");
+    if (p.length !== 3) return String(iso || "");
+    var d = new Date(+p[0], +p[1] - 1, +p[2]);
+    return d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
+  }
+  function dueText(item) { return "due " + niceDate(item.due_date) + (item.due_time ? " " + item.due_time : ""); }
+
+  function make(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = String(text);
+    return e;
+  }
+  function emptyItem(list, text) { list.appendChild(make("li", "plan-empty", text)); }
+
+  function plannerMsg(id, text, ok) {
+    var el = $(id);
+    el.textContent = text || "";
+    el.className = "status-msg " + (ok ? "ok" : "bad");
+    el.hidden = !text;
+  }
+
+  // A failed planner request: 401 means the login ran out; anything else is shown by the form.
+  function plannerFailed(res, msgId, fallback) {
+    if (res.status === 401) { leaveAccount("Please log in again."); return; }
+    plannerMsg(msgId, errorText(res, fallback), false);
+  }
+
+  function setViewSwitch(view) {
+    var buttons = $("view-switch").querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].setAttribute("aria-pressed", String(buttons[i].getAttribute("data-view") === view));
+    }
+  }
+
+  function greeting() {
+    var h = new Date().getHours();
+    var part = h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
+    return part + ", " + (account.user ? account.user.username : "") + "!";
+  }
+
+  function showToday() {
+    if (!account.user) return;
+    $("welcome").hidden = true;
+    $("app-view").hidden = true;
+    $("audience-switch").hidden = true;
+    $("new-session").hidden = true;
+    $("today-view").hidden = false;
+    setViewSwitch("today");
+    $("today-title").textContent = greeting();
+    $("today-date").textContent = new Date().toLocaleDateString(undefined,
+      { weekday: "long", day: "numeric", month: "long" });
+    if (!$("qa-date").value) $("qa-date").value = localDate(new Date());
+    showQuote("today");
+    crossFade($("today-view"));
+    loadPlanner();
+  }
+
+  function showTutor() { chooseAudience(state.audience); }
+
+  function loadPlanner() {
+    if (!account.user) return;
+    var token = ++planner.token;
+    Promise.all([
+      api("GET", "/api/plan?now=" + encodeURIComponent(localNow())),
+      api("GET", "/api/tasks"),
+      api("GET", "/api/timetable")
+    ]).then(function (all) {
+      if (token !== planner.token || !account.user) return;  // a newer request is on its way
+      for (var i = 0; i < all.length; i++) {
+        if (!all[i].ok) { plannerFailed(all[i], "planner-msg", "Couldn't load your planner."); return; }
+      }
+      plannerMsg("planner-msg", "");
+      planner.plan = all[0].data;
+      planner.tasks = all[1].data.tasks || [];
+      planner.blocks = all[2].data.blocks || [];
+      planner.settings = all[2].data.settings || null;
+      planner.defaults = all[2].data.defaults || null;
+      renderPlanner();
+    }).catch(function () {
+      if (token === planner.token) plannerMsg("planner-msg", MSG_NET, false);
+    });
+  }
+
+  function clearPlanner() {
+    planner.token += 1;  // ignore answers still on their way
+    planner.plan = null; planner.tasks = []; planner.blocks = []; planner.settings = null;
+    planner.defaults = null; planner.editing = null; planner.studyDirty = false;
+    ["today-blocks", "today-sessions", "due-soon", "at-risk", "week-view", "task-list",
+     "block-list", "schedule-rows", "schedule-problems"].forEach(function (id) { clearChildren($(id)); });
+    ["planner-msg", "task-form-msg", "block-form-msg", "schedule-msg", "study-msg"].forEach(function (id) {
+      plannerMsg(id, "");
+    });
+    $("task-form").hidden = true;
+    $("schedule-preview").hidden = true;
+    $("schedule-text").value = "";
+    $("quick-add").reset();
+    $("block-form").reset();
+    $("today-view").hidden = true;
+    $("view-switch").hidden = true;
+  }
+
+  function renderPlanner() {
+    var plan = planner.plan;
+    if (!plan || !plan.week) return;
+    var today = plan.week[0];
+
+    var blocks = $("today-blocks");
+    clearChildren(blocks);
+    today.blocks.forEach(function (b) {
+      var li = make("li", "plan-item block-item");
+      li.appendChild(make("span", "plan-time", b.start + "–" + b.end));
+      li.appendChild(make("span", "plan-title", b.title));
+      li.appendChild(make("span", "tag", b.type));
+      blocks.appendChild(li);
+    });
+    if (!today.blocks.length) emptyItem(blocks, "Nothing on your timetable today.");
+
+    var sessions = $("today-sessions");
+    clearChildren(sessions);
+    today.sessions.forEach(function (s) {
+      var li = make("li", "plan-item session-item");
+      li.appendChild(make("span", "plan-time", s.start + "–" + s.end));
+      li.appendChild(make("span", "plan-title", s.title + (s.subject ? " (" + s.subject + ")" : "")));
+      var btn = make("button", "btn btn-secondary plan-btn", "Start focus");
+      btn.type = "button";
+      btn.setAttribute("aria-label", "Start focus: " + s.title + ", " + s.minutes + " minutes");
+      btn.addEventListener("click", function () { startTaskFocus(s); });
+      li.appendChild(btn);
+      sessions.appendChild(li);
+    });
+    if (!today.sessions.length) emptyItem(sessions, "No study planned for the rest of today.");
+
+    var soon = $("due-soon");
+    clearChildren(soon);
+    plan.due_soon.forEach(function (t) {
+      var li = make("li", "plan-item");
+      li.appendChild(make("span", "plan-title", t.title));
+      li.appendChild(make("span", "plan-meta", dueText(t) + " · " + t.remaining + " min left"));
+      soon.appendChild(li);
+    });
+    if (!plan.due_soon.length) emptyItem(soon, "Nothing due in the next 3 days.");
+
+    var risk = $("at-risk");
+    clearChildren(risk);
+    plan.overdue.concat(plan.at_risk).forEach(function (t) {
+      var li = make("li", "plan-item");
+      var overdue = t.status === "overdue";
+      li.appendChild(make("span", "tag " + (overdue ? "tag-bad" : "tag-warn"), overdue ? "Overdue" : "At risk"));
+      li.appendChild(make("span", "plan-title", t.title));
+      li.appendChild(make("span", "plan-meta", overdue
+        ? dueText(t) + " · " + t.remaining + " min left"
+        : dueText(t) + " · " + t.missing + " min don't fit"));
+      risk.appendChild(li);
+    });
+    if (!plan.overdue.length && !plan.at_risk.length) emptyItem(risk, "Everything fits. Nice work!");
+
+    renderWeek(plan.week);
+    renderTasks();
+    renderBlocks();
+    if (!planner.studyDirty) fillStudyForm(planner.settings);
+  }
+
+  function renderWeek(week) {
+    var box = $("week-view");
+    clearChildren(box);
+    week.forEach(function (day, i) {
+      var col = make("section", "week-day" + (i === 0 ? " is-today" : ""));
+      col.setAttribute("aria-label", day.name + " " + niceDate(day.date));
+      col.appendChild(make("h3", "week-name", i === 0 ? "Today" : niceDate(day.date)));
+      var ul = make("ul", "week-list");
+      day.blocks.forEach(function (b) {
+        ul.appendChild(make("li", "week-item week-block", b.start + "–" + b.end + " " + b.title));
+      });
+      day.sessions.forEach(function (s) {
+        ul.appendChild(make("li", "week-item week-session", s.start + "–" + s.end + " " + s.title));
+      });
+      if (!ul.firstChild) ul.appendChild(make("li", "plan-empty", "Free"));
+      col.appendChild(ul);
+      box.appendChild(col);
+    });
+  }
+
+  var STATUS_LABELS = { todo: "To do", in_progress: "In progress", done: "Done" };
+
+  function renderTasks() {
+    var list = $("task-list");
+    clearChildren(list);
+    var open = planner.tasks.filter(function (t) { return t.status !== "done"; });
+    var done = planner.tasks.filter(function (t) { return t.status === "done"; });
+    open.concat(done).forEach(function (t) {
+      var li = make("li", "task-item" + (t.status === "done" ? " is-done" : ""));
+      var text = make("div", "task-text");
+      text.appendChild(make("span", "plan-title", t.title));
+      text.appendChild(make("span", "plan-meta", [t.subject, dueText(t),
+        t.remaining_minutes + " of " + t.estimated_minutes + " min left",
+        t.priority + " priority", STATUS_LABELS[t.status] || t.status].filter(Boolean).join(" · ")));
+      li.appendChild(text);
+      var edit = make("button", "btn btn-ghost plan-btn", "Edit");
+      edit.type = "button";
+      edit.setAttribute("aria-label", "Edit " + t.title);
+      edit.addEventListener("click", function () { openTaskForm(t); });
+      var toggle = make("button", "btn btn-secondary plan-btn", t.status === "done" ? "Reopen" : "Done");
+      toggle.type = "button";
+      toggle.setAttribute("aria-label", (t.status === "done" ? "Reopen " : "Mark done: ") + t.title);
+      toggle.addEventListener("click", function () {
+        saveTask(t.id, { status: t.status === "done" ? "todo" : "done" }, "planner-msg");
+      });
+      li.appendChild(edit);
+      li.appendChild(toggle);
+      list.appendChild(li);
+    });
+    if (!planner.tasks.length) emptyItem(list, "No tasks yet. Add one with the bar at the top.");
+  }
+
+  function renderBlocks() {
+    var list = $("block-list");
+    clearChildren(list);
+    planner.blocks.forEach(function (b) {
+      var li = make("li", "plan-item block-item");
+      li.appendChild(make("span", "plan-time", DAY_NAMES[b.day].slice(0, 3) + " " + b.start + "–" + b.end));
+      li.appendChild(make("span", "plan-title", b.title));
+      li.appendChild(make("span", "tag", b.type));
+      var del = make("button", "btn btn-ghost plan-btn", "Delete");
+      del.type = "button";
+      del.setAttribute("aria-label", "Delete " + b.title + " on " + DAY_NAMES[b.day]);
+      del.addEventListener("click", function () {
+        api("DELETE", "/api/timetable/" + b.id).then(function (res) {
+          if (!res.ok) { plannerFailed(res, "block-form-msg", "Couldn't delete that block."); return; }
+          loadPlanner();
+        }).catch(function () { plannerMsg("block-form-msg", MSG_NET, false); });
+      });
+      li.appendChild(del);
+      list.appendChild(li);
+    });
+    if (!planner.blocks.length) emptyItem(list, "No blocks yet.");
+  }
+
+  // "Start focus" on a planned session: the focus timer runs for that session's minutes, and
+  // when it finishes the minutes count against the task (recordFocus sends task_id).
+  function startTaskFocus(s) {
+    if (s.task_id === null || s.task_id === undefined) return;
+    timer.task = { id: s.task_id, title: s.title, minutes: Math.max(1, Math.min(120, s.minutes)) };
+    setTimerTab("focus", false);
+    loadStage("focus");
+    setTimerOpen(true, false);
+    startTimer();
+  }
+
+  // ---- tasks
+  function addQuickTask(evt) {
+    evt.preventDefault();
+    var title = $("qa-title").value.trim();
+    var date = $("qa-date").value;
+    if (!title) { plannerMsg("planner-msg", "Type what you need to do first.", false); $("qa-title").focus(); return; }
+    if (!date) { plannerMsg("planner-msg", "Pick a deadline.", false); $("qa-date").focus(); return; }
+    $("qa-add").disabled = true;
+    api("POST", "/api/tasks", { title: title, due_date: date, estimated_minutes: QUICK_ADD_MINUTES,
+                                priority: "medium" }).then(function (res) {
+      if (!res.ok) { plannerFailed(res, "planner-msg", "Couldn't add the task."); return; }
+      $("qa-title").value = "";
+      plannerMsg("planner-msg", "Added. Edit it under My tasks to set the minutes and priority.", true);
+      loadPlanner();
+    }).catch(function () {
+      plannerMsg("planner-msg", MSG_NET, false);
+    }).then(function () { $("qa-add").disabled = false; });
+  }
+
+  function openTaskForm(t) {
+    planner.editing = t.id;
+    $("tf-title").value = t.title;
+    $("tf-subject").value = t.subject || "";
+    $("tf-minutes").value = t.estimated_minutes;
+    $("tf-date").value = t.due_date;
+    $("tf-time").value = t.due_time || "";
+    $("tf-priority").value = t.priority;
+    $("tf-status").value = t.status;
+    $("tf-notes").value = t.notes || "";
+    plannerMsg("task-form-msg", "");
+    $("task-form").hidden = false;
+    $("tf-title").focus();
+  }
+
+  function closeTaskForm() {
+    planner.editing = null;
+    $("task-form").hidden = true;
+  }
+
+  function saveTask(id, body, msgId) {
+    return api("PATCH", "/api/tasks/" + id, body).then(function (res) {
+      if (!res.ok) { plannerFailed(res, msgId, "Couldn't save the task."); return false; }
+      loadPlanner();
+      return true;
+    }).catch(function () { plannerMsg(msgId, MSG_NET, false); return false; });
+  }
+
+  function submitTaskForm(evt) {
+    evt.preventDefault();
+    if (planner.editing === null) return;
+    var minutes = Number($("tf-minutes").value);
+    if (!Number.isInteger(minutes) || minutes < 5 || minutes > 600) {
+      plannerMsg("task-form-msg", "Minutes needed: a whole number from 5 to 600.", false); return;
+    }
+    if (!$("tf-title").value.trim()) { plannerMsg("task-form-msg", "The task needs a title.", false); return; }
+    if (!$("tf-date").value) { plannerMsg("task-form-msg", "Pick a due date.", false); return; }
+    saveTask(planner.editing, {
+      title: $("tf-title").value.trim(), subject: $("tf-subject").value.trim(),
+      estimated_minutes: minutes, due_date: $("tf-date").value, due_time: $("tf-time").value || null,
+      priority: $("tf-priority").value, status: $("tf-status").value, notes: $("tf-notes").value.trim()
+    }, "task-form-msg").then(function (ok) { if (ok) closeTaskForm(); });
+  }
+
+  function deleteTask() {
+    if (planner.editing === null) return;
+    if (!window.confirm("Delete this task?")) return;
+    api("DELETE", "/api/tasks/" + planner.editing).then(function (res) {
+      if (!res.ok) { plannerFailed(res, "task-form-msg", "Couldn't delete the task."); return; }
+      closeTaskForm();
+      loadPlanner();
+    }).catch(function () { plannerMsg("task-form-msg", MSG_NET, false); });
+  }
+
+  // ---- timetable
+  function fillDaySelect(select, value) {
+    clearChildren(select);
+    DAY_NAMES.forEach(function (name, i) {
+      var o = make("option", "", name);
+      o.value = String(i);
+      select.appendChild(o);
+    });
+    select.value = String(value || 0);
+  }
+
+  function typeSelect(value) {
+    var s = make("select", "type-select");
+    BLOCK_TYPES.forEach(function (t) {
+      var o = make("option", "", t.charAt(0).toUpperCase() + t.slice(1));
+      o.value = t;
+      s.appendChild(o);
+    });
+    s.value = BLOCK_TYPES.indexOf(value) >= 0 ? value : "other";
+    return s;
+  }
+
+  // The same checks the server makes, so most mistakes are shown at once.
+  function blockProblem(b) {
+    if (!(b.day >= 0 && b.day <= 6)) return "Pick a day.";
+    if (!/^\d{2}:\d{2}$/.test(b.start) || !/^\d{2}:\d{2}$/.test(b.end)) return "Enter a start and an end time.";
+    if (b.end <= b.start) return "The end must be after the start.";
+    if (!b.title) return "Give the block a title.";
+    return "";
+  }
+
+  function addBlock(evt) {
+    evt.preventDefault();
+    var b = { day: Number($("bf-day").value), start: $("bf-start").value, end: $("bf-end").value,
+              title: $("bf-title").value.trim(), type: $("bf-type").value };
+    var problem = blockProblem(b);
+    if (problem) { plannerMsg("block-form-msg", problem, false); return; }
+    api("POST", "/api/timetable", b).then(function (res) {
+      if (!res.ok) { plannerFailed(res, "block-form-msg", "Couldn't add the block."); return; }
+      plannerMsg("block-form-msg", "");
+      $("bf-title").value = "";
+      loadPlanner();
+    }).catch(function () { plannerMsg("block-form-msg", MSG_NET, false); });
+  }
+
+  // "Type your schedule in words": the AI only makes a PREVIEW. The student checks and edits
+  // every row, and nothing is saved until they press Save (POST /api/timetable/confirm).
+  function readSchedule() {
+    var text = $("schedule-text").value.trim();
+    if (!text) { plannerMsg("schedule-msg", "Type your schedule first.", false); return; }
+    $("schedule-read").disabled = true;
+    plannerMsg("schedule-msg", "Reading your schedule…", true);
+    api("POST", "/api/timetable/parse", { text: text }).then(function (res) {
+      if (!res.ok) { plannerFailed(res, "schedule-msg", "Couldn't read that schedule."); return; }
+      plannerMsg("schedule-msg", "");
+      showPreview(res.data.blocks || [], res.data.problems || []);
+    }).catch(function () {
+      plannerMsg("schedule-msg", MSG_NET, false);
+    }).then(function () { $("schedule-read").disabled = false; });
+  }
+
+  function previewRow(b) {
+    var li = make("li", "schedule-row");
+    var day = make("select", "day-select");
+    fillDaySelect(day, b.day);
+    day.setAttribute("aria-label", "Day");
+    var start = make("input");
+    start.type = "time"; start.value = b.start || ""; start.setAttribute("aria-label", "Start");
+    var end = make("input");
+    end.type = "time"; end.value = b.end || ""; end.setAttribute("aria-label", "End");
+    var title = make("input");
+    title.type = "text"; title.maxLength = 60; title.value = b.title || ""; title.setAttribute("aria-label", "Title");
+    var type = typeSelect(b.type);
+    type.setAttribute("aria-label", "Type");
+    var remove = make("button", "btn btn-ghost plan-btn", "Remove");
+    remove.type = "button";
+    remove.addEventListener("click", function () {
+      li.parentNode.removeChild(li);
+      if (!$("schedule-rows").firstChild) hidePreview();
+    });
+    [day, start, end, title, type, remove].forEach(function (e) { li.appendChild(e); });
+    return li;
+  }
+
+  function showPreview(blocks, problems) {
+    var rows = $("schedule-rows");
+    var probs = $("schedule-problems");
+    clearChildren(rows);
+    clearChildren(probs);
+    problems.forEach(function (p) { probs.appendChild(make("li", "", p)); });
+    blocks.forEach(function (b) { rows.appendChild(previewRow(b)); });
+    $("schedule-preview").hidden = false;
+    if (!blocks.length) {
+      plannerMsg("schedule-msg", "No timetable blocks were found in that text.", false);
+      $("schedule-preview").hidden = !problems.length;
+      $("schedule-save").hidden = true;
+      return;
+    }
+    $("schedule-save").hidden = false;
+    var first = rows.querySelector("select");
+    if (first) first.focus();
+  }
+
+  function hidePreview() {
+    $("schedule-preview").hidden = true;
+    clearChildren($("schedule-rows"));
+    clearChildren($("schedule-problems"));
+  }
+
+  function saveSchedule() {
+    var items = $("schedule-rows").querySelectorAll("li");
+    var blocks = [];
+    for (var i = 0; i < items.length; i++) {
+      var f = items[i].querySelectorAll("select, input");
+      var b = { day: Number(f[0].value), start: f[1].value, end: f[2].value,
+                title: f[3].value.trim(), type: f[4].value };
+      var problem = blockProblem(b);
+      if (problem) { plannerMsg("schedule-msg", "Row " + (i + 1) + ": " + problem, false); f[0].focus(); return; }
+      blocks.push(b);
+    }
+    if (!blocks.length) return;
+    $("schedule-save").disabled = true;
+    api("POST", "/api/timetable/confirm", { confirmed: true, blocks: blocks }).then(function (res) {
+      if (!res.ok) { plannerFailed(res, "schedule-msg", "Couldn't save the blocks."); return; }
+      hidePreview();
+      $("schedule-text").value = "";
+      plannerMsg("schedule-msg", "Saved " + blocks.length + " block" + (blocks.length === 1 ? "" : "s") + ".", true);
+      loadPlanner();
+    }).catch(function () {
+      plannerMsg("schedule-msg", MSG_NET, false);
+    }).then(function () { $("schedule-save").disabled = false; });
+  }
+
+  // ---- study settings
+  function buildStudyDays() {
+    var box = $("study-days");
+    clearChildren(box);
+    DAY_NAMES.forEach(function (name, i) {
+      var row = make("div", "study-day");
+      var label = make("label", "study-day-name");
+      var on = make("input");
+      on.type = "checkbox"; on.id = "sd-on-" + i;
+      label.appendChild(on);
+      label.appendChild(make("span", "", name));
+      var start = make("input");
+      start.type = "time"; start.id = "sd-start-" + i; start.setAttribute("aria-label", name + " from");
+      var end = make("input");
+      end.type = "time"; end.id = "sd-end-" + i; end.setAttribute("aria-label", name + " until");
+      on.addEventListener("change", function () { start.disabled = end.disabled = !on.checked; });
+      row.appendChild(label);
+      row.appendChild(start);
+      row.appendChild(make("span", "study-to", "to"));
+      row.appendChild(end);
+      box.appendChild(row);
+    });
+  }
+
+  function fillStudyForm(s) {
+    if (!s) return;
+    s.windows.forEach(function (w, i) {
+      $("sd-on-" + i).checked = !!w;
+      $("sd-start-" + i).value = w ? w.start : "16:00";
+      $("sd-end-" + i).value = w ? w.end : "18:00";
+      $("sd-start-" + i).disabled = $("sd-end-" + i).disabled = !w;
+    });
+    $("set-max").value = s.max_daily;
+    $("set-session").value = s.session_minutes;
+    $("set-break").value = s.break_minutes;
+  }
+
+  function saveStudy(evt) {
+    evt.preventDefault();
+    var windows = [];
+    for (var i = 0; i < 7; i++) {
+      if (!$("sd-on-" + i).checked) { windows.push(null); continue; }
+      var w = { start: $("sd-start-" + i).value, end: $("sd-end-" + i).value };
+      if (!w.start || !w.end || w.end <= w.start) {
+        plannerMsg("study-msg", DAY_NAMES[i] + ": the study time must end after it starts.", false); return;
+      }
+      windows.push(w);
+    }
+    var body = { windows: windows, max_daily: Number($("set-max").value),
+                 session_minutes: Number($("set-session").value), break_minutes: Number($("set-break").value) };
+    api("PUT", "/api/timetable/settings", body).then(function (res) {
+      if (!res.ok) { plannerFailed(res, "study-msg", "Couldn't save the settings."); return; }
+      planner.studyDirty = false;
+      plannerMsg("study-msg", "Saved. Your plan is updated.", true);
+      loadPlanner();
+    }).catch(function () { plannerMsg("study-msg", MSG_NET, false); });
+  }
+
+  function initPlanner() {
+    onEach("#view-switch button", function () {
+      if (this.getAttribute("data-view") === "today") showToday(); else showTutor();
+    });
+    $("open-tutor").addEventListener("click", showTutor);
+    $("quick-add").addEventListener("submit", addQuickTask);
+    $("task-form").addEventListener("submit", submitTaskForm);
+    $("tf-cancel").addEventListener("click", closeTaskForm);
+    $("tf-delete").addEventListener("click", deleteTask);
+    fillDaySelect($("bf-day"), 0);
+    $("block-form").addEventListener("submit", addBlock);
+    $("schedule-read").addEventListener("click", readSchedule);
+    $("schedule-cancel").addEventListener("click", function () {
+      hidePreview();
+      plannerMsg("schedule-msg", "Nothing was saved.", true);
+    });
+    $("schedule-save").addEventListener("click", saveSchedule);
+    buildStudyDays();
+    $("study-form").addEventListener("input", function () { planner.studyDirty = true; });
+    $("study-form").addEventListener("change", function () { planner.studyDirty = true; });
+    $("study-form").addEventListener("submit", saveStudy);
+    $("study-defaults").addEventListener("click", function () {
+      fillStudyForm(planner.defaults);
+      planner.studyDirty = true;
+      plannerMsg("study-msg", "Defaults filled in. Press Save settings to use them.", true);
+    });
+    // coming back to the tab after a while: plan again from the new "now"
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden && account.user && !$("today-view").hidden) loadPlanner();
+    });
+  }
+
   // ---------- accounts: log in / sign up, or continue as a guest (nothing saved)
   function showAuth() {
     $("welcome").hidden = true;
@@ -2371,6 +2929,7 @@
   initTts();
   initMic();
   initInstall();
+  initPlanner();
   setAudience(document.body.getAttribute("data-audience"));
   setMode("socratic");
   checkHealth();

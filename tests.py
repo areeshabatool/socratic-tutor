@@ -3363,7 +3363,26 @@ class AccountTests(AccountTestCase):
         self.assertEqual(db.schema_version(), db.SCHEMA_VERSION)
         self.assertEqual({r[0] for r in self.rows(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")},
-            {"users", "activity"})
+            {"users", "activity", "timetable", "tasks", "planner_settings"})
+
+    def test_version_1_database_upgrades_to_the_planner_schema(self):
+        """A database made before the planner (version 1) keeps its rows and gains the tables."""
+        path = config.database_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        conn = sqlite3.connect(path)
+        try:
+            for statement in db.MIGRATIONS[0]:
+                conn.execute(statement)
+            conn.execute("INSERT INTO users (username, password_hash, audience, created_on) "
+                         "VALUES ('old_one', 'x', 'junior', '2026-01-01')")
+            conn.execute("PRAGMA user_version = 1")
+            conn.commit()
+        finally:
+            conn.close()
+        db._migrated.clear()
+        self.assertEqual(db.schema_version(), db.SCHEMA_VERSION)
+        self.assertEqual(self.rows("SELECT username FROM users"), [("old_one",)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM tasks"), [(0,)])
 
     # basic CSRF protection
     def test_state_changing_requests_must_send_json(self):
@@ -3627,3 +3646,595 @@ class AccountFrontendTests(AccountTestCase):
         # the server stats are never written to browser storage
         record = re.search(r"function recordFocus\(minutes\) \{(.*?)\n  \}", page, re.S).group(1)
         self.assertNotIn("saveTimerData", record)
+
+
+# ---------------------------------------------------------------- planner (timetable + tasks)
+
+import copy
+import random
+
+import planner
+import planner_api
+
+MONDAY = _dt.datetime(2026, 3, 2, 15, 0)  # a Monday, before the study window opens
+
+
+def _task(tid, due, minutes, priority="medium", due_time=None, spent=0, status="todo"):
+    return {"id": tid, "title": f"Task {tid}", "subject": "", "due_date": due,
+            "due_time": due_time, "estimated_minutes": minutes, "spent_minutes": spent,
+            "priority": priority, "status": status, "notes": ""}
+
+
+def _block(day, start, end, title="School", kind="school"):
+    return {"day": day, "start": start, "end": end, "title": title, "type": kind}
+
+
+def _minute(hhmm):
+    return planner.parse_time(hhmm)
+
+
+class PlanScheduleTests(unittest.TestCase):
+    """planner.plan_schedule() is pure code: no Flask, no database, no AI, no clock."""
+
+    def setUp(self):
+        self.assertEqual(MONDAY.weekday(), 0)
+        self.senior = planner.default_settings("senior")
+
+    def plan(self, tasks, blocks=(), settings=None, now=MONDAY):
+        return planner.plan_schedule(list(tasks), list(blocks), settings or self.senior, now)
+
+    def by_task(self, plan, tid):
+        return [s for s in plan["sessions"] if s["task_id"] == tid]
+
+    def test_defaults_per_audience(self):
+        senior, junior = planner.default_settings("senior"), planner.default_settings("junior")
+        self.assertEqual(senior["windows"], [{"start": "16:00", "end": "21:00"}] * 7)
+        self.assertEqual((senior["max_daily"], senior["session_minutes"], senior["break_minutes"]),
+                         (180, 45, 10))
+        self.assertEqual(junior["windows"], [{"start": "16:00", "end": "19:00"}] * 7)
+        self.assertEqual((junior["max_daily"], junior["session_minutes"], junior["break_minutes"]),
+                         (90, 25, 10))
+
+    def test_order_earliest_deadline_then_priority_then_shorter(self):
+        tasks = [_task(1, "2026-03-05", 60, "low"), _task(2, "2026-03-04", 60, "high"),
+                 _task(3, "2026-03-04", 30, "low"), _task(4, "2026-03-04", 60, "low"),
+                 _task(5, "2026-03-04", 30, "high"),
+                 _task(6, "2026-03-04", 30, "low", due_time="12:00")]
+        plan = self.plan(tasks)
+        self.assertEqual([e["id"] for e in plan["tasks"]], [6, 5, 2, 3, 4, 1])
+        first = plan["sessions"][0]
+        self.assertEqual((first["task_id"], first["date"], first["start"]),
+                         (6, "2026-03-02", "16:00"))
+
+    def test_splits_into_sessions_with_breaks(self):
+        plan = self.plan([_task(1, "2026-03-09", 100)])
+        self.assertEqual([(s["start"], s["end"], s["minutes"]) for s in self.by_task(plan, 1)],
+                         [("16:00", "16:45", 45), ("16:55", "17:40", 45), ("17:50", "18:00", 10)])
+        self.assertEqual((plan["tasks"][0]["status"], plan["tasks"][0]["planned"]),
+                         ("on_track", 100))
+        junior = self.plan([_task(1, "2026-03-09", 60)],
+                           settings=planner.default_settings("junior"))
+        self.assertEqual([s["minutes"] for s in junior["sessions"]], [25, 25, 10])
+
+    def test_never_overlaps_a_block_or_another_session_and_stays_in_the_window(self):
+        blocks = [_block(0, "16:30", "17:30", "Tuition", "tuition"),
+                  _block(1, "15:00", "18:00", "Cricket", "sports"),
+                  _block(2, "19:00", "20:00", "Quran class", "other"),
+                  _block(3, "08:00", "14:00")]
+        tasks = [_task(i, f"2026-03-0{3 + i % 5}", 40 + 35 * i, ("low", "medium", "high")[i % 3])
+                 for i in range(1, 9)]
+        plan = self.plan(tasks, blocks)
+        self.assertTrue(plan["sessions"])
+        by_day = {}
+        for s in plan["sessions"]:
+            day = _dt.date.fromisoformat(s["date"])
+            start, end = _minute(s["start"]), _minute(s["end"])
+            self.assertEqual(end - start, s["minutes"])
+            self.assertGreaterEqual(start, _minute("16:00"))
+            self.assertLessEqual(end, _minute("21:00"))
+            for b in blocks:
+                if b["day"] == day.weekday():
+                    self.assertTrue(end <= _minute(b["start"]) or start >= _minute(b["end"]),
+                                    (s, b))
+            by_day.setdefault(s["date"], []).append((start, end))
+        for spans in by_day.values():
+            spans.sort()
+            for (_, end), (start, _) in zip(spans, spans[1:]):
+                self.assertGreaterEqual(start, end + 10)  # a break after every session
+
+    def test_never_more_than_the_daily_max(self):
+        for audience, cap in (("senior", 180), ("junior", 90)):
+            plan = self.plan([_task(1, "2026-03-08", 600), _task(2, "2026-03-07", 600, "high")],
+                             settings=planner.default_settings(audience))
+            totals = {}
+            for s in plan["sessions"]:
+                totals[s["date"]] = totals.get(s["date"], 0) + s["minutes"]
+            self.assertTrue(totals)
+            self.assertLessEqual(max(totals.values()), cap, audience)
+        plan = self.plan([_task(1, "2026-03-03", 300)], settings=dict(self.senior, max_daily=60))
+        self.assertEqual(plan["tasks"][0]["planned"], 120)  # two days x 60 minutes
+
+    def test_never_past_the_deadline(self):
+        plan = self.plan([_task(1, "2026-03-02", 120, due_time="18:00"),
+                          _task(2, "2026-03-03", 600)])
+        for s in self.by_task(plan, 1):
+            self.assertEqual(s["date"], "2026-03-02")
+            self.assertLessEqual(_minute(s["end"]), _minute("18:00"))
+        self.assertTrue(all(s["date"] <= "2026-03-03" for s in self.by_task(plan, 2)))
+
+    def test_at_risk_with_the_missing_minutes(self):
+        plan = self.plan([_task(1, "2026-03-02", 120, due_time="18:00")])
+        entry = plan["tasks"][0]
+        self.assertEqual((entry["status"], entry["planned"], entry["missing"]),
+                         ("at_risk", 100, 20))
+        self.assertEqual([e["id"] for e in plan["at_risk"]], [1])
+        # a block that fills the evening leaves no time at all
+        plan = self.plan([_task(1, "2026-03-02", 30)],
+                         [_block(0, "15:00", "21:00", "Event", "other")])
+        self.assertEqual((plan["tasks"][0]["status"], plan["tasks"][0]["missing"]),
+                         ("at_risk", 30))
+        self.assertEqual(plan["sessions"], [])
+
+    def test_overdue_tasks(self):
+        plan = self.plan([_task(1, "2026-03-01", 60),
+                          _task(2, "2026-03-02", 60, due_time="14:00"),
+                          _task(3, "2026-02-27", 60, status="done")])
+        self.assertEqual({e["id"]: e["status"] for e in plan["tasks"]},
+                         {1: "overdue", 2: "overdue", 3: "done"})
+        self.assertEqual({e["id"] for e in plan["overdue"]}, {1, 2})
+        self.assertEqual((plan["sessions"], plan["at_risk"]), ([], []))
+
+    def test_done_and_finished_tasks_get_no_sessions(self):
+        plan = self.plan([_task(1, "2026-03-05", 60, status="done"),
+                          _task(2, "2026-03-05", 60, spent=60),
+                          _task(3, "2026-03-05", 60, spent=45)])
+        self.assertEqual([(s["task_id"], s["minutes"]) for s in plan["sessions"]], [(3, 15)])
+
+    def test_starts_from_now(self):
+        plan = self.plan([_task(1, "2026-03-05", 30)], now=MONDAY.replace(hour=16, minute=2))
+        self.assertEqual(plan["sessions"][0]["start"], "16:05")
+        plan = self.plan([_task(1, "2026-03-05", 30)], now=MONDAY.replace(hour=22))
+        self.assertEqual(plan["sessions"][0]["date"], "2026-03-03")
+
+    def test_a_day_without_a_window_is_free(self):
+        settings = dict(self.senior, windows=[None] + self.senior["windows"][1:])
+        plan = self.plan([_task(1, "2026-03-05", 30)], settings=settings)
+        self.assertEqual(plan["sessions"][0]["date"], "2026-03-03")
+
+    def test_same_input_same_plan(self):
+        tasks = [_task(i, f"2026-03-0{3 + i % 4}", 30 + 20 * i, ("low", "medium", "high")[i % 3])
+                 for i in range(1, 10)]
+        blocks = [_block(d, "16:30", "17:15", "Tuition", "tuition") for d in range(0, 7, 2)]
+        before = copy.deepcopy((tasks, blocks, self.senior))
+        first = self.plan(tasks, blocks)
+        self.assertEqual(first, self.plan(tasks, blocks))
+        self.assertEqual(before, (tasks, blocks, self.senior))  # the input is never changed
+        rng = random.Random(7)
+        for _ in range(5):
+            t, b = tasks[:], blocks[:]
+            rng.shuffle(t)
+            rng.shuffle(b)
+            self.assertEqual(self.plan(t, b), first)
+
+    def test_week_view(self):
+        blocks = [_block(0, "08:00", "14:00"), _block(1, "16:00", "18:00", "Tuition", "tuition")]
+        plan = self.plan([_task(1, "2026-03-04", 60)], blocks)
+        week = planner.week_view(plan, blocks, MONDAY.date())
+        self.assertEqual(len(week), 7)
+        self.assertEqual([d["name"] for d in week][:2], ["Monday", "Tuesday"])
+        self.assertEqual([b["title"] for b in week[1]["blocks"]], ["Tuition"])
+        self.assertEqual(sum(s["minutes"] for d in week for s in d["sessions"]), 60)
+
+
+class ScheduleParsingTests(unittest.TestCase):
+    """planner.blocks_from_model(): everything the model sends is checked in code."""
+
+    def test_valid_blocks_one_per_day(self):
+        blocks, problems = planner.blocks_from_model({"blocks": [
+            {"title": "School", "type": "school", "days": ["Monday", "Tuesday", "Wednesday"],
+             "start": "08:00", "end": "02:00"},
+            {"title": "Tuition", "type": "tuition", "days": ["Tue"], "start": "16:00",
+             "end": "18:00"}]})
+        self.assertEqual(problems, [])
+        self.assertEqual([(b["day"], b["start"], b["end"], b["type"]) for b in blocks],
+                         [(0, "08:00", "14:00", "school"), (1, "08:00", "14:00", "school"),
+                          (1, "16:00", "18:00", "tuition"), (2, "08:00", "14:00", "school")])
+
+    def test_bad_items_are_left_out_with_a_reason(self):
+        blocks, problems = planner.blocks_from_model({"blocks": [
+            "school all week",
+            {"title": "Gym", "type": "sports", "days": ["Funday"], "start": "10:00",
+             "end": "11:00"},
+            {"title": "Art", "type": "other", "days": ["Friday"], "start": "25:00",
+             "end": "26:00"},
+            {"title": "Band", "type": "party", "days": ["Saturday"], "start": "10:00",
+             "end": "11:00"},
+            {"title": "", "type": "other", "days": ["Sunday"], "start": "10:00", "end": "11:00"},
+            {"title": "Late", "type": "other", "days": ["Sunday"], "start": "20:00",
+             "end": "19:00"}]})
+        self.assertEqual([(b["title"], b["type"], b["day"]) for b in blocks],
+                         [("Band", "other", 5)])
+        self.assertEqual(len(problems), 5)
+        for bad in ({}, {"blocks": "x"}, [], "text", None):
+            with self.assertRaises(planner.Invalid):
+                planner.blocks_from_model(bad)
+
+
+class PlannerApiTestCase(AccountTestCase):
+    def setUp(self):
+        super().setUp()
+        self.today = _dt.date.today()
+
+    def day(self, offset):
+        return (self.today + _dt.timedelta(days=offset)).isoformat()
+
+    def task_body(self, **kw):
+        body = {"title": "Maths worksheet", "subject": "Maths", "due_date": self.day(3),
+                "estimated_minutes": 60, "priority": "medium", "status": "todo"}
+        body.update(kw)
+        return body
+
+    def add_task(self, client=None, **kw):
+        res = (client or self.client).post("/api/tasks", json=self.task_body(**kw))
+        self.assertEqual(res.status_code, 201, res.get_data(as_text=True))
+        return res.get_json()["task"]
+
+    def add_block(self, client=None, **kw):
+        body = {"day": 0, "start": "08:00", "end": "14:00", "title": "School", "type": "school"}
+        body.update(kw)
+        res = (client or self.client).post("/api/timetable", json=body)
+        self.assertEqual(res.status_code, 201, res.get_data(as_text=True))
+        return res.get_json()["block"]
+
+    def plan(self, now=None, client=None):
+        now = now or f"{self.today.isoformat()}T00:00"
+        res = (client or self.client).get(f"/api/plan?now={now}")
+        self.assertEqual(res.status_code, 200, res.get_data(as_text=True))
+        return res.get_json()
+
+    def count(self, table):
+        return self.rows(f"SELECT COUNT(*) FROM {table}")[0][0]
+
+
+class PlannerApiTests(PlannerApiTestCase):
+    def test_guests_get_401_and_nothing_is_saved(self):
+        for method, path, body in (("GET", "/api/tasks", None), ("GET", "/api/timetable", None),
+                                   ("GET", "/api/plan", None),
+                                   ("POST", "/api/tasks", self.task_body()),
+                                   ("POST", "/api/timetable", {"day": 0}),
+                                   ("PUT", "/api/timetable/settings", {}),
+                                   ("POST", "/api/timetable/parse", {"text": "school 8 to 2"}),
+                                   ("POST", "/api/timetable/confirm", {"confirmed": True})):
+            with self.subTest(path=path):
+                res = self.client.open(path, method=method, json=body)
+                self.assertEqual(res.status_code, 401)
+        self.assertFalse(pathlib.Path(config.database_path()).exists())
+
+    def test_task_validation(self):
+        self.signup()
+        bad = [{"due_date": "2026-02-30"}, {"due_date": "31/03/2026"}, {"due_date": "tomorrow"},
+               {"due_date": ""}, {"due_date": None}, {"due_date": 20260301},
+               {"due_date": self.day(400)}, {"due_time": "25:00"}, {"due_time": "7pm"},
+               {"due_time": "12:60"}, {"estimated_minutes": 4}, {"estimated_minutes": 601},
+               {"estimated_minutes": 0}, {"estimated_minutes": -5}, {"estimated_minutes": "30"},
+               {"estimated_minutes": 30.5}, {"estimated_minutes": True},
+               {"estimated_minutes": None}, {"priority": "urgent"}, {"status": "finished"},
+               {"title": ""}, {"title": "x" * 81}, {"notes": "x" * 301}]
+        for change in bad:
+            with self.subTest(change=change):
+                res = self.client.post("/api/tasks", json=self.task_body(**change))
+                self.assertEqual(res.status_code, 400)
+                self.assertIn("error", res.get_json())
+        self.assertEqual(self.count("tasks"), 0)
+        for minutes in (5, 600):
+            self.assertEqual(self.add_task(estimated_minutes=minutes)["estimated_minutes"],
+                             minutes)
+        task = self.add_task(due_time="16:30", notes="  page   4 ")
+        self.assertEqual((task["due_time"], task["notes"], task["spent_minutes"]),
+                         ("16:30", "page 4", 0))
+        # an update is checked too, and a bad one changes nothing
+        for change in ({"estimated_minutes": 700}, {"due_date": "2026-13-01"},
+                       {"due_time": "9"}):
+            res = self.client.patch(f"/api/tasks/{task['id']}", json=change)
+            self.assertEqual(res.status_code, 400)
+        self.assertEqual(self.client.get(f"/api/tasks/{task['id']}").get_json()["task"], task)
+        # spent minutes come only from finished focus time, never from the request
+        res = self.client.patch(f"/api/tasks/{task['id']}",
+                                json={"spent_minutes": 59, "status": "in_progress"})
+        self.assertEqual((res.get_json()["task"]["spent_minutes"],
+                          res.get_json()["task"]["status"]), (0, "in_progress"))
+
+    def test_block_validation(self):
+        self.signup()
+        good = {"day": 0, "start": "08:00", "end": "14:00", "title": "School", "type": "school"}
+        bad = [{"end": "07:00"}, {"end": "08:00"}, {"start": "24:00"}, {"start": "9"},
+               {"end": "14:5"}, {"day": 7}, {"day": -1}, {"day": "Monday"}, {"day": True},
+               {"type": "party"}, {"title": ""}, {"title": "x" * 61}]
+        for change in bad:
+            with self.subTest(change=change):
+                res = self.client.post("/api/timetable", json={**good, **change})
+                self.assertEqual(res.status_code, 400)
+        self.assertEqual(self.count("timetable"), 0)
+        block = self.add_block()
+        res = self.client.patch(f"/api/timetable/{block['id']}", json={"end": "07:00"})
+        self.assertEqual((res.status_code, res.get_json()["error"]),
+                         (400, "end must be after start"))
+        res = self.client.patch(f"/api/timetable/{block['id']}", json={"end": "13:00"})
+        self.assertEqual(res.get_json()["block"]["end"], "13:00")
+        self.assertEqual(self.client.delete(f"/api/timetable/{block['id']}", json={}).status_code, 200)
+        self.assertEqual(self.count("timetable"), 0)
+
+    def test_study_settings(self):
+        self.signup(audience="junior")
+        got = self.client.get("/api/timetable").get_json()
+        self.assertEqual(got["settings"], planner.default_settings("junior"))
+        windows = [{"start": "17:00", "end": "19:00"}] * 6 + [None]
+        bad = [{"windows": windows[:6]}, {"windows": [{"start": "19:00", "end": "17:00"}] * 7},
+               {"windows": [{"start": "17:00"}] * 7}, {"max_daily": 10}, {"max_daily": 601},
+               {"session_minutes": 5}, {"session_minutes": 121}, {"break_minutes": 31},
+               {"break_minutes": "5"}]
+        for change in bad:
+            with self.subTest(change=change):
+                res = self.client.put("/api/timetable/settings", json=change)
+                self.assertEqual(res.status_code, 400)
+        self.assertEqual(self.count("planner_settings"), 0)
+        res = self.client.put("/api/timetable/settings",
+                              json={"windows": windows, "max_daily": 60})
+        self.assertEqual(res.status_code, 200)
+        self.assertIsNone(res.get_json()["settings"]["windows"][6])
+        self.assertEqual(self.client.get("/api/timetable/settings").get_json()["settings"],
+                         res.get_json()["settings"])
+
+    def test_plan_route(self):
+        self.signup()
+        monday = self.today + _dt.timedelta(days=(7 - self.today.weekday()) % 7)
+        self.add_block(day=0, start="16:00", end="17:00", title="Tuition", type="tuition")
+        self.add_task(due_date=(monday + _dt.timedelta(days=1)).isoformat(),
+                      estimated_minutes=60)
+        plan = self.plan(f"{monday.isoformat()}T15:00")
+        self.assertEqual(plan["now"], f"{monday.isoformat()}T15:00")
+        self.assertEqual(len(plan["week"]), 7)
+        self.assertEqual([b["title"] for b in plan["week"][0]["blocks"]], ["Tuition"])
+        first = plan["sessions"][0]
+        self.assertEqual((first["date"], first["start"]), (monday.isoformat(), "17:00"))
+        self.assertEqual(sum(s["minutes"] for s in plan["sessions"]), 60)
+        for bad in ("yesterday", "2026-02-30T10:00", "2026-03-01 10:00"):
+            self.assertEqual(self.client.get(f"/api/plan?now={bad}").status_code, 400)
+
+    def test_any_change_replans(self):
+        self.signup()
+        task = self.add_task(due_date=self.day(1), estimated_minutes=120)
+        self.assertEqual(sum(s["minutes"] for s in self.plan()["sessions"]), 120)
+        self.client.put("/api/timetable/settings", json={"max_daily": 30})
+        self.assertEqual(sum(s["minutes"] for s in self.plan()["sessions"]), 60)  # 2 days x 30
+        self.assertEqual(self.plan()["at_risk"][0]["missing"], 60)
+        self.client.patch(f"/api/tasks/{task['id']}", json={"status": "done"})
+        self.assertEqual(self.plan()["sessions"], [])
+        self.client.patch(f"/api/tasks/{task['id']}", json={"status": "todo"})
+        for day in range(7):
+            self.add_block(day=day, start="00:00", end="23:59", title="Holiday", type="other")
+        self.assertEqual(self.plan()["sessions"], [])
+        self.client.delete(f"/api/tasks/{task['id']}", json={})
+        self.assertEqual(self.plan()["tasks"], [])
+
+    def test_focus_minutes_reduce_the_remaining_time(self):
+        self.signup()
+        task = self.add_task(estimated_minutes=60)
+        res = self.client.post("/api/activity/focus",
+                               json={"minutes": 25, "task_id": task["id"]})
+        self.assertEqual(res.status_code, 200)
+        done = res.get_json()["task"]
+        self.assertEqual((done["spent_minutes"], done["remaining_minutes"], done["status"]),
+                         (25, 35, "in_progress"))
+        self.assertEqual(res.get_json()["focus_minutes"], 25)
+        plan = self.plan()
+        self.assertEqual(plan["tasks"][0]["remaining"], 35)
+        self.assertEqual(sum(s["minutes"] for s in plan["sessions"]), 35)
+        self.client.post("/api/activity/focus", json={"minutes": 50, "task_id": task["id"]})
+        self.assertEqual(self.client.get(f"/api/tasks/{task['id']}").get_json()["task"]
+                         ["remaining_minutes"], 0)
+        self.assertEqual(self.plan()["sessions"], [])
+        # the activity log still holds only (user_id, date, kind, value)
+        self.assertEqual(self.rows("SELECT kind, value FROM activity"),
+                         [("focus", 25), ("focus", 50)])
+        # focus without a task works as before and changes no task
+        self.client.post("/api/activity/focus", json={"minutes": 10})
+        self.assertEqual(self.rows("SELECT spent_minutes FROM tasks"), [(75,)])
+
+    def test_focus_task_id_checks(self):
+        self.signup()
+        for bad in ("1", True, 1.5):
+            res = self.client.post("/api/activity/focus", json={"minutes": 10, "task_id": bad})
+            self.assertEqual(res.status_code, 400)
+        res = self.client.post("/api/activity/focus", json={"minutes": 10, "task_id": 999})
+        self.assertEqual(res.status_code, 404)
+        self.assertEqual(self.count("activity"), 0)
+
+    def test_planner_routes_must_send_json(self):
+        self.signup()
+        task = self.add_task()
+        for method, path in (("POST", "/api/tasks"), ("PATCH", f"/api/tasks/{task['id']}"),
+                             ("DELETE", f"/api/tasks/{task['id']}"),
+                             ("POST", "/api/timetable"), ("PUT", "/api/timetable/settings"),
+                             ("POST", "/api/timetable/parse"),
+                             ("POST", "/api/timetable/confirm")):
+            with self.subTest(path=path):
+                res = self.client.open(path, method=method, data="title=x",
+                                       content_type="application/x-www-form-urlencoded")
+                self.assertEqual(res.status_code, 415)
+        self.assertEqual(self.count("tasks"), 1)
+
+    def test_export_and_delete_include_the_planner(self):
+        self.signup()
+        self.add_task(title="Essay")
+        self.add_block()
+        self.client.put("/api/timetable/settings", json={"max_daily": 60})
+        data = self.client.get("/api/account/export").get_json()
+        self.assertEqual([t["title"] for t in data["tasks"]], ["Essay"])
+        self.assertEqual([b["title"] for b in data["timetable"]], ["School"])
+        self.assertEqual(data["planner_settings"]["max_daily"], 60)
+        res = self.client.delete("/api/account", json={"password": PASSWORD})
+        self.assertEqual(res.status_code, 200)
+        for table in ("tasks", "timetable", "planner_settings", "users"):
+            self.assertEqual(self.count(table), 0, table)
+
+
+class PlannerIsolationTests(PlannerApiTestCase):
+    """Every task and timetable row belongs to one student; anyone else gets 404."""
+
+    def test_other_students_get_404(self):
+        self.signup("alice_1")
+        task = self.add_task(title="Alice's essay")
+        block = self.add_block(title="Alice's school")
+        bob = app.app.test_client()
+        self.assertEqual(self.signup("bob_2", client=bob).status_code, 201)
+        for method, path, body in (
+                ("GET", f"/api/tasks/{task['id']}", None),
+                ("PATCH", f"/api/tasks/{task['id']}", {"title": "mine now"}),
+                ("PUT", f"/api/tasks/{task['id']}", {"status": "done"}),
+                ("DELETE", f"/api/tasks/{task['id']}", {}),
+                ("PATCH", f"/api/timetable/{block['id']}", {"title": "mine now"}),
+                ("DELETE", f"/api/timetable/{block['id']}", {}),
+                ("POST", "/api/activity/focus", {"minutes": 30, "task_id": task["id"]})):
+            with self.subTest(method=method, path=path):
+                res = bob.open(path, method=method, json=body)
+                self.assertEqual(res.status_code, 404)
+        self.assertEqual(bob.get("/api/tasks").get_json()["tasks"], [])
+        self.assertEqual(bob.get("/api/timetable").get_json()["blocks"], [])
+        self.assertEqual(self.plan(client=bob)["tasks"], [])
+        self.assertNotIn("Alice", bob.get("/api/account/export").get_data(as_text=True))
+        # Alice's rows are untouched
+        self.assertEqual(self.client.get(f"/api/tasks/{task['id']}").get_json()["task"], task)
+        self.assertEqual(self.client.get("/api/timetable").get_json()["blocks"], [block])
+
+    def test_user_id_in_the_body_is_ignored(self):
+        self.signup("alice_1")
+        alice_id = self.uid()
+        bob = app.app.test_client()
+        self.signup("bob_2", client=bob)
+        bob.post("/api/tasks", json=self.task_body(user_id=alice_id, title="Bob's"))
+        bob.post("/api/timetable", json={"day": 1, "start": "09:00", "end": "10:00",
+                                         "title": "Bob's", "type": "other", "user_id": alice_id})
+        self.assertEqual(self.client.get("/api/tasks").get_json()["tasks"], [])
+        self.assertEqual(self.client.get("/api/timetable").get_json()["blocks"], [])
+        self.assertEqual(self.rows("SELECT DISTINCT user_id FROM tasks"), [(self.uid(bob),)])
+        self.assertEqual(self.rows("SELECT DISTINCT user_id FROM timetable"), [(self.uid(bob),)])
+
+
+class ScheduleHelperTests(PlannerApiTestCase):
+    """'Type your schedule in words': the AI only proposes, code validates, the student
+    confirms. Nothing is saved before that."""
+
+    TEXT = "school 8 to 2 Monday to Friday, tuition 4 to 6 Tuesday and Thursday"
+
+    def test_mock_mode_returns_fixed_blocks_and_saves_nothing(self):
+        self.signup()
+        res = self.client.post("/api/timetable/parse", json={"text": self.TEXT})
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertIs(data["saved"], False)
+        self.assertEqual(len(data["blocks"]), 7)  # school x 5 + tuition x 2
+        self.assertEqual({(b["start"], b["end"], b["type"]) for b in data["blocks"]},
+                         {("08:00", "14:00", "school"), ("16:00", "18:00", "tuition")})
+        self.assertEqual(self.count("timetable"), 0)
+        self.assertEqual(self.client.get("/api/timetable").get_json()["blocks"], [])
+
+    def test_never_saved_without_confirmation(self):
+        self.signup()
+        blocks = self.client.post("/api/timetable/parse",
+                                  json={"text": self.TEXT}).get_json()["blocks"]
+        for body in ({"blocks": blocks}, {"blocks": blocks, "confirmed": False},
+                     {"blocks": blocks, "confirmed": "yes"}, {"blocks": blocks, "confirmed": 1},
+                     {"confirmed": True}, {"confirmed": True, "blocks": []},
+                     {"confirmed": True, "blocks": blocks + [{**blocks[0], "end": "07:00"}]},
+                     {"confirmed": True, "blocks": blocks + [{**blocks[0], "day": 9}]}):
+            with self.subTest(body=body):
+                res = self.client.post("/api/timetable/confirm", json=body)
+                self.assertEqual(res.status_code, 400)
+        self.assertEqual(self.count("timetable"), 0)  # all or nothing
+        edited = [dict(blocks[0], title="Big school", end="13:30")] + blocks[1:]
+        res = self.client.post("/api/timetable/confirm",
+                               json={"confirmed": True, "blocks": edited})
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(self.count("timetable"), 7)
+        saved = self.client.get("/api/timetable").get_json()["blocks"]
+        self.assertIn(("Big school", "13:30"), [(b["title"], b["end"]) for b in saved])
+
+    def test_model_output_is_validated_in_code(self):
+        self.signup()
+        reply = json.dumps({"blocks": [
+            {"title": "School", "type": "school", "days": ["Monday"], "start": "08:00",
+             "end": "14:00"},
+            {"title": "Gym", "type": "sports", "days": ["Funday"], "start": "10:00",
+             "end": "11:00"},
+            {"title": "Art", "type": "hacking", "days": ["Friday"], "start": "99:00",
+             "end": "11:00"}]})
+        with mock.patch("tutor_ai.call_model", return_value=reply) as cm:
+            res = self.client.post("/api/timetable/parse", json={"text": self.TEXT})
+        self.assertEqual(cm.call_args.kwargs["fmt"], tutor_ai.SCHEDULE_SCHEMA)
+        data = res.get_json()
+        self.assertEqual([b["title"] for b in data["blocks"]], ["School"])
+        self.assertEqual(len(data["problems"]), 2)
+        self.assertEqual(self.count("timetable"), 0)
+
+    def test_unreadable_answer_retried_once_then_502(self):
+        self.signup()
+        with mock.patch("tutor_ai.call_model", return_value="not json at all") as cm:
+            res = self.client.post("/api/timetable/parse", json={"text": self.TEXT})
+        self.assertEqual(res.status_code, 502)
+        self.assertEqual(cm.call_count, 2)
+        self.assertEqual(res.get_json()["error"], planner_api.SCHEDULE_FAILED)
+        self.assertEqual(self.count("timetable"), 0)
+
+    def test_request_uses_the_ollama_format_schema(self):
+        os.environ["MOCK_MODE"] = "0"
+        reply = json.dumps({"blocks": tutor_ai.MOCK_SCHEDULE})
+        with mock.patch("tutor_ai.requests.post",
+                        return_value=_ollama_chat_response(reply)) as post:
+            blocks, problems = tutor_ai.parse_schedule(self.TEXT)
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["format"], tutor_ai.SCHEDULE_SCHEMA)
+        self.assertIn(self.TEXT, payload["messages"][-1]["content"])
+        self.assertEqual((len(blocks), problems), (7, []))
+
+    def test_text_checks(self):
+        self.signup()
+        for body in ({}, {"text": "   "}, {"text": 5}, {"text": "x" * 501}):
+            with self.subTest(body=body):
+                res = self.client.post("/api/timetable/parse", json=body)
+                self.assertEqual(res.status_code, 400)
+
+
+class TodayScreenTests(TutorTestCase):
+    def section(self, page):
+        start = page.index("// ---------- Today screen")
+        return page[start:page.index("// ---------- accounts", start)]
+
+    def test_today_screen_parts(self):
+        page = self.frontend()
+        for needle in ('id="today-view"', 'id="quick-add"', 'id="qa-title"', 'id="qa-date"',
+                       'id="today-blocks"', 'id="today-sessions"', 'id="due-soon"',
+                       'id="at-risk"', 'id="week-view"', 'id="today-quote"',
+                       'id="schedule-preview"', '"Start focus"', '"/api/plan?now="',
+                       '"/api/tasks"', '"/api/timetable/parse"',
+                       '"/api/timetable/confirm", { confirmed: true',
+                       "showToday();  // logged in: the Today screen comes first",
+                       "if (timer.task) body.task_id = timer.task.id;", ".today {", ".week {"):
+            self.assertIn(needle, page)
+        self.assertRegex(page, r'<section id="today-view"[^>]*hidden>')
+
+    def test_planner_code_keeps_nothing_in_the_browser(self):
+        js = self.section(self.frontend())
+        for word in ("localStorage", "sessionStorage", "innerHTML", "indexedDB",
+                     "document.cookie"):
+            self.assertNotIn(word, js)
+        self.assertIn("textContent", js)
+
+    def test_preview_is_saved_only_by_the_save_button(self):
+        js = self.section(self.frontend()).replace("\r\n", "\n")
+        self.assertEqual(js.count('"/api/timetable/confirm"'), 1)
+        save = re.search(r"function saveSchedule\(\) \{(.*?)\n  \}", js, re.S).group(1)
+        self.assertIn("/api/timetable/confirm", save)
+        read = re.search(r"function readSchedule\(\) \{(.*?)\n  \}", js, re.S).group(1)
+        self.assertNotIn("/api/timetable/confirm", read)
+        self.assertIn('$("schedule-save").addEventListener("click", saveSchedule);', js)
