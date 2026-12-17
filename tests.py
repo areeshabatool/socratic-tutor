@@ -1401,7 +1401,7 @@ class AudienceTests(TutorTestCase):
         self.assertEqual(page.count("localStorage"), len(calls))
         self.assertLessEqual({k for _, k in calls},
                              {"tutor.theme", "tutor.accent", "tutor.textSize", "tutor.timer",
-                              "tutor.intro", "tutor.quotes"})
+                              "tutor.intro", "tutor.quotes", "tutor.tourSeen", "tutor.tourAlways"})
         self.assertNotRegex(page, r"(src=|href=|url\()\W?(https?:)?//")
 
 
@@ -1792,7 +1792,7 @@ class ThemeTests(TutorTestCase):
         self.assertEqual(page.count("localStorage"), len(calls))
         self.assertEqual({k for _, _, k in calls},
                          {"tutor.theme", "tutor.accent", "tutor.textSize", "tutor.timer",
-                          "tutor.intro", "tutor.quotes"})
+                          "tutor.intro", "tutor.quotes", "tutor.tourSeen", "tutor.tourAlways"})
         self.assertEqual({m for m, _, _ in calls}, {"get", "set"})
         self.assertNotIn("sessionStorage", page)
         # every call sits inside a try block
@@ -1970,6 +1970,125 @@ class AnimationTests(TutorTestCase):
         self.assertIn('dots.setAttribute("aria-hidden", "true")', page)
         self.assertIn('said.className = "sr-only"', page)
         self.assertIn('id="solved-check" class="solved-check" aria-hidden="true" hidden', page)
+
+
+# ---------------------------------------------------------------- intro tour
+
+class TourTests(TutorTestCase):
+    SCENES = ["stuck", "hints", "memorize", "teach", "plan", "grow"]
+
+    def get(self, path):
+        res = self.client.get(path)
+        text = res.get_data(as_text=True).replace("\r\n", "\n")
+        res.close()
+        return text
+
+    def captions(self):
+        js = self.get("/static/js/app.js")
+        block = js[js.index("var TOUR_CAPTIONS = {"):]
+        block = block[:block.index("\n  };")]
+        sets = {}
+        for name, body in re.findall(r"\n    (\w+): \{(.*?)\n    \}", block, re.S):
+            sets[name] = dict(re.findall(r'(\w+): "([^"]*)"', body))
+        return sets
+
+    def test_dialog_markup(self):
+        page = self.get("/")
+        tag = re.search(r'<div id="intro-tour"[^>]*>', page).group(0)
+        for attr in ('role="dialog"', 'aria-modal="true"', 'aria-labelledby="tour-title"', "hidden"):
+            self.assertIn(attr, tag)
+        self.assertIn('id="tour-title"', page)
+        self.assertIn('<p class="tour-caption" aria-live="polite">', page)
+        for button in ("tour-skip", "tour-back", "tour-next", "tour-pause", "tour-start",
+                       "tour-replay"):
+            self.assertRegex(page, r'<button id="%s"[^>]*type="button"' % button)
+        self.assertIn(">Let's start</button>", page)
+        self.assertIn("Watch the intro", page)
+        self.assertIn('<input id="tour-always" type="checkbox" role="switch"> Play intro every time', page)
+        # the pictures are decorative; the caption is what is read
+        self.assertEqual(page.count('class="tour-art'), 6)
+        self.assertEqual(len(re.findall(r'class="tour-art[^"]*" aria-hidden="true"', page)), 6)
+
+    def test_six_scenes_with_captions_for_every_audience_and_language(self):
+        page = self.get("/")
+        self.assertEqual(re.findall(r'class="tour-scene" data-scene="(\w+)"', page), self.SCENES)
+        sets = self.captions()
+        self.assertEqual(set(sets), {"senior", "junior", "roman_ur", "roman_ur_junior"})
+        for name, caps in sets.items():
+            with self.subTest(set=name):
+                self.assertEqual(list(caps), self.SCENES)
+                for text in caps.values():
+                    self.assertTrue(text.strip())
+                    self.assertLessEqual(len(text.split()), 12)
+                    self.assertIsNone(re.search(r"[؀-ۿ]", text))
+        self.assertEqual(sets["senior"]["stuck"], "Stuck on homework?")
+        self.assertEqual(sets["senior"]["hints"], "We don't give answers. We give hints.")
+        self.assertEqual(sets["senior"]["grow"], "Watch yourself grow")
+        # only features the app has: the four Socratic stage names are the real ones
+        for stage in ("Concept Check", "Guided Question", "Twin Example", "Final Verification"):
+            self.assertIn(stage, page)
+
+    def test_seen_and_always_saved_with_literal_keys(self):
+        js = self.get("/static/js/app.js")
+        for call in ('localStorage.getItem("tutor.tourSeen")', 'localStorage.setItem("tutor.tourSeen", "1")',
+                     'localStorage.getItem("tutor.tourAlways")',
+                     'localStorage.setItem("tutor.tourAlways", on ? "on" : "off")'):
+            self.assertIn(call, js)
+            self.assertIn("try {", js[max(0, js.index(call) - 200):js.index(call)])
+        # plays by itself only after the splash AND once the start screen is shown
+        self.assertIn('initIntro(function () { tourGate("splash"); });', js)
+        self.assertIn('.then(function () { tourGate("screen"); });', js)
+        self.assertIn("if (!prefs.seen || prefs.always) openTour(null);", js)
+
+    def test_timing_speech_and_cleanup(self):
+        js = self.get("/static/js/app.js")
+        self.assertIn("var TOUR_STEP_MS = 3500;", js)
+        # read-aloud goes through speak() (on-device voices only) and is waited for
+        self.assertIn('if (!speak($("tour-caption").textContent, done))', js)
+        self.assertIn("if (!tour.open || !tour.auto || tour.paused || !tour.timeUp || !tour.speechDone) return;", js)
+        close = js[js.index("function closeTour() {"):js.index("function tourGate(")]
+        for needle in ("clearTourTimers();", "stopSpeaking();",
+                       'document.removeEventListener("keydown", onTourKey, true);',
+                       "el.hidden = true;", 'classList.remove("is-active")',
+                       "child.inert = false;", "back.focus();"):
+            self.assertIn(needle, close)
+
+    def test_keyboard_and_focus_trap(self):
+        js = self.get("/static/js/app.js")
+        key = js[js.index("function onTourKey(evt) {"):js.index("function focusStartScreen()")]
+        for needle in ('evt.key === "Escape"', "closeTour();", 'evt.key === "ArrowLeft"',
+                       'evt.key === "ArrowRight"', 'evt.key === "Tab"', "lastBtn.focus();",
+                       "first.focus();", "evt.stopPropagation();"):
+            self.assertIn(needle, key)
+        self.assertIn('document.addEventListener("keydown", onTourKey, true);', js)
+        self.assertIn('$("tour-skip").addEventListener("click", closeTour);', js)
+        self.assertIn('$("tour-start").addEventListener("click", closeTour);', js)
+
+    def test_reduced_motion_shows_still_cards(self):
+        css = self.get("/static/css/app.css")
+        motion = css.index("@media (prefers-reduced-motion: no-preference) {")
+        end = css.index("\n}\n", motion)
+        # every tour animation lives in the no-preference block
+        for m in re.finditer(r"[^{}]*\{[^{}]*animation[^{}]*\}", css):
+            if "tour" in m.group(0).split("{")[0]:
+                with self.subTest(rule=m.group(0).strip()[:60]):
+                    self.assertTrue(motion < m.start() < end
+                                    or "animation: none" in m.group(0))
+        reduce = css[css.index("@media (prefers-reduced-motion: reduce)"):]
+        self.assertIn(".intro-tour, .tour-scene, .tour-scene *, .tour-start { animation: none; }", reduce)
+        js = self.get("/static/js/app.js")
+        self.assertIn("tour.auto = motionOK();", js)
+        self.assertIn('$("tour-pause").hidden = !tour.auto;', js)
+
+    def test_built_safely_and_cache_bumped(self):
+        tour_js = self.get("/static/js/app.js")
+        tour_js = tour_js[tour_js.index("// ---------- intro tour"):tour_js.index("// ---------- Today screen")]
+        self.assertNotIn("innerHTML", tour_js)
+        self.assertIn("document.createElement(", tour_js)
+        self.assertIn(".textContent =", tour_js)
+        self.assertNotIn("requestAnimationFrame", tour_js)
+        sw = self.get("/sw.js")
+        self.assertNotIn('var CACHE_VERSION = "v7";', sw)
 
 
 # ---------------------------------------------------------------- stopwatch
