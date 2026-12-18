@@ -2,13 +2,14 @@
    It caches ONLY the app shell (the offline page, styles, script, icons, quotes) so the
    app opens fast. Nothing under /api/ is ever cached: the tutor always uses the network.
    Bump CACHE_VERSION whenever the shell changes so every device gets the update. */
-var CACHE_VERSION = "v10";
+var CACHE_VERSION = "v11";
 var CACHE = "tutor-shell-" + CACHE_VERSION;
 var OFFLINE_URL = "/offline";
 var SHELL = [
   OFFLINE_URL,
   "/static/css/app.css",
   "/static/js/app.js",
+  "/static/js/tour.js",
   "/static/data/quotes.json",
   "/static/manifest.webmanifest",
   "/static/icons/icon-192.png",

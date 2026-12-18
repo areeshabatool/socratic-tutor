@@ -1,6 +1,6 @@
 // Socratic Tutor frontend. No libraries, nothing loaded from outside the app. The only things
 // kept between visits are the display preferences in Settings (theme, accent, text size,
-// intro animation), whether the intro tour was seen and whether to play it every time, the
+// intro animation), which intro tour version was seen and whether to play it every time, the
 // focus timer's settings and today's stats, and the shuffled order of the motivational
 // quotes (indices only).
 // Accounts are optional: a logged-in student's progress numbers live on the server (the
@@ -2831,152 +2831,250 @@
     fallback = setTimeout(function () { finish(false); }, 2100);
   }
 
-  // ---------- intro tour (#intro-tour): six short scenes on what the app does
-  // Plays by itself the first time the app opens (after the splash, once the start screen is
-  // known), or every time if "Play intro every time" is on; Settings has "Watch the intro".
-  // Each scene stays TOUR_STEP_MS and, if read-aloud is on, until its caption has been spoken.
-  // Under reduced motion the scenes are still cards that move only with Next / Back. Closing
-  // stops every timer, the speech and the key listener, and hides the dialog (no animation
-  // keeps running). Everything is built with createElement + textContent.
+  // ---------- intro tour (#intro-tour): Socra, the guide, presents the app
+  // The scenes are ONE list, TOUR_SCENES in static/js/tour.js (window.TUTOR_TOUR); a scene whose
+  // feature isn't in the page is skipped. The guide is a copy of the Teach me teacher (the owl
+  // for Junior, the teacher with glasses for Senior). Plays by itself the first time the app
+  // opens (after the splash, once the start screen is known): the full tour. If the version
+  // seen is older than TOUR_VERSION: a short "What's new" tour with only the newer scenes. Or
+  // every time if "Play intro every time" is on; Settings has "Watch the intro" (full tour).
+  // Started by itself it waits on a start screen ("▶ Meet Socra"): browsers only allow sound
+  // after a tap. Each scene stays TOUR_STEP_MS and until its narration is over: spoken with an
+  // on-device voice (pickVoice(), never an online one) whose word events (onboundary) move the
+  // mouth, else a timer moves the mouth word by word. Captions always show. Under reduced
+  // motion the scenes are still pictures that move only with Next / Back. Closing stops every
+  // timer, the speech and the key listener and hides the dialog, so no animation keeps running.
+  // Everything is built with createElement / createElementNS + textContent.
+  var TOUR_DATA = window.TUTOR_TOUR || { version: 1, scenes: [] };
+  var TOUR_VERSION = TOUR_DATA.version;
   var TOUR_STEP_MS = 3500;
-  var TOUR_SPEECH_MAX_MS = 15000;  // some browsers never report the end of speech
-  var TOUR_CAPTIONS = {
-    senior: {
-      stuck: "Stuck on homework?",
-      hints: "We don't give answers. We give hints.",
-      memorize: "Understand & memorize",
-      teach: "Teach me anything",
-      plan: "Plan your week",
-      grow: "Watch yourself grow"
-    },
-    junior: {
-      stuck: "Stuck on your homework? Hoot is here to help!",
-      hints: "Hoot won't tell you the answer. You'll find it with hints!",
-      memorize: "Break big lessons into small bits, then test yourself!",
-      teach: "Ask Professor Hoot to teach you anything!",
-      plan: "Plan your week, one small task at a time.",
-      grow: "Watch yourself grow every day. Let's go!"
-    },
-    roman_ur: {
-      stuck: "Homework mein phans gaye?",
-      hints: "Hum jawab nahi dete. Hum hints dete hain.",
-      memorize: "Samjho aur yaad karo",
-      teach: "Kuch bhi seekho",
-      plan: "Apna hafta plan karo",
-      grow: "Apni progress dekho"
-    },
-    roman_ur_junior: {
-      stuck: "Homework mein mushkil? Hoot madad karega!",
-      hints: "Hoot jawab nahi batata. Hints se tum khud dhoondo ge!",
-      memorize: "Bara sabaq chhote hisson mein, phir khud ko test karo!",
-      teach: "Professor Hoot se kuch bhi seekho!",
-      plan: "Apna hafta plan karo, ek ek kaam karke.",
-      grow: "Roz thora thora aage barho. Chalo shuru karein!"
-    }
-  };
+  var TOUR_WORD_MS = 300;             // timed mouth / reading time: one word per 300 ms
+  var TOUR_BOUNDARY_WAIT_MS = 900;    // no word event by then: the timer moves the mouth
+  var TOUR_SPEECH_MAX_MS = 15000;     // some browsers never report the end of speech
   var tour = {
-    open: false, index: 0, auto: false, paused: false,
-    token: 0,          // bumped on every scene change: stale timers do nothing
-    speechGen: 0,      // bumped whenever speech is stopped: stale speech callbacks do nothing
-    timer: null, capTimer: null, startedAt: 0, leftMs: 0,
-    timeUp: false, speechDone: true,
+    open: false, started: false, list: [], news: false, index: 0, auto: false, paused: false,
+    token: 0,          // bumped on every scene change: a stale clock does nothing
+    talkGen: 0,        // bumped whenever the narration is stopped: stale callbacks do nothing
+    clock: null, startedAt: 0, leftMs: 0, timers: [],
+    timeUp: false, talkDone: true, sound: true,
     returnTo: null, inert: [],
     gate: { splash: false, screen: false }, autoChecked: false
   };
 
-  function tourScenes() { return document.querySelectorAll("#intro-tour .tour-scene"); }
-
-  function tourCaptions() {
+  function tourSet() {
     var junior = document.body.getAttribute("data-audience") === "junior";  // as the CSS sees it
-    if (state.language === "roman_ur") return junior ? TOUR_CAPTIONS.roman_ur_junior : TOUR_CAPTIONS.roman_ur;
-    return junior ? TOUR_CAPTIONS.junior : TOUR_CAPTIONS.senior;
+    if (state.language === "roman_ur") return junior ? "roman_ur_junior" : "roman_ur";
+    return junior ? "junior" : "senior";
   }
 
-  // Seen once / play every time: two UI flags, nothing else.
+  function tourWords(texts) { return (texts && (texts[tourSet()] || texts.senior)) || ""; }
+
+  // A scene is shown only if every feature it needs is in the page.
+  function tourHasFeature(scene) {
+    return (scene.needs || []).every(function (sel) { return !!document.querySelector(sel); });
+  }
+
+  // full: every scene the app has. news: only those added after the version seen, between
+  // the welcome (with "I learned some new tricks!") and the goodbye. Empty: nothing new.
+  function tourPlaylist(news, seen) {
+    var all = TOUR_DATA.scenes.filter(tourHasFeature);
+    if (!news) return all;
+    var first = all[0], last = all[all.length - 1];
+    var fresh = all.filter(function (s) { return s !== first && s !== last && s.since > seen; });
+    return fresh.length ? [first].concat(fresh, [last]) : [];
+  }
+
+  // The version seen and "play every time": two UI flags, nothing else.
   function readTourPrefs() {
-    var prefs = { seen: false, always: false };
+    var prefs = { version: 0, always: false };
     try {
-      prefs.seen = localStorage.getItem("tutor.tourSeen") === "1";
+      var v = parseInt(localStorage.getItem("tutor.tourVersion") || "", 10);
+      if (v > 0) prefs.version = v;
+      else if (localStorage.getItem("tutor.tourSeen") === "1") prefs.version = 1;  // the first tour
       prefs.always = localStorage.getItem("tutor.tourAlways") === "on";
-    } catch (e) { prefs.seen = true; }  // storage blocked: don't replay it on every visit
+    } catch (e) { prefs.version = TOUR_VERSION; }  // storage blocked: don't replay it on every visit
     return prefs;
   }
 
-  function saveTourSeen() {
-    try { localStorage.setItem("tutor.tourSeen", "1"); } catch (e) { /* blocked: fine */ }
+  function saveTourVersion() {
+    try { localStorage.setItem("tutor.tourVersion", String(TOUR_VERSION)); } catch (e) { /* blocked: fine */ }
   }
 
   function saveTourAlways(on) {
     try { localStorage.setItem("tutor.tourAlways", on ? "on" : "off"); } catch (e) { /* blocked: fine */ }
   }
 
+  // One scene picture from its description in tour.js ([tag, className, content, attrs]).
+  function tourArt(node, i) {
+    var svg = node[0].indexOf("svg:") === 0;
+    var el = svg ? document.createElementNS(SVG_NS, node[0].slice(4)) : document.createElement(node[0]);
+    if (node[1]) el.setAttribute("class", node[1]);
+    el.style.setProperty("--i", String(i || 0));
+    var attrs = node[3] || {};
+    Object.keys(attrs).forEach(function (name) {
+      if (name.indexOf("--") === 0) el.style.setProperty(name, attrs[name]);
+      else el.setAttribute(name, attrs[name]);
+    });
+    if (typeof node[2] === "string") el.textContent = node[2];
+    else (node[2] || []).forEach(function (child, k) {
+      el.appendChild(typeof child === "string" ? document.createTextNode(child) : tourArt(child, k));
+    });
+    return el;
+  }
+
+  function tourLater(fn, ms) { tour.timers.push(setTimeout(fn, ms)); }
+
   function clearTourTimers() {
-    if (tour.timer) { clearTimeout(tour.timer); tour.timer = null; }
-    if (tour.capTimer) { clearTimeout(tour.capTimer); tour.capTimer = null; }
+    if (tour.clock) { clearTimeout(tour.clock); tour.clock = null; }
+    tour.timers.forEach(clearTimeout);
+    tour.timers = [];
+  }
+
+  function stopTourTalk() {
+    tour.talkGen++;
+    if (!tour.talkDone) stopSpeaking();
   }
 
   function tourMaybeAdvance() {
-    if (!tour.open || !tour.auto || tour.paused || !tour.timeUp || !tour.speechDone) return;
-    if (tour.index < tourScenes().length - 1) showTourScene(tour.index + 1);
+    if (!tour.open || !tour.started || !tour.auto || tour.paused || !tour.timeUp || !tour.talkDone) return;
+    if (tour.index < tour.list.length - 1) showTourScene(tour.index + 1);
   }
 
   function startTourClock(ms) {
     var token = tour.token;
     tour.leftMs = ms;
     tour.startedAt = Date.now();
-    tour.timer = setTimeout(function () {
-      tour.timer = null;
+    tour.clock = setTimeout(function () {
+      tour.clock = null;
       if (token !== tour.token) return;
       tour.timeUp = true;
       tourMaybeAdvance();
     }, ms);
   }
 
-  // Speak the caption (on-device voices only, through speak()) when read-aloud is on.
-  function sayTourCaption() {
-    tour.speechDone = true;
-    if (!tts.on) return;
-    var gen = ++tour.speechGen;
+  // Lip-sync: one quick mouth movement per word.
+  function tourMouth() {
+    var mouths = $("tour-guide").querySelectorAll(".t-mouth");
+    for (var i = 0; i < mouths.length; i++) restartClass(mouths[i], "say");
+  }
+
+  // Say the caption: an on-device voice when sound is on, else a word timer (which is also
+  // the reading time). ends=false: the voice ends the scene, the timer only moves the mouth.
+  function tourTalk(text) {
+    var gen = ++tour.talkGen;
+    var words = text.split(/\s+/).filter(Boolean);
+    tour.talkDone = false;
     function done() {
-      if (gen !== tour.speechGen || tour.speechDone) return;
-      if (tour.capTimer) { clearTimeout(tour.capTimer); tour.capTimer = null; }
-      tour.speechDone = true;
+      if (gen !== tour.talkGen || tour.talkDone) return;
+      tour.talkDone = true;
       tourMaybeAdvance();
     }
-    tour.speechDone = false;
-    if (!speak($("tour-caption").textContent, done)) { tour.speechDone = true; return; }
-    tour.capTimer = setTimeout(done, TOUR_SPEECH_MAX_MS);
+    function walk(i, ends) {
+      if (gen !== tour.talkGen) return;
+      if (i >= words.length) { if (ends) tourLater(done, 300); return; }
+      tourMouth();
+      tourLater(function () { walk(i + 1, ends); }, TOUR_WORD_MS);
+    }
+    if (!tour.sound || !speakTour(text, gen, done, function () { walk(0, false); })) walk(0, true);
+  }
+
+  // Same rule as read-aloud: on-device voices only. Each sentence is one utterance.
+  function speakTour(text, gen, done, useTimer) {
+    if (!synth || !tts.ready) return false;
+    var voice = pickVoice();
+    if (!voice) return false;
+    stopSpeaking();
+    var parts = (text.match(/[^.!?\n]+[.!?]*|[.!?]+/g) || [text]).filter(function (p) { return p.trim(); });
+    var heard = false, timed = false;
+    function noWords() {
+      if (gen !== tour.talkGen || heard || timed) return;
+      timed = true;  // this voice sends no word events: a timer moves the mouth
+      useTimer();
+    }
+    parts.forEach(function (part, i) {
+      var u = new SpeechSynthesisUtterance(part);
+      u.voice = voice;
+      u.lang = voice.lang;
+      u.rate = tts.rate;
+      u.onboundary = function (e) {
+        if (gen !== tour.talkGen || timed) return;
+        if (e.name && e.name !== "word") return;
+        heard = true;
+        tourMouth();
+      };
+      if (i === 0) u.onstart = function () { tourLater(noWords, TOUR_BOUNDARY_WAIT_MS); };
+      if (i === parts.length - 1) { u.onend = done; u.onerror = done; }
+      synth.speak(u);
+    });
+    tourLater(noWords, TOUR_BOUNDARY_WAIT_MS + 2000);  // in case onstart never fires
+    tourLater(done, TOUR_SPEECH_MAX_MS);
+    return true;
+  }
+
+  function setTourPose(pose) {
+    var guide = $("tour-guide");
+    guide.setAttribute("data-pose", pose);
+    restartClass(guide, "pose-in");
+  }
+
+  function renderTourDots() {
+    var dots = $("tour-dots");
+    while (dots.firstChild) dots.removeChild(dots.firstChild);
+    tour.list.forEach(function () { dots.appendChild(document.createElement("span")); });
+  }
+
+  // The start screen: Socra pops in and waves, "▶ Meet Socra" starts the scenes.
+  function showTourHello() {
+    clearTourTimers();
+    tour.token++;
+    tour.started = false;
+    var stage = $("tour-stage");
+    while (stage.firstChild) stage.removeChild(stage.firstChild);
+    stage.classList.add("is-empty");
+    var welcome = tour.list[0];
+    $("tour-count").textContent = "";
+    $("tour-caption").textContent = tourWords(tour.news ? welcome.news : welcome.hello);
+    setTourPose("wave");
+    $("tour-meet").hidden = false;
+    $("tour-start").hidden = true;
+    $("tour-controls").hidden = true;
   }
 
   function showTourScene(i) {
-    var scenes = tourScenes();
-    var n = scenes.length;
+    var n = tour.list.length;
     if (!n) return;
     clearTourTimers();
+    stopTourTalk();
     tour.token++;
+    tour.started = true;
     tour.index = Math.max(0, Math.min(i, n - 1));
     var last = tour.index === n - 1;
-    for (var k = 0; k < n; k++) {
-      scenes[k].classList.remove("is-active");
-      scenes[k].hidden = k !== tour.index;
-    }
-    var scene = scenes[tour.index];
-    void scene.offsetWidth;  // reflow, so the scene's CSS animations start again
-    scene.classList.add("is-active");
+    var scene = tour.list[tour.index];
+    var stage = $("tour-stage");
+    while (stage.firstChild) stage.removeChild(stage.firstChild);
+    stage.classList.remove("is-empty");
+    var art = document.createElement("div");
+    art.className = "tour-art art-" + scene.id;
+    (scene.art || []).forEach(function (node, k) { art.appendChild(tourArt(node, k)); });
+    stage.appendChild(art);
+    var text = tourWords(tour.news && tour.index === 0 ? scene.news : scene.say);
     $("tour-count").textContent = "Scene " + (tour.index + 1) + " of " + n + ": ";
-    $("tour-caption").textContent = tourCaptions()[scene.getAttribute("data-scene")] || "";
+    $("tour-caption").textContent = text;
+    setTourPose(scene.pose || "point");
     var dots = $("tour-dots").children;
     for (var d = 0; d < dots.length; d++) dots[d].classList.toggle("on", d === tour.index);
     var focused = document.activeElement;
+    $("tour-meet").hidden = true;
+    $("tour-controls").hidden = false;
     $("tour-back").disabled = tour.index === 0;
     $("tour-next").disabled = last;
     $("tour-start").hidden = !last;
-    // a button that was just disabled can't keep the focus
-    if (focused === $("tour-next") && last) $("tour-start").focus();
-    else if (focused === $("tour-start") && !last) $("tour-next").focus();
+    // a button that was just hidden or disabled can't keep the focus
+    if ((focused === $("tour-next") || focused === $("tour-meet")) && last) $("tour-start").focus();
+    else if ((focused === $("tour-start") || focused === $("tour-meet")) && !last) $("tour-next").focus();
     else if (focused === $("tour-back") && tour.index === 0) $("tour-next").focus();
     tour.timeUp = false;
-    sayTourCaption();
+    tourTalk(text);
     if (tour.auto && !last) startTourClock(TOUR_STEP_MS);
   }
 
@@ -2987,22 +3085,39 @@
   }
 
   function setTourPaused(paused) {
-    if (!tour.open || !tour.auto || paused === tour.paused) return;
+    if (!tour.open || !tour.started || !tour.auto || paused === tour.paused) return;
     tour.paused = paused;
     renderTourPause();
     if (paused) {
-      if (tour.timer) {
-        clearTimeout(tour.timer);
-        tour.timer = null;
+      if (tour.clock) {
+        clearTimeout(tour.clock);
+        tour.clock = null;
         tour.leftMs = Math.max(0, tour.leftMs - (Date.now() - tour.startedAt));
       }
-      if (tour.capTimer) { clearTimeout(tour.capTimer); tour.capTimer = null; }
-      if (!tour.speechDone) { tour.speechGen++; stopSpeaking(); }
+      tour.timers.forEach(clearTimeout);
+      tour.timers = [];
+      stopTourTalk();
     } else {
-      if (!tour.speechDone) sayTourCaption();  // the caption again, from the start
-      var last = tour.index === tourScenes().length - 1;
+      if (!tour.talkDone) tourTalk($("tour-caption").textContent);  // the caption again, from the start
+      var last = tour.index === tour.list.length - 1;
       if (!tour.timeUp && !last) startTourClock(tour.leftMs);
       else tourMaybeAdvance();
+    }
+  }
+
+  function renderTourSound() {
+    $("tour-sound").hidden = !tts.ready;  // no on-device voice: captions only
+    $("tour-sound").setAttribute("aria-pressed", String(tour.sound));
+    $("tour-sound").textContent = tour.sound ? "Sound on" : "Sound off";
+  }
+
+  function setTourSound(on) {
+    tour.sound = on;
+    renderTourSound();
+    if (!on && !tour.talkDone) {  // stop the voice; the scene moves on after its clock
+      stopTourTalk();
+      tour.talkDone = true;
+      tourMaybeAdvance();
     }
   }
 
@@ -3026,8 +3141,9 @@
       closeTour();
     } else if (evt.key === "ArrowLeft" || evt.key === "ArrowRight") {
       evt.preventDefault();
-      if (evt.key === "ArrowLeft") { if (tour.index > 0) tourGo(tour.index - 1); }
-      else if (tour.index < tourScenes().length - 1) tourGo(tour.index + 1);
+      if (!tour.started) { if (evt.key === "ArrowRight") tourGo(0); }
+      else if (evt.key === "ArrowLeft") { if (tour.index > 0) tourGo(tour.index - 1); }
+      else if (tour.index < tour.list.length - 1) tourGo(tour.index + 1);
     } else if (evt.key === "Tab") {
       var buttons = tourButtons();
       if (!buttons.length) return;
@@ -3051,15 +3167,24 @@
     else $("main").focus();
   }
 
-  function openTour(returnTo) {
+  // news: the short "What's new" tour. now: opened by a tap (Settings), so it plays at once;
+  // otherwise the start screen waits for "▶ Meet Socra".
+  function openTour(returnTo, news, now) {
     if (tour.open) return;
+    var list = tourPlaylist(news, readTourPrefs().version);
+    saveTourVersion();
+    if (!list.length) return;  // nothing new to show
     var el = $("intro-tour");
     tour.open = true;
+    tour.list = list;
+    tour.news = !!news;
     tour.auto = motionOK();
     tour.paused = false;
+    tour.talkDone = true;
     tour.returnTo = returnTo || document.activeElement;
-    saveTourSeen();
     renderTourPause();
+    renderTourSound();
+    renderTourDots();
     $("tour-pause").hidden = !tour.auto;
     // everything else on the page is out of reach while the dialog is open
     Array.prototype.forEach.call(document.body.children, function (child) {
@@ -3071,23 +3196,31 @@
     document.body.classList.add("tour-open");
     el.hidden = false;
     document.addEventListener("keydown", onTourKey, true);
-    showTourScene(0);
-    $("tour-next").focus();
+    if (now) {
+      showTourScene(0);
+      $("tour-next").focus();
+    } else {
+      showTourHello();
+      $("tour-meet").focus();
+    }
   }
 
   function closeTour() {
     if (!tour.open) return;
     tour.open = false;
+    tour.started = false;
     tour.paused = false;
     clearTourTimers();
     tour.token++;
-    if (!tour.speechDone) { tour.speechGen++; stopSpeaking(); }
-    tour.speechDone = true;
+    stopTourTalk();
+    stopSpeaking();
+    tour.talkDone = true;
     document.removeEventListener("keydown", onTourKey, true);
     var el = $("intro-tour");
     el.hidden = true;
     renderTourPause();
-    Array.prototype.forEach.call(tourScenes(), function (s) { s.classList.remove("is-active"); });
+    var stage = $("tour-stage");
+    while (stage.firstChild) stage.removeChild(stage.firstChild);  // its animations go with it
     tour.inert.forEach(function (child) { child.inert = false; });
     tour.inert = [];
     document.body.classList.remove("tour-open");
@@ -3103,32 +3236,27 @@
     if (!tour.gate.splash || !tour.gate.screen || tour.autoChecked) return;
     tour.autoChecked = true;
     var prefs = readTourPrefs();
-    if (!prefs.seen || prefs.always) openTour(null);
+    if (!prefs.version || prefs.always) openTour(null, false, false);
+    else if (prefs.version < TOUR_VERSION) openTour(null, true, false);
   }
 
   function initTour() {
-    var n = tourScenes().length;
-    for (var i = 0; i < n; i++) $("tour-dots").appendChild(document.createElement("span"));
-    // the heatmap in the last scene: 10 weeks that get busier
-    var heat = $("tour-heat");
-    for (var j = 0; j < 70; j++) {
-      var cell = document.createElement("span");
-      var level = Math.min(4, Math.floor(j / 18) + ((j * 7) % 5 === 0 ? 1 : 0) + ((j * 3) % 4 === 1 ? 1 : 0));
-      if (level) cell.className = "lv" + level;
-      cell.style.setProperty("--i", String(j));
-      heat.appendChild(cell);
-    }
+    // the guide: a copy of the Teach me teacher (both figures; the CSS shows the audience's)
+    var teacher = document.querySelector("#teacher-character svg");
+    if (teacher) $("tour-guide").insertBefore(teacher.cloneNode(true), $("tour-guide").firstChild);
     $("tour-always").checked = readTourPrefs().always;
     $("tour-always").addEventListener("change", function () { saveTourAlways(this.checked); });
     $("tour-replay").addEventListener("click", function () {
       setSettingsOpen(false, false);
-      openTour($("settings-btn"));
+      openTour($("settings-btn"), false, true);
     });
     $("tour-skip").addEventListener("click", closeTour);
     $("tour-start").addEventListener("click", closeTour);
+    $("tour-meet").addEventListener("click", function () { tourGo(0); });
     $("tour-back").addEventListener("click", function () { tourGo(tour.index - 1); });
     $("tour-next").addEventListener("click", function () { tourGo(tour.index + 1); });
     $("tour-pause").addEventListener("click", function () { setTourPaused(!tour.paused); });
+    $("tour-sound").addEventListener("click", function () { setTourSound(!tour.sound); });
     window.addEventListener("pagehide", closeTour);
   }
 

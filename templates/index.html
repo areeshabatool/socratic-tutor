@@ -50,111 +50,27 @@
     <p class="intro-tagline">Think it through, step by step</p>
   </div>
 </div>
-<!-- ---------- intro tour: six short scenes on what the app does. The pictures are decorative
-     (aria-hidden); the captions are set by app.js with textContent and announced. -->
+<!-- ---------- intro tour: Socra, the guide (the Teach me teacher, copied in by app.js), presents
+     the app. The scenes come from TOUR_SCENES in static/js/tour.js; app.js builds each picture
+     with createElement (aria-hidden: decorative) and sets the captions with textContent, which
+     the speech bubble announces (aria-live). -->
 <div id="intro-tour" class="intro-tour" role="dialog" aria-modal="true" aria-labelledby="tour-title" hidden>
   <div class="tour-box">
     <div class="tour-top">
-      <h2 id="tour-title" class="tour-title">How Socratic Tutor works</h2>
+      <h2 id="tour-title" class="tour-title">Meet Socra: a tour of Socratic Tutor</h2>
+      <button id="tour-sound" class="btn btn-ghost" type="button" aria-pressed="true" hidden>Sound on</button>
       <button id="tour-skip" class="btn btn-ghost tour-skip" type="button">Skip</button>
     </div>
-    <div class="tour-stage">
-      <section class="tour-scene" data-scene="stuck" hidden>
-        <div class="tour-art art-stuck" aria-hidden="true">
-          <svg class="tour-owl" viewBox="0 0 100 110" focusable="false">
-            <ellipse class="owl-body" cx="50" cy="74" rx="30" ry="33"></ellipse>
-            <ellipse class="owl-belly" cx="50" cy="82" rx="17" ry="21"></ellipse>
-            <path class="owl-wing" d="M22 62 q-10 18 4 34 q6 -14 2 -34z"></path>
-            <path class="owl-wing owl-wing-r" d="M78 62 q10 18 -4 34 q-6 -14 -2 -34z"></path>
-            <g class="owl-head">
-              <path class="owl-head-shape" d="M22 46 L18 14 L36 27 Q50 22 64 27 L82 14 L78 46 Q78 62 50 62 Q22 62 22 46z"></path>
-              <circle class="owl-eye" cx="38" cy="41" r="10"></circle>
-              <circle class="owl-eye" cx="62" cy="41" r="10"></circle>
-              <circle class="owl-pupil" cx="39" cy="42" r="4"></circle>
-              <circle class="owl-pupil" cx="63" cy="42" r="4"></circle>
-              <path class="owl-beak" d="M45 49 L55 49 L50 56z"></path>
-            </g>
-          </svg>
-          <span class="tour-q">?</span>
-        </div>
-      </section>
-      <section class="tour-scene" data-scene="hints" hidden>
-        <div class="tour-art art-hints" aria-hidden="true">
-          <ol class="tour-stages">
-            <li style="--d:0"><span class="tour-num">1</span> Concept Check</li>
-            <li style="--d:1"><span class="tour-num">2</span> Guided Question</li>
-            <li style="--d:2"><span class="tour-num">3</span> Twin Example</li>
-            <li style="--d:3"><span class="tour-num">4</span> Final Verification</li>
-          </ol>
-          <p class="tour-solved"><svg viewBox="0 0 24 24" focusable="false"><path d="M5 12.5l4.5 4.5L19 7.5"></path></svg> Solved</p>
-        </div>
-      </section>
-      <section class="tour-scene" data-scene="memorize" hidden>
-        <div class="tour-art art-memo" aria-hidden="true">
-          <div class="tour-chunks">
-            <span style="--x:6px;--y:6px"></span><span style="--x:-6px;--y:6px"></span>
-            <span style="--x:6px;--y:0px"></span><span style="--x:-6px;--y:0px"></span>
-            <span style="--x:6px;--y:-6px"></span><span style="--x:-6px;--y:-6px"></span>
-          </div>
-          <div class="tour-recall">
-            <span class="tour-recall-label">Recall</span>
-            <span>The heart pumps <span class="tour-blank">______</span> around the body.</span>
-          </div>
-        </div>
-      </section>
-      <section class="tour-scene" data-scene="teach" hidden>
-        <div class="tour-art art-teach" aria-hidden="true">
-          <svg class="tour-teacher" viewBox="0 0 80 110" focusable="false">
-            <path class="tt-body" d="M14 108 Q14 60 40 58 Q66 60 66 108z"></path>
-            <path class="tt-arm" d="M58 74 L78 60"></path>
-            <circle class="tt-head" cx="40" cy="32" r="21"></circle>
-            <circle class="tt-eye" cx="33" cy="28" r="2.6"></circle>
-            <circle class="tt-eye" cx="47" cy="28" r="2.6"></circle>
-            <ellipse class="tt-mouth" cx="40" cy="41" rx="5" ry="2.6"></ellipse>
-          </svg>
-          <ul class="tour-board">
-            <li style="--d:0">Big idea</li>
-            <li style="--d:1">Example</li>
-            <li style="--d:2">Quick quiz</li>
-          </ul>
-        </div>
-      </section>
-      <section class="tour-scene" data-scene="plan" hidden>
-        <div class="tour-art art-plan" aria-hidden="true">
-          <div class="tour-cal">
-            <span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span><span>S</span>
-          </div>
-          <div class="tour-week">
-            <span class="tour-best">best hours</span>
-            <span class="tour-task" style="--c:0;--d:0;--fx:60px"></span>
-            <span class="tour-task" style="--c:2;--d:1;--fx:20px"></span>
-            <span class="tour-task" style="--c:4;--d:2;--fx:-30px"></span>
-          </div>
-        </div>
-      </section>
-      <section class="tour-scene" data-scene="grow" hidden>
-        <div class="tour-art art-grow" aria-hidden="true">
-          <div id="tour-heat" class="tour-heat"></div>
-          <svg class="tour-owl tour-owl-small" viewBox="0 0 100 110" focusable="false">
-            <ellipse class="owl-body" cx="50" cy="74" rx="30" ry="33"></ellipse>
-            <ellipse class="owl-belly" cx="50" cy="82" rx="17" ry="21"></ellipse>
-            <path class="owl-wing" d="M22 62 q-10 18 4 34 q6 -14 2 -34z"></path>
-            <path class="owl-wing owl-wing-r owl-wave" d="M78 62 q10 18 -4 34 q-6 -14 -2 -34z"></path>
-            <g class="owl-head">
-              <path class="owl-head-shape" d="M22 46 L18 14 L36 27 Q50 22 64 27 L82 14 L78 46 Q78 62 50 62 Q22 62 22 46z"></path>
-              <circle class="owl-eye" cx="38" cy="41" r="10"></circle>
-              <circle class="owl-eye" cx="62" cy="41" r="10"></circle>
-              <circle class="owl-pupil" cx="39" cy="42" r="4"></circle>
-              <circle class="owl-pupil" cx="63" cy="42" r="4"></circle>
-              <path class="owl-beak" d="M45 49 L55 49 L50 56z"></path>
-            </g>
-          </svg>
-        </div>
-      </section>
+    <div class="tour-main">
+      <div class="tour-host">
+        <p class="tour-bubble" aria-live="polite"><span id="tour-count" class="sr-only"></span><span id="tour-caption"></span></p>
+        <div id="tour-guide" class="tour-guide" data-pose="wave" aria-hidden="true"><span class="tour-thumb">👍</span></div>
+      </div>
+      <div id="tour-stage" class="tour-stage" aria-hidden="true"></div>
     </div>
-    <p class="tour-caption" aria-live="polite"><span id="tour-count" class="sr-only"></span><span id="tour-caption"></span></p>
-    <button id="tour-start" class="btn btn-primary tour-start" type="button" hidden>Let's start</button>
-    <div class="tour-controls">
+    <button id="tour-meet" class="btn btn-primary tour-meet" type="button"><span aria-hidden="true">▶</span> Meet Socra</button>
+    <button id="tour-start" class="btn btn-primary tour-start" type="button" hidden>Let's start!</button>
+    <div id="tour-controls" class="tour-controls" hidden>
       <button id="tour-back" class="btn btn-secondary" type="button"><span aria-hidden="true">◀</span> Back</button>
       <div id="tour-dots" class="tour-dots" aria-hidden="true"></div>
       <button id="tour-pause" class="btn btn-ghost" type="button" aria-pressed="false">Pause</button>
@@ -1039,6 +955,7 @@
 <div id="banner" class="banner" role="alert" hidden></div>
 <p id="timer-live" class="sr-only" aria-live="polite"></p>
 
+<script src="{{ url_for('static', filename='js/tour.js') }}"></script>
 <script src="{{ url_for('static', filename='js/app.js') }}"></script>
 </body>
 </html>

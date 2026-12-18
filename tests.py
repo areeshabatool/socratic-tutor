@@ -102,7 +102,7 @@ class TutorTestCase(unittest.TestCase):
     def frontend(self):
         """The whole frontend as served: the page plus its stylesheet and script."""
         parts = []
-        for path in ("/", "/static/css/app.css", "/static/js/app.js"):
+        for path in ("/", "/static/css/app.css", "/static/js/tour.js", "/static/js/app.js"):
             res = self.client.get(path)
             self.assertEqual(res.status_code, 200, path)
             parts.append(res.get_data(as_text=True))
@@ -1401,7 +1401,8 @@ class AudienceTests(TutorTestCase):
         self.assertEqual(page.count("localStorage"), len(calls))
         self.assertLessEqual({k for _, k in calls},
                              {"tutor.theme", "tutor.accent", "tutor.textSize", "tutor.timer",
-                              "tutor.intro", "tutor.quotes", "tutor.tourSeen", "tutor.tourAlways"})
+                              "tutor.intro", "tutor.quotes", "tutor.tourSeen", "tutor.tourAlways",
+                          "tutor.tourVersion"})
         self.assertNotRegex(page, r"(src=|href=|url\()\W?(https?:)?//")
 
 
@@ -1795,7 +1796,8 @@ class ThemeTests(TutorTestCase):
         self.assertEqual(page.count("localStorage"), len(calls))
         self.assertEqual({k for _, _, k in calls},
                          {"tutor.theme", "tutor.accent", "tutor.textSize", "tutor.timer",
-                          "tutor.intro", "tutor.quotes", "tutor.tourSeen", "tutor.tourAlways"})
+                          "tutor.intro", "tutor.quotes", "tutor.tourSeen", "tutor.tourAlways",
+                          "tutor.tourVersion"})
         self.assertEqual({m for m, _, _ in calls}, {"get", "set"})
         self.assertNotIn("sessionStorage", page)
         # every call sits inside a try block
@@ -1978,7 +1980,9 @@ class AnimationTests(TutorTestCase):
 # ---------------------------------------------------------------- intro tour
 
 class TourTests(TutorTestCase):
-    SCENES = ["stuck", "hints", "memorize", "teach", "plan", "grow"]
+    SCENES = ["welcome", "hints", "memorize", "teach", "voice", "planner", "exams", "focus",
+              "journal", "goodbye"]
+    SETS = {"senior", "junior", "roman_ur", "roman_ur_junior"}
 
     def get(self, path):
         res = self.client.get(path)
@@ -1986,14 +1990,24 @@ class TourTests(TutorTestCase):
         res.close()
         return text
 
-    def captions(self):
+    def tour_js(self):
         js = self.get("/static/js/app.js")
-        block = js[js.index("var TOUR_CAPTIONS = {"):]
-        block = block[:block.index("\n  };")]
-        sets = {}
-        for name, body in re.findall(r"\n    (\w+): \{(.*?)\n    \}", block, re.S):
-            sets[name] = dict(re.findall(r'(\w+): "([^"]*)"', body))
-        return sets
+        return js[js.index("// ---------- intro tour"):js.index("// ---------- Today screen")]
+
+    def scenes(self):
+        """TOUR_SCENES from static/js/tour.js, read as text: [{id, needs, since, pose, say, ...}]."""
+        js = self.get("/static/js/tour.js")
+        block = js[js.index("var TOUR_SCENES = ["):js.index("\n  ];")]
+        out = []
+        for chunk in re.split(r"\n    \{\n", block)[1:]:
+            head = re.match(r'\s*id: "(\w+)", needs: \[(.*?)\], since: (\d+), pose: "(\w+)"', chunk)
+            self.assertIsNotNone(head, chunk[:80])
+            scene = {"id": head.group(1), "since": int(head.group(3)), "pose": head.group(4),
+                     "needs": [a or c for a, c in re.findall(r"'([^']*)'|\"([^\"]*)\"", head.group(2))]}
+            for name, body in re.findall(r"\n      (say|hello|news): \{(.*?)\n      \}", chunk, re.S):
+                scene[name] = dict(re.findall(r'(\w+): "((?:[^"\\]|\\.)*)"', body))
+            out.append(scene)
+        return out
 
     def test_dialog_markup(self):
         page = self.get("/")
@@ -2001,58 +2015,111 @@ class TourTests(TutorTestCase):
         for attr in ('role="dialog"', 'aria-modal="true"', 'aria-labelledby="tour-title"', "hidden"):
             self.assertIn(attr, tag)
         self.assertIn('id="tour-title"', page)
-        self.assertIn('<p class="tour-caption" aria-live="polite">', page)
+        # Socra and the speech bubble on one side, the scene on the other
+        self.assertIn('<p class="tour-bubble" aria-live="polite">', page)
+        self.assertIn('<div id="tour-guide" class="tour-guide" data-pose="wave" aria-hidden="true">', page)
+        self.assertIn('<div id="tour-stage" class="tour-stage" aria-hidden="true"></div>', page)
         for button in ("tour-skip", "tour-back", "tour-next", "tour-pause", "tour-start",
-                       "tour-replay"):
+                       "tour-meet", "tour-sound", "tour-replay"):
             self.assertRegex(page, r'<button id="%s"[^>]*type="button"' % button)
-        self.assertIn(">Let's start</button>", page)
+        self.assertIn('<span aria-hidden="true">▶</span> Meet Socra</button>', page)
+        self.assertIn(">Let's start!</button>", page)
         self.assertIn("Watch the intro", page)
         self.assertIn('<input id="tour-always" type="checkbox" role="switch"> Play intro every time', page)
-        # the pictures are decorative; the caption is what is read
-        self.assertEqual(page.count('class="tour-art'), 6)
-        self.assertEqual(len(re.findall(r'class="tour-art[^"]*" aria-hidden="true"', page)), 6)
+        # the scene list loads before the app
+        self.assertLess(page.index('src="/static/js/tour.js"'), page.index('src="/static/js/app.js"'))
 
-    def test_six_scenes_with_captions_for_every_audience_and_language(self):
+    def test_one_scene_list_with_narration_for_every_audience_and_language(self):
         page = self.get("/")
-        self.assertEqual(re.findall(r'class="tour-scene" data-scene="(\w+)"', page), self.SCENES)
-        sets = self.captions()
-        self.assertEqual(set(sets), {"senior", "junior", "roman_ur", "roman_ur_junior"})
-        for name, caps in sets.items():
-            with self.subTest(set=name):
-                self.assertEqual(list(caps), self.SCENES)
-                for text in caps.values():
+        scenes = self.scenes()
+        self.assertEqual([s["id"] for s in scenes], self.SCENES)
+        version = int(re.search(r"var TOUR_VERSION = (\d+);", self.get("/static/js/tour.js")).group(1))
+        self.assertGreaterEqual(version, 2)
+        for scene in scenes:
+            with self.subTest(scene=scene["id"]):
+                self.assertEqual(set(scene["say"]), self.SETS)
+                for text in scene["say"].values():
                     self.assertTrue(text.strip())
-                    self.assertLessEqual(len(text.split()), 12)
-                    self.assertIsNone(re.search(r"[؀-ۿ]", text))
-        self.assertEqual(sets["senior"]["stuck"], "Stuck on homework?")
-        self.assertEqual(sets["senior"]["hints"], "We don't give answers. We give hints.")
-        self.assertEqual(sets["senior"]["grow"], "Watch yourself grow")
-        # only features the app has: the four Socratic stage names are the real ones
+                    self.assertLessEqual(len(text.split()), 22)
+                    self.assertIsNone(re.search(r"[\u0600-\u06FF]", text))
+                self.assertTrue(1 <= scene["since"] <= version)
+                self.assertIn(scene["pose"], ("wave", "point", "thumb"))
+                # every feature a scene needs is in the app today, so every scene plays
+                for sel in scene["needs"]:
+                    m = re.fullmatch(r"#([\w-]+)|\[([\w-]+)=\"(\w+)\"\]", sel.replace("\\", ""))
+                    self.assertIsNotNone(m, sel)
+                    self.assertIn('id="%s"' % m.group(1) if m.group(1) else '%s="%s"' % m.group(2, 3), page)
+        self.assertEqual(scenes[0]["say"]["senior"], "Hi! I'm Socra, your study buddy. Let me show you around.")
+        self.assertEqual((scenes[0]["pose"], scenes[-1]["pose"]), ("wave", "thumb"))
+        self.assertEqual((scenes[0]["needs"], scenes[-1]["needs"]), ([], []))
+        self.assertIn("I learned some new tricks!", scenes[0]["news"]["senior"])
+        for name in ("hello", "news"):
+            self.assertEqual(set(scenes[0][name]), self.SETS)
+            for text in scenes[0][name].values():
+                self.assertIsNone(re.search(r"[\u0600-\u06FF]", text))
+        # a version bump always brings at least one scene for the "What's new" tour
+        self.assertTrue(any(s["since"] == version for s in scenes[1:-1]))
+        # the four hint stages are the real ones
+        tour = self.get("/static/js/tour.js")
         for stage in ("Concept Check", "Guided Question", "Twin Example", "Final Verification"):
-            self.assertIn(stage, page)
+            self.assertIn(stage, tour)
+        self.assertEqual([tutor_ai.SOCRATIC_STAGES[n][0] for n in (1, 2, 3, 4)],
+                         ["Concept Check", "Guided Question", "Twin Example", "Final Verification"])
 
-    def test_seen_and_always_saved_with_literal_keys(self):
+    def test_version_saved_with_literal_keys_and_whats_new(self):
         js = self.get("/static/js/app.js")
-        for call in ('localStorage.getItem("tutor.tourSeen")', 'localStorage.setItem("tutor.tourSeen", "1")',
+        for call in ('localStorage.getItem("tutor.tourVersion")',
+                     'localStorage.setItem("tutor.tourVersion", String(TOUR_VERSION))',
+                     'localStorage.getItem("tutor.tourSeen")',
                      'localStorage.getItem("tutor.tourAlways")',
                      'localStorage.setItem("tutor.tourAlways", on ? "on" : "off")'):
             self.assertIn(call, js)
-            self.assertIn("try {", js[max(0, js.index(call) - 200):js.index(call)])
+            self.assertIn("try {", js[max(0, js.index(call) - 400):js.index(call)])
+        self.assertNotIn('localStorage.setItem("tutor.tourSeen"', js)
+        self.assertIn("var TOUR_DATA = window.TUTOR_TOUR", js)
+        self.assertIn("window.TUTOR_TOUR = { version: TOUR_VERSION, scenes: TOUR_SCENES };",
+                      self.get("/static/js/tour.js"))
         # plays by itself only after the splash AND once the start screen is shown
         self.assertIn('initIntro(function () { tourGate("splash"); });', js)
         self.assertIn('.then(function () { tourGate("screen"); });', js)
-        self.assertIn("if (!prefs.seen || prefs.always) openTour(null);", js)
+        self.assertIn("if (!prefs.version || prefs.always) openTour(null, false, false);", js)
+        self.assertIn("else if (prefs.version < TOUR_VERSION) openTour(null, true, false);", js)
+        # "What's new": only scenes newer than the version seen; scenes for missing features skipped
+        tour = self.tour_js()
+        self.assertIn("s.since > seen", tour)
+        self.assertIn("document.querySelector(sel)", tour)
+        # Settings: the full tour, at once (it was a tap)
+        self.assertIn('openTour($("settings-btn"), false, true);', tour)
+        self.assertIn('$("tour-meet").addEventListener("click", function () { tourGo(0); });', tour)
+
+    def test_guide_is_the_teacher_with_lip_sync(self):
+        tour = self.tour_js()
+        self.assertIn('document.querySelector("#teacher-character svg")', tour)
+        self.assertIn("cloneNode(true)", tour)
+        # mouth moves on word events, with a timer when a voice sends none (or there's no sound)
+        self.assertIn("u.onboundary = function (e) {", tour)
+        self.assertIn("tourMouth();", tour)
+        self.assertIn('restartClass(mouths[i], "say")', tour)
+        self.assertIn("tourLater(noWords, TOUR_BOUNDARY_WAIT_MS)", tour)
+        self.assertIn("var voice = pickVoice();", tour)  # on-device voices only
+        self.assertIn("if (!synth || !tts.ready) return false;", tour)
+        css = self.get("/static/css/app.css")
+        for needle in ('.tour-guide[data-pose="point"] .t-senior .t-arm',
+                       '.tour-guide[data-pose="point"] .t-junior .t-arm',
+                       '.tour-guide.pose-in[data-pose="wave"] .teacher-svg { animation: guide-in',
+                       '.tour-guide.pose-in[data-pose="thumb"] .tour-thumb',
+                       "@keyframes guide-wave-senior", ".tour-stage { order: -1;"):
+            self.assertIn(needle, css)
 
     def test_timing_speech_and_cleanup(self):
-        js = self.get("/static/js/app.js")
-        self.assertIn("var TOUR_STEP_MS = 3500;", js)
-        # read-aloud goes through speak() (on-device voices only) and is waited for
-        self.assertIn('if (!speak($("tour-caption").textContent, done))', js)
-        self.assertIn("if (!tour.open || !tour.auto || tour.paused || !tour.timeUp || !tour.speechDone) return;", js)
-        close = js[js.index("function closeTour() {"):js.index("function tourGate(")]
-        for needle in ("clearTourTimers();", "stopSpeaking();",
+        tour = self.tour_js()
+        self.assertIn("var TOUR_STEP_MS = 3500;", tour)
+        self.assertIn("if (!tour.open || !tour.started || !tour.auto || tour.paused || !tour.timeUp "
+                      "|| !tour.talkDone) return;", tour)
+        close = tour[tour.index("function closeTour() {"):tour.index("function tourGate(")]
+        for needle in ("clearTourTimers();", "stopTourTalk();", "stopSpeaking();",
                        'document.removeEventListener("keydown", onTourKey, true);',
-                       "el.hidden = true;", 'classList.remove("is-active")',
+                       "el.hidden = true;", "stage.removeChild(stage.firstChild)",
                        "child.inert = false;", "back.focus();"):
             self.assertIn(needle, close)
 
@@ -2069,29 +2136,41 @@ class TourTests(TutorTestCase):
 
     def test_reduced_motion_shows_still_cards(self):
         css = self.get("/static/css/app.css")
-        motion = css.index("@media (prefers-reduced-motion: no-preference) {")
+        motion = css.index("@media (prefers-reduced-motion: no-preference) {\n  .intro-tour")
         end = css.index("\n}\n", motion)
         # every tour animation lives in the no-preference block
         for m in re.finditer(r"[^{}]*\{[^{}]*animation[^{}]*\}", css):
-            if "tour" in m.group(0).split("{")[0]:
+            sel = m.group(0).split("{")[0]
+            if "tour" in sel or ".ta-" in sel:
                 with self.subTest(rule=m.group(0).strip()[:60]):
-                    self.assertTrue(motion < m.start() < end
-                                    or "animation: none" in m.group(0))
+                    self.assertTrue(motion < m.start() < end or "animation: none" in m.group(0))
         reduce = css[css.index("@media (prefers-reduced-motion: reduce)"):]
-        self.assertIn(".intro-tour, .tour-scene, .tour-scene *, .tour-start { animation: none; }", reduce)
+        self.assertIn(".intro-tour, .tour-stage, .tour-stage *, .tour-guide, .tour-guide *, "
+                      ".tour-guide .t-mouth.say,\n  .tour-meet, .tour-start { animation: none; }", reduce)
         js = self.get("/static/js/app.js")
         self.assertIn("tour.auto = motionOK();", js)
         self.assertIn('$("tour-pause").hidden = !tour.auto;', js)
 
     def test_built_safely_and_cache_bumped(self):
-        tour_js = self.get("/static/js/app.js")
-        tour_js = tour_js[tour_js.index("// ---------- intro tour"):tour_js.index("// ---------- Today screen")]
-        self.assertNotIn("innerHTML", tour_js)
-        self.assertIn("document.createElement(", tour_js)
-        self.assertIn(".textContent =", tour_js)
-        self.assertNotIn("requestAnimationFrame", tour_js)
+        tour = self.tour_js()
+        data = self.get("/static/js/tour.js")
+        for text in (tour, data):
+            self.assertNotIn("innerHTML", text)
+            self.assertNotIn("requestAnimationFrame", text)
+        self.assertNotIn("localStorage", data)
+        self.assertIn("document.createElement(", tour)
+        self.assertIn("document.createElementNS(SVG_NS", tour)
+        self.assertIn(".textContent =", tour)
         sw = self.get("/sw.js")
-        self.assertNotIn('var CACHE_VERSION = "v7";', sw)
+        self.assertNotIn('var CACHE_VERSION = "v10";', sw)
+        self.assertIn('"/static/js/tour.js"', sw)
+
+    def test_rule_in_claude_md(self):
+        text = (pathlib.Path(app.app.root_path) / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertIn("Every new user-facing feature must add a scene to TOUR_SCENES and bump "
+                      "TOUR_VERSION.", text)
+        self.assertIn("RULE: every new user-facing feature must add a scene to TOUR_SCENES and bump "
+                      "TOUR_VERSION.", self.get("/static/js/tour.js"))
 
 
 # ---------------------------------------------------------------- stopwatch
